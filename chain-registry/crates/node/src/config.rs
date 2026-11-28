@@ -297,7 +297,11 @@ pub struct NodeConfig {
     /// (ADR-017/018/019). Below it, v4-only wire data (committee QCs,
     /// quarantine transactions, `status_root`) is invalid. It is consensus
     /// data, so it is taken only from the verified spec, never the env.
+    /// It comes from the genesis `consensus_params` or from a signed
+    /// `consensus_upgrades` entry (ADR-017 decision 6).
     pub vote_v4_activation_height: Option<u64>,
+    /// Where `vote_v4_activation_height` came from; `None` when unscheduled.
+    pub hybrid_activation_source: Option<common::ActivationSource>,
     pub namespace_authority_policies: Vec<common::NamespaceAuthorityPolicySpec>,
     /// Startup-only provenance for consensus-critical authority policy pins.
     /// Activation is rejected unless these values came from a signature-
@@ -395,6 +399,7 @@ impl Default for NodeConfig {
             network_genesis_hash: String::new(),
             namespace_authority_activation_height: None,
             vote_v4_activation_height: None,
+            hybrid_activation_source: None,
             namespace_authority_policies: Vec::new(),
             namespace_authority_policy_source_verified: false,
             namespace_authority_config_errors: Vec::new(),
@@ -490,6 +495,7 @@ impl NodeConfig {
                 .to_ascii_lowercase(),
             namespace_authority_activation_height,
             vote_v4_activation_height: None,
+            hybrid_activation_source: None,
             namespace_authority_policies,
             namespace_authority_policy_source_verified: false,
             namespace_authority_config_errors,
@@ -782,14 +788,18 @@ impl NodeConfig {
                         .validators
                         .iter()
                         .find(|validator| validator.pubkey.eq_ignore_ascii_case(&ed_pubkey));
-                    if let Some(validator) = registered {
+                    // A bootstrap entry without a key is not a mismatch: a
+                    // validator of a running chain enrols its key on chain
+                    // (ADR-017 §4), and the node checks the seed against
+                    // that certified record once the chain store is open.
+                    if let Some(registered_pq) =
+                        registered.and_then(|validator| validator.pq_pubkey.as_deref())
+                    {
                         let derived = hybrid
                             .public_key()
                             .hybrid_parts()
                             .map(|(_, pq)| hex::encode(pq));
-                        if validator.pq_pubkey.as_deref().map(str::to_ascii_lowercase)
-                            != derived
-                        {
+                        if Some(registered_pq.to_ascii_lowercase()) != derived {
                             errors.push(
                                 "CREG_VALIDATOR_PQ_KEY does not derive the ML-DSA-44 public key registered for this validator"
                                     .into(),
@@ -1145,11 +1155,15 @@ impl NodeConfig {
         }
         self.namespace_authority_activation_height =
             spec.consensus_params.namespace_authority_activation_height;
-        self.vote_v4_activation_height = spec.consensus_params.hybrid_signature_activation_height;
+        // ADR-017 decision 6: the activation may come from genesis or from a
+        // signed upgrade; every rule reads the effective parameters.
+        let activation = spec.hybrid_activation();
+        self.vote_v4_activation_height = activation.map(|(height, _)| height);
+        self.hybrid_activation_source = activation.map(|(_, source)| source);
         if let Err(error) = spec.consensus_params.vote_v4_quorum().validate() {
             errors.push(error);
         }
-        self.consensus_params = Some(spec.consensus_params.clone());
+        self.consensus_params = Some(spec.effective_consensus_params());
         self.namespace_authority_policies =
             spec.consensus_params.namespace_authority_policies.clone();
         self.namespace_authority_policy_source_verified = signature_verified;
@@ -1310,6 +1324,7 @@ mod tests {
             network_genesis_hash: String::new(),
             namespace_authority_activation_height: None,
             vote_v4_activation_height: None,
+            hybrid_activation_source: None,
             namespace_authority_policies: vec![],
             namespace_authority_policy_source_verified: false,
             namespace_authority_config_errors: vec![],
@@ -1534,6 +1549,17 @@ mod tests {
         assert!(!pq_error(&cfg.validate()), "matching registration");
         cfg.validator_set = common::ValidatorSet::new(vec![registered("ab".repeat(1312))]);
         assert!(pq_error(&cfg.validate()), "mismatched registration");
+        // A validator of a running chain enrols its key on chain, so a
+        // bootstrap entry without one is checked later, against the
+        // certified validator-set history.
+        cfg.validator_set = common::ValidatorSet::new(vec![common::Validator {
+            pq_pubkey: None,
+            ..registered(String::new())
+        }]);
+        assert!(
+            !pq_error(&cfg.validate()),
+            "enrolled on chain, not at genesis"
+        );
 
         // The hybrid key signs exactly from activation.
         assert!(std::ptr::eq(

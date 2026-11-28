@@ -23,6 +23,7 @@ mod finalized_tx;
 mod gossip;
 mod governance_api;
 mod grpc;
+mod hybrid_activation;
 mod intelligence;
 mod ipfs_fetch;
 mod json_rpc;
@@ -299,6 +300,109 @@ async fn fetch_contract_code(rpc_url: &str, address: &str) -> Result<alloy::prim
             "eth_getCode for {address} failed or did not reach quorum on the configured L1 RPC endpoints"
         )
     })
+}
+
+/// ADR-017 Increment 4b startup checks for a signed-spec node: reconcile the
+/// activation schedule with the adopted one, warn while fewer than 2f+1
+/// validators are enrolled, and check this validator's ML-DSA-44 seed
+/// against the key certified for it.
+fn adopt_hybrid_activation(
+    config: &config::NodeConfig,
+    chain: &chain_store::ChainStore,
+    tip: u64,
+) -> Result<()> {
+    use hybrid_activation::{AdoptionOutcome, LocalKeyStatus};
+
+    let activation = config
+        .vote_v4_activation_height
+        .zip(config.hybrid_activation_source);
+    match hybrid_activation::reconcile(
+        &config.data_dir,
+        &config.chain_id,
+        &config.network_genesis_hash,
+        activation,
+        tip,
+        |height| {
+            Ok(chain
+                .get_block_by_height(height)?
+                .map(|block| hybrid_activation::block_has_hybrid_certificate(&block)))
+        },
+    )
+    .context("ADR-017 hybrid activation schedule")?
+    {
+        AdoptionOutcome::Unscheduled => return Ok(()),
+        AdoptionOutcome::Unchanged(adoption) => tracing::info!(
+            activation_height = adoption.activation_height,
+            source = ?adoption.source,
+            "Hybrid signature activation scheduled"
+        ),
+        AdoptionOutcome::Adopted(adoption) => tracing::warn!(
+            activation_height = adoption.activation_height,
+            source = ?adoption.source,
+            tip,
+            "Adopted hybrid signature activation from the signed chain spec"
+        ),
+        AdoptionOutcome::Rescheduled { previous, current } => tracing::warn!(
+            previous = previous.activation_height,
+            current = ?current.as_ref().map(|adoption| adoption.activation_height),
+            tip,
+            "The signed chain spec moved hybrid signature activation before this node reached it"
+        ),
+    }
+    let Some(activation_height) = config.vote_v4_activation_height else {
+        return Ok(());
+    };
+
+    match hybrid_activation::readiness(config, tip) {
+        Ok(report) if !report.ready && tip < activation_height => tracing::warn!(
+            activation_height,
+            enrolled = report.enrolled_validators,
+            required = report.required_validators,
+            active = report.active_validators,
+            not_enrolled = ?report.not_enrolled,
+            "Fewer than 2f+1 active validators have an enrolled ML-DSA-44 key; PBFT halts at the activation height unless they enrol (this view may lag while the node syncs)"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "Cannot evaluate hybrid activation readiness"),
+    }
+
+    if !config.is_validator {
+        return Ok(());
+    }
+    let Some(keys) = config
+        .validator_signing_keys()
+        .map_err(anyhow::Error::msg)?
+    else {
+        return Ok(());
+    };
+    let authority = validator_set_history::verification_set_at(
+        &config.data_dir,
+        tip.saturating_add(1),
+        &config.validator_set,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let derived = keys
+        .hybrid
+        .as_ref()
+        .and_then(common::validator_signature::validator_mldsa44_pubkey_hex);
+    match hybrid_activation::check_local_pq_key(
+        &authority,
+        &keys.ed25519.public_key().to_hex(),
+        derived.as_deref(),
+    )
+    .map_err(anyhow::Error::msg)
+    .context("ADR-017 ML-DSA-44 key check against certified validator-set history")?
+    {
+        LocalKeyStatus::Enrolled => {
+            tracing::info!("ML-DSA-44 key matches the certified validator-set history")
+        }
+        LocalKeyStatus::NotEnrolled => tracing::warn!(
+            activation_height,
+            "This validator has no ML-DSA-44 key in the certified validator-set history; it cannot vote from the activation height until its enrolment is certified"
+        ),
+        LocalKeyStatus::NotInAuthority => {}
+    }
+    Ok(())
 }
 
 async fn validate_contract_addresses(config: &config::NodeConfig) -> Result<()> {
@@ -736,6 +840,12 @@ async fn main() -> Result<()> {
     }
     let tip = chain.tip_height()?;
     tracing::info!("  chain tip:   height={}", tip);
+    // ADR-017 Increment 4b: adopt the signed activation schedule before
+    // joining consensus, and check this validator's ML-DSA-44 key against the
+    // certified validator-set history rather than the bootstrap spec.
+    if chain_spec.is_some() {
+        adopt_hybrid_activation(&config, &chain, tip)?;
+    }
     // ADR-017: PBFT signatures are hybrid from the signed chain spec's
     // activation height; the environment cannot set it.
     let mut pbft_engine = crate::state::PbftEngine::with_config(consensus::pbft::PbftConfig {

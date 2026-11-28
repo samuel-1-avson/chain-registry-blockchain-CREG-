@@ -211,7 +211,8 @@ impl Remote {
             );
             return Ok(block);
         }
-        let params = &self.spec.consensus_params;
+        // Genesis parameters plus signed upgrades (ADR-017 decision 6).
+        let params = &self.spec.effective_consensus_params();
         verify_body(&block, params.consensus_encoding.as_deref())?;
         ensure!(
             block.header.status_root.is_some() == params.vote_v4_active_at(height),

@@ -229,6 +229,10 @@ fn public_routes(sse_bus: EventBus, ws_bus: EventBus) -> Router<SharedState> {
             "/v1/public/validator/admission-status",
             get(get_validator_admission_status),
         )
+        .route(
+            "/v1/public/consensus/hybrid-activation",
+            get(crate::hybrid_activation::readiness_handler),
+        )
         .route("/v1/public/blocks/:height", get(get_block_by_height))
         .route("/v1/public/blocks/hash/:hash", get(get_block_by_hash))
         .route("/v1/public/transactions/:canonical", get(get_transaction))

@@ -202,9 +202,148 @@ pub fn validator_mldsa44_pubkey_hex(key: &SigningKey) -> Option<String> {
     key.public_key().mldsa44_bytes().map(hex::encode)
 }
 
+/// Schema of [`HybridActivationReadinessV1`].
+pub const HYBRID_ACTIVATION_READINESS_SCHEMA: &str = "creg-hybrid-activation-readiness-v1";
+
+/// Active validators that must hold an enrolled ML-DSA-44 key for PBFT to
+/// stay live once hybrid signatures are mandatory: the 2f+1 quorum of
+/// `active` (ADR-017 §10.6). The small-cluster quorum is never used here.
+pub fn hybrid_enrollment_quorum(active: usize) -> usize {
+    if active == 0 {
+        0
+    } else {
+        2 * active / 3 + 1
+    }
+}
+
+/// Whether a chain can activate hybrid signatures without halting: at least
+/// [`hybrid_enrollment_quorum`] of the active validators in the certified
+/// authority have an ML-DSA-44 key (ADR-017 §10.6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HybridActivationReadinessV1 {
+    pub schema: String,
+    pub chain_id: String,
+    /// 64 lowercase hex characters, no `0x`.
+    pub genesis_hash: String,
+    pub tip_height: u64,
+    /// The scheduled activation height, if any.
+    pub activation_height: Option<u64>,
+    pub activation_source: Option<crate::ActivationSource>,
+    /// The height whose certified validator set was counted (`tip + 1`).
+    pub authority_height: u64,
+    pub active_validators: usize,
+    pub enrolled_validators: usize,
+    pub required_validators: usize,
+    pub ready: bool,
+    /// Ids of active validators without an ML-DSA-44 key, sorted.
+    pub not_enrolled: Vec<String>,
+}
+
+impl HybridActivationReadinessV1 {
+    /// Count enrolment in `authority`, the certified validator set at
+    /// `tip_height + 1`.
+    pub fn evaluate(
+        chain_id: &str,
+        genesis_hash: &str,
+        tip_height: u64,
+        activation_height: Option<u64>,
+        activation_source: Option<crate::ActivationSource>,
+        authority: &crate::ValidatorSet,
+    ) -> Self {
+        let active: Vec<&crate::Validator> = authority
+            .validators
+            .iter()
+            .filter(|validator| crate::validator_status_is_active(&validator.status))
+            .collect();
+        let is_enrolled = |validator: &crate::Validator| {
+            validator
+                .pq_pubkey
+                .as_deref()
+                .is_some_and(|pq| is_lower_hex_of_len(pq, MLDSA44_PUBLIC_KEY_HEX_LEN))
+        };
+        let enrolled = active.iter().filter(|v| is_enrolled(v)).count();
+        let mut not_enrolled: Vec<String> = active
+            .iter()
+            .filter(|v| !is_enrolled(v))
+            .map(|v| v.id.clone())
+            .collect();
+        not_enrolled.sort();
+        let required = hybrid_enrollment_quorum(active.len());
+        Self {
+            schema: HYBRID_ACTIVATION_READINESS_SCHEMA.to_string(),
+            chain_id: chain_id.to_string(),
+            genesis_hash: genesis_hash
+                .trim()
+                .trim_start_matches("0x")
+                .to_ascii_lowercase(),
+            tip_height,
+            activation_height,
+            activation_source,
+            authority_height: tip_height.saturating_add(1),
+            active_validators: active.len(),
+            enrolled_validators: enrolled,
+            required_validators: required,
+            ready: !active.is_empty() && enrolled >= required,
+            not_enrolled,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_needs_a_two_thirds_quorum_of_enrolled_active_validators() {
+        let pq = "ab".repeat(MLDSA44_PUBLIC_KEY_HEX_LEN / 2);
+        let validator = |id: &str, status: &str, pq_pubkey: Option<String>| crate::Validator {
+            id: id.into(),
+            status: status.into(),
+            pq_pubkey,
+            ..crate::Validator::default()
+        };
+        let set = |validators| crate::ValidatorSet::new(validators);
+        assert_eq!(hybrid_enrollment_quorum(0), 0);
+        assert_eq!(hybrid_enrollment_quorum(3), 3);
+        assert_eq!(hybrid_enrollment_quorum(4), 3);
+        assert_eq!(hybrid_enrollment_quorum(7), 5);
+
+        let two_of_four = set(vec![
+            validator("v1", "active", Some(pq.clone())),
+            validator("v2", "active", Some(pq.clone())),
+            validator("v3", "active", None),
+            validator("v4", "active", Some("not-a-key".into())),
+            validator("v5", "jailed", Some(pq.clone())),
+        ]);
+        let report = HybridActivationReadinessV1::evaluate(
+            "creg-test",
+            "0xAB",
+            9,
+            Some(50),
+            Some(crate::ActivationSource::Upgrade),
+            &two_of_four,
+        );
+        assert_eq!(report.active_validators, 4);
+        assert_eq!(report.enrolled_validators, 2);
+        assert_eq!(report.required_validators, 3);
+        assert!(!report.ready);
+        assert_eq!(report.not_enrolled, vec!["v3", "v4"]);
+        assert_eq!(report.authority_height, 10);
+        assert_eq!(report.genesis_hash, "ab");
+
+        let three_of_four = set(vec![
+            validator("v1", "active", Some(pq.clone())),
+            validator("v2", "active", Some(pq.clone())),
+            validator("v3", "active", Some(pq.clone())),
+            validator("v4", "active", None),
+        ]);
+        assert!(
+            HybridActivationReadinessV1::evaluate("c", "00", 0, None, None, &three_of_four).ready
+        );
+        assert!(
+            !HybridActivationReadinessV1::evaluate("c", "00", 0, None, None, &set(vec![])).ready
+        );
+    }
 
     fn keys() -> (SigningKey, SigningKey) {
         let ed_seed = [7u8; 32];
