@@ -1,6 +1,6 @@
 # ADR-017: Hybrid Ed25519 + ML-DSA-44 signatures
 
-- **Status:** Proposed (2026-11-21). Approach (hybrid, not replacement) chosen by the maintainer on 2026-11-21. Increment 1 (the scheme abstraction, no behaviour change) and Increment 2 (2a + 2b + 2c: ML-DSA-44/hybrid primitives, ACVP & malformed-corpus tests, key file v2, `creg keygen --scheme hybrid`, JS verifier, and Rust/JS differential corpus check) are implemented, Increment 3 (key binding in the chain spec, registration API, gossip and admission) on 2026-11-27, and Increments 3b and 3c (onboarding sends the binding; quorum-certified key enrollment for existing validators) on 2026-11-28. Increment 4 is split into 4a (height-gated hybrid PBFT, view-change, re-proposal and validator-set transition signatures, deduplicated gossip, launcher key wiring; implemented 2026-11-28, no chain spec schedules activation), 4b (the activation mechanism for a live chain and a local four-validator run across the height) and 4c (ML-DSA-44 key rotation); see sections 10.1 to 10.5. Decisions 1, 2, 4 and 6 are decided, decision 3 is deferred to Increment 5, and decisions 5 and 7 are open (section 9).
+- **Status:** Proposed (2026-11-21). Approach (hybrid, not replacement) chosen by the maintainer on 2026-11-21. Increment 1 (the scheme abstraction, no behaviour change) and Increment 2 (2a + 2b + 2c: ML-DSA-44/hybrid primitives, ACVP & malformed-corpus tests, key file v2, `creg keygen --scheme hybrid`, JS verifier, and Rust/JS differential corpus check) are implemented, Increment 3 (key binding in the chain spec, registration API, gossip and admission) on 2026-11-27, and Increments 3b and 3c (onboarding sends the binding; quorum-certified key enrollment for existing validators) on 2026-11-28. Increment 4 is split into 4a (height-gated hybrid PBFT, view-change, re-proposal and validator-set transition signatures, deduplicated gossip, launcher key wiring; implemented 2026-11-28, no chain spec schedules activation), 4b (the activation mechanism for a live chain and a local four-validator run across the height; implemented 2026-11-28, no activation is signed for R7) and 4c (ML-DSA-44 key rotation); see sections 10.1 to 10.6. Decisions 1, 2, 4 and 6 are decided, decision 3 is deferred to Increment 5, and decisions 5 and 7 are open (section 9).
 - **Context/problem:** every CREG-native signature is Ed25519: PBFT votes, package votes, view changes, validator-set transitions, the chain spec, weak-subjectivity checkpoints, the transparency log and its witnesses, publisher and namespace-controller signatures, revocations, and threshold-decryption shares. A large enough quantum computer breaks Ed25519 by recovering the private key from the public key, and every validator and publisher public key is public. Today Ed25519 and ML-DSA-44 offer about the same classical security (roughly 128-bit; ML-DSA-44 is NIST category 2). The reason to migrate is quantum resistance, not classical strength.
 - **Options:** (a) keep Ed25519; (b) replace Ed25519 with ML-DSA-44; (c) hybrid: every signature carries both, and both must verify.
 - **Decision:** (c). Ed25519 protects against a bug in the young ML-DSA implementations; ML-DSA-44 protects against a quantum attacker. Forging a hybrid signature needs both broken. Scheme identifier `hybrid-ed25519-mldsa44-v1`. Rolled out behind a consensus activation height, following the CR-07 activation pattern.
@@ -235,5 +235,41 @@ Maintainer decisions for Increment 4 (2026-11-28): a signed upgrade field outsid
   - Package votes (`creg-vote-v4`) and committee certificates were made hybrid under ADR-019. VRF proofs keep the Ed25519 half (section 2).
   - Startup still compares the ML-DSA-44 seed with the bootstrap spec's `pq_pubkey`. For a member enrolled by 3c that key is in certified history, not the spec, so 4b must check against certified history before any activation is signed.
 - **4b and 4c.** 4b: the signed activation field outside the genesis hash, startup checks against certified history, refusing activation while fewer than `2f+1` validators are enrolled, and a local four-validator run across `H`. 4c: ML-DSA-44 key rotation.
+
+### 10.6 Increment 4b result (2026-11-28)
+
+A running chain can now schedule `H` (decision 6), and four local validators cross it. No spec in the repository schedules an activation, and none is signed for R7.
+
+- **The signed field (`common/src/chain_spec.rs`).**
+  - `ChainSpec.consensus_upgrades.hybrid_signature_activation_height` is omitted when unset, so existing specs keep their bytes and signatures. `ConsensusUpgrades` rejects unknown fields.
+  - The spec signature covers it, since it signs the whole spec. `compute_genesis_hash` does not, so scheduling `H` keeps the chain's identity and history.
+  - A binary that predates the field drops it when parsing. The signature then no longer verifies, and that binary refuses the spec instead of running without the upgrade.
+  - The height comes from exactly one place: `consensus_params` (part of genesis) or `consensus_upgrades`, never both. An upgrade cannot activate at height 0.
+  - Every rule reads `effective_consensus_params()` or `hybrid_activation()`. `consensus_params` stays the record that the genesis hash commits to. The readers are node startup, the resolver's light client, the indexer, `creg evidence` and `creg-consensusd`.
+- **Adoption record (`node/src/hybrid_activation.rs`, data directory `hybrid-activation.json`).**
+  - At startup, after the chain store opens and before PBFT starts, a signed-spec node records the schedule it runs under: chain ID, genesis hash, `H`, source, and the tip at adoption.
+  - It refuses an upgrade with `H ≤ tip`: those blocks were accepted under classical rules. The exception is canonical history that already switches to hybrid certificates exactly at `H`; that rebuilds a lost record.
+  - A genesis-scheduled `H` is recorded at any tip.
+  - A later spec may move or withdraw `H` only while `tip + 1` is below both the old and the new height. The rules for a height depend only on whether it is at least `H`, so nothing this node accepted or voted on changes meaning. Otherwise the node refuses to start.
+  - A record for another chain, or a malformed record, is refused.
+  - Moving `H` still needs every node restarted with the new spec before either height.
+- **Key check against certified history.** Startup no longer requires the bootstrap entry to carry the validator's `pq_pubkey`, because a validator enrolled by 3c has its key only in certified history. It still fails when a bootstrap key is present and differs.
+  - Once the chain store is open, a validator compares its seed with the key certified for it in the set at `tip + 1` (`verification_set_at`). A different key, or a certified key with no seed, stops startup.
+  - A validator with no certified key gets a warning: it cannot vote from `H` until its enrolment is certified.
+- **Refusing activation below `2f+1` enrolment.**
+  - `GET /v1/public/consensus/hybrid-activation` returns `HybridActivationReadinessV1` (`common::validator_signature`). It reports the schedule and its source, the tip, the active validators in the certified set at `tip + 1`, how many have an ML-DSA-44 key, the `2n/3 + 1` requirement (the small-cluster quorum is never used), `ready`, and the ids not enrolled.
+  - `creg chain-spec schedule-hybrid-activation <spec> --height H [--node-url URL] [--min-lead 720] --out <file>` writes the unsigned upgraded spec. It refuses when the node's chain ID or genesis differs from the spec, when an activation is already scheduled in the spec or on the node, when `H ≤ tip + min-lead`, or when the chain is not `ready`. The operator then signs the output with the chain-spec key (`sign_chain_spec`) and rolls it out to every node before the tip reaches `H`. `creg chain-spec validate` prints the schedule.
+  - The node itself only warns while `tip < H` and fewer than `2f+1` are enrolled. A hard startup gate would stop a node that is still syncing, whose view of enrolment lags the chain. The CLI gate is the refusal. Enrolment can still change between scheduling and `H`, so operators re-check the endpoint before `H`.
+- **Four-validator run (`node/tests/hybrid_activation_rehearsal.rs`).**
+  - Four in-process validators with Ed25519 and ML-DSA-44 keys run PBFT over a loopback libp2p mesh, with `H = 3` from an upgrade source.
+  - Every node adopts the schedule and reports 4 of 4 enrolled (3 required).
+  - Blocks 1 and 2 carry classical certificates with no ML-DSA-44 component and no `status_root`.
+  - Blocks 3 to 5 carry a `status_root`, and every COMMIT signature verifies as hybrid over `M'`; its Ed25519 half alone does not verify as a classical signature.
+  - All four nodes agree on every block.
+  - Against the stored history, the adoption record then refuses a spec that moves `H` to 15 or withdraws it, and a deleted record is rebuilt from the hybrid blocks but not for `H = 4`.
+- **Not covered by 4b.**
+  - ML-DSA-44 key rotation (4c).
+  - The observer canary and the R7 rollout. R7 needs this build on every node and `2f+1` enrolled validators before anyone signs a spec with `consensus_upgrades`.
+  - Using the same field for CR-07's activation height (decision 6) is left for when CR-07 activates.
 
 Test requirements across increments: ACVP vectors; the malformed corpus; stripped-component and swapped-component rejection; an Ed25519 component over `M'` must fail as a legacy signature over `M`; height-boundary tests on both sides of `H`; certificate-size tests at the largest supported validator count; and replay of the full pre-`H` chain on the new binary.

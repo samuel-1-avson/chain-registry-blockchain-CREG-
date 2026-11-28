@@ -116,5 +116,9 @@ path = "tests/high_throughput_stress_test.rs"
 name = "admission_rehearsal"
 path = "tests/admission_rehearsal.rs"
 
+[[test]]
+name = "hybrid_activation_rehearsal"
+path = "tests/hybrid_activation_rehearsal.rs"
+
 [lints]
 workspace = true

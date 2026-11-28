@@ -83,7 +83,7 @@ pub fn verify_witness_offline_with_verification(
         );
     }
 
-    let require_hybrid = spec.consensus_params.vote_v4_active_at(height);
+    let require_hybrid = spec.effective_consensus_params().vote_v4_active_at(height);
 
     let pk = validator.verifying_key(require_hybrid).with_context(|| {
         format!(
@@ -463,6 +463,7 @@ mod tests {
                 signing_key_pubkey_hex: "00".repeat(32),
                 detached_signature_url: String::new(),
             },
+            consensus_upgrades: Default::default(),
         };
         spec.genesis_hash = spec.compute_genesis_hash().unwrap();
         spec

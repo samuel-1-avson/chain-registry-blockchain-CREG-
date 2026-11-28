@@ -452,13 +452,10 @@ impl AuthorityTimeline {
             {
                 bail!("authority transition at height 1 does not anchor to signed genesis");
             }
-            // ADR-017: the signed spec's activation height decides the
-            // transition's signature scheme.
+            // ADR-017: the signed spec's activation height (genesis or a
+            // signed upgrade) decides the transition's signature scheme.
             transition
-                .validate_against(
-                    &current,
-                    spec.consensus_params.hybrid_signature_activation_height,
-                )
+                .validate_against(&current, spec.hybrid_signature_activation_height())
                 .map_err(anyhow::Error::msg)?;
             if phase_c
                 && transition
@@ -1259,13 +1256,16 @@ pub fn verify_proof_bundle(
     )?;
     let genesis_hash = spec.canonical_genesis_block_for_client()?.hash();
     verify_checkpoint_anchor(checkpoint, &genesis_hash, bundle)?;
+    // The rules in force: genesis parameters plus signed upgrades (ADR-017
+    // decision 6).
+    let params = spec.effective_consensus_params();
 
     verify_pbft_consensus_with_params(
         &bundle.tip_block_hash,
         &bundle.tip_header,
         &timeline.set_at(bundle.tip_height).validators,
         &bundle.tip_commit_signatures,
-        &spec.consensus_params,
+        &params,
     )?;
 
     verify_header(
@@ -1283,7 +1283,7 @@ pub fn verify_proof_bundle(
         &bundle.publication_header,
         &timeline.set_at(bundle.publication_height).validators,
         &bundle.publication_commit_signatures,
-        &spec.consensus_params,
+        &params,
     )?;
 
     let encoding = spec.consensus_params.consensus_encoding.as_deref();
@@ -1322,7 +1322,7 @@ pub fn verify_proof_bundle(
         canonical,
         &record,
         &timeline,
-        &spec.consensus_params,
+        &params,
         bundle.publication_height,
         options.require_v4_quorum,
     )?;
@@ -1330,25 +1330,12 @@ pub fn verify_proof_bundle(
         bail!("proof bundle quorum label does not match proven publication transaction");
     }
 
-    let status_state = if spec.consensus_params.vote_v4_active_at(bundle.tip_height) {
+    let status_state = if params.vote_v4_active_at(bundle.tip_height) {
         verify_post_activation_status(
-            canonical,
-            package,
-            version,
-            bundle,
-            &record,
-            &timeline,
-            &spec.consensus_params,
-            now,
+            canonical, package, version, bundle, &record, &timeline, &params, now,
         )?
     } else {
-        verify_pre_activation_status(
-            canonical,
-            bundle,
-            &record,
-            &timeline,
-            &spec.consensus_params,
-        )?
+        verify_pre_activation_status(canonical, bundle, &record, &timeline, &params)?
     };
 
     Ok(VerifiedProofBundle {
@@ -1885,6 +1872,7 @@ mod tests {
                     signing_key_pubkey_hex: spec_signing_key.public_key().to_hex(),
                     detached_signature_url: "https://spec.example/chain-spec.json.sig".into(),
                 },
+                consensus_upgrades: Default::default(),
             };
             spec.genesis_hash = spec.compute_genesis_hash().unwrap();
 
@@ -1977,7 +1965,10 @@ mod tests {
             decision: Option<QuarantineOutcomeV1>,
             witness_digest: Option<&str>,
         ) -> common::CommitteeQuorumCertificateV1 {
-            let hybrid = self.spec.consensus_params.vote_v4_active_at(height);
+            let hybrid = self
+                .spec
+                .effective_consensus_params()
+                .vote_v4_active_at(height);
             let committee = consensus::vote_v4::full_set_committee(&self.validators);
             let mut qc = common::CommitteeQuorumCertificateV1::new(
                 domain,
@@ -2164,7 +2155,7 @@ mod tests {
         let (pkg, ver) = split_canonical(canonical).unwrap();
         let rec = tx.published_record().unwrap().clone();
         let (merkle_root, tx_hash, path) = fx.merkle_for_txs(std::slice::from_ref(&tx), 0);
-        let active = fx.spec.consensus_params.vote_v4_active_at(1);
+        let active = fx.spec.effective_consensus_params().vote_v4_active_at(1);
         let (status_root, status_leaf, status_proof) = if active {
             let mut tree = common::StatusTree::new();
             let leaf = common::StatusLeafV1 {
@@ -2244,6 +2235,55 @@ mod tests {
         assert_eq!(verified.quorum, QuorumLabelV1::V4Quorum);
         assert!(verified.certified);
         assert!(verified.status_proven_by_smt);
+    }
+
+    #[test]
+    fn hybrid_activation_from_a_signed_upgrade_verifies_like_one_from_genesis() {
+        let mut fx = ProofFixture::new(Some(common::PHASE_C_CONSENSUS_ENCODING), None);
+        fx.spec
+            .consensus_upgrades
+            .hybrid_signature_activation_height = Some(1);
+        // ADR-017 decision 6: the upgrade keeps the chain identity.
+        assert_eq!(
+            fx.spec.compute_genesis_hash().unwrap(),
+            fx.spec.genesis_hash
+        );
+        assert!(fx
+            .spec
+            .verify_signature(&fx.sign_spec(), &fx.spec_signing_key.public_key().to_hex())
+            .is_ok());
+        let now = Utc::now();
+        let canonical = "npm:@scope/upgraded@1.0.0";
+        let rec = fx.record(canonical, PackageStatus::Verified);
+        let tx = fx.publish_authorized_tx(rec, 1);
+        let bundle =
+            build_single_block_verified_bundle(&fx, canonical, tx, QuorumLabelV1::V4Quorum, now);
+
+        let verified = verify_proof_bundle(
+            canonical,
+            &bundle,
+            &fx.spec,
+            None,
+            &VerifyOptions::default(),
+            now,
+        )
+        .expect("an upgrade-scheduled activation verifies like a genesis one");
+        assert_eq!(verified.quorum, QuorumLabelV1::V4Quorum);
+        assert!(verified.status_proven_by_smt);
+
+        // Rules that ignore the upgrade expect classical consensus and
+        // reject the hybrid commit.
+        let mut without_upgrade = fx.spec.clone();
+        without_upgrade.consensus_upgrades = Default::default();
+        assert!(verify_proof_bundle(
+            canonical,
+            &bundle,
+            &without_upgrade,
+            None,
+            &VerifyOptions::default(),
+            now,
+        )
+        .is_err());
     }
 
     #[test]

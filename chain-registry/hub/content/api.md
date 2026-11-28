@@ -35,6 +35,7 @@ Public health (no auth): `GET /v1/health` and `GET /v1/public/health`.
 | GET | `/v1/public/packages/:canonical` | Package metadata |
 | GET | `/v1/public/blocks` | Paginated blocks |
 | GET | `/v1/public/blocks/:height` | Block by height |
+| GET | `/v1/public/consensus/hybrid-activation` | Scheduled hybrid-signature activation height, and whether 2f+1 active validators have an ML-DSA-44 key (ADR-017) |
 
 Publisher and validator routes require the appropriate credentials — see Swagger for auth headers and request bodies.
 

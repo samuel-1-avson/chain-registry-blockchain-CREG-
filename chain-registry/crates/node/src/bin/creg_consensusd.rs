@@ -54,7 +54,7 @@ impl ConsensusDaemonInfo {
         let (chain_id, hybrid_active, active_validators) = match spec {
             Some(s) => (
                 env_chain_id.unwrap_or_else(|| s.chain_id.clone()),
-                s.consensus_params.vote_v4_active_at(tip_height),
+                s.effective_consensus_params().vote_v4_active_at(tip_height),
                 s.validator_set
                     .validators
                     .iter()

@@ -38,6 +38,42 @@ pub struct ChainSpec {
     #[serde(default, skip_serializing_if = "Support::is_empty")]
     pub support: Support,
     pub signing: Signing,
+    /// ADR-017 decision 6: consensus upgrades scheduled on a running chain.
+    /// The spec signature covers them (it signs the whole spec), but the
+    /// genesis hash does not, so scheduling one keeps the chain's identity and
+    /// history. A binary that predates this field drops it when parsing, so
+    /// the signature no longer verifies and that binary refuses the spec
+    /// rather than silently ignoring the upgrade. Read the rules in force
+    /// through [`ChainSpec::effective_consensus_params`].
+    #[serde(default, skip_serializing_if = "ConsensusUpgrades::is_empty")]
+    pub consensus_upgrades: ConsensusUpgrades,
+}
+
+/// Signed consensus upgrades outside the genesis hash (ADR-017 decision 6).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConsensusUpgrades {
+    /// First height whose consensus signatures are hybrid Ed25519 +
+    /// ML-DSA-44, for a chain whose genesis `consensus_params` did not
+    /// schedule it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_signature_activation_height: Option<u64>,
+}
+
+impl ConsensusUpgrades {
+    pub fn is_empty(&self) -> bool {
+        self.hybrid_signature_activation_height.is_none()
+    }
+}
+
+/// Where a scheduled hybrid activation height comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationSource {
+    /// The genesis `consensus_params`, part of the chain's identity.
+    Genesis,
+    /// A signed `consensus_upgrades` entry added to a running chain.
+    Upgrade,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -292,6 +328,7 @@ impl ChainSpec {
         if self.genesis_hash != self.compute_genesis_hash()? {
             anyhow::bail!("signed spec's declared genesis does not match its consensus payload");
         }
+        self.validate_consensus_upgrades()?;
         let bootstrap = self.to_runtime_validator_set();
         crate::validate_validator_identities(&bootstrap).map_err(anyhow::Error::msg)?;
         self.validate_pq_key_bindings()?;
@@ -323,6 +360,51 @@ impl ChainSpec {
             }
         }
         Ok(())
+    }
+
+    /// A hybrid activation height comes from exactly one place, and an
+    /// upgrade cannot activate at genesis.
+    fn validate_consensus_upgrades(&self) -> anyhow::Result<()> {
+        match (
+            self.consensus_params.hybrid_signature_activation_height,
+            self.consensus_upgrades.hybrid_signature_activation_height,
+        ) {
+            (Some(_), Some(_)) => anyhow::bail!(
+                "hybrid_signature_activation_height is set both in consensus_params and in consensus_upgrades"
+            ),
+            (_, Some(0)) => anyhow::bail!(
+                "consensus_upgrades.hybrid_signature_activation_height must be above genesis"
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The scheduled hybrid signature activation height and where it comes
+    /// from (ADR-017).
+    pub fn hybrid_activation(&self) -> Option<(u64, ActivationSource)> {
+        match (
+            self.consensus_params.hybrid_signature_activation_height,
+            self.consensus_upgrades.hybrid_signature_activation_height,
+        ) {
+            (Some(height), _) => Some((height, ActivationSource::Genesis)),
+            (None, Some(height)) => Some((height, ActivationSource::Upgrade)),
+            (None, None) => None,
+        }
+    }
+
+    /// The scheduled hybrid signature activation height, from genesis or a
+    /// signed upgrade.
+    pub fn hybrid_signature_activation_height(&self) -> Option<u64> {
+        self.hybrid_activation().map(|(height, _)| height)
+    }
+
+    /// The consensus parameters in force: the genesis parameters with the
+    /// signed upgrades applied. Every rule decision uses these;
+    /// `consensus_params` stays the record that the genesis hash commits to.
+    pub fn effective_consensus_params(&self) -> ConsensusParams {
+        let mut params = self.consensus_params.clone();
+        params.hybrid_signature_activation_height = self.hybrid_signature_activation_height();
+        params
     }
 
     /// Every bootstrap `pq_pubkey` must carry a `creg-pq-binding-v1` proof
@@ -700,7 +782,136 @@ mod tests {
                 detached_signature_url: "https://testnet.creg-testnet.example/chain-spec.json.sig"
                     .into(),
             },
+            consensus_upgrades: ConsensusUpgrades::default(),
         }
+    }
+
+    /// A spec with four real Ed25519 validators, so identity validation
+    /// passes in every build.
+    fn four_validator_spec() -> ChainSpec {
+        let mut spec = test_spec();
+        spec.consensus_params.consensus_encoding =
+            Some(crate::PHASE_C_CONSENSUS_ENCODING.to_string());
+        spec.validator_set.validators = (0..4)
+            .map(|i| {
+                let sk = crate::crypto::SigningKey::from_ed25519_seed(&[i as u8 + 10; 32]);
+                ValidatorSpecEntry {
+                    id: format!("val-{i}"),
+                    alias: format!("val-{i}"),
+                    pubkey: sk.public_key().to_hex(),
+                    eth_address: format!("0x{:040x}", i + 1),
+                    stake: 100,
+                    reputation: 100,
+                    status: "active".into(),
+                    pq_pubkey: None,
+                    pq_binding_signature: None,
+                }
+            })
+            .collect();
+        rehash(spec)
+    }
+
+    #[test]
+    fn a_signed_upgrade_schedules_hybrid_activation_without_changing_chain_identity() {
+        let spec = four_validator_spec();
+        spec.validate_consensus_identity_for_client().unwrap();
+        let genesis = spec.compute_genesis_hash().unwrap();
+        let signing_key = crate::crypto::SigningKey::from_ed25519_seed(&[21u8; 32]);
+        let sign = |spec: &ChainSpec| {
+            let message = format!(
+                "{}|{}",
+                SPEC_SIGNATURE_DOMAIN,
+                spec.canonical_json_for_signing().unwrap()
+            );
+            signing_key.sign(message.as_bytes()).to_hex()
+        };
+        let pubkey = signing_key.public_key().to_hex();
+
+        // Unset: omitted, so existing specs keep their bytes and signatures.
+        let value = serde_json::to_value(&spec).unwrap();
+        assert!(value.get("consensus_upgrades").is_none());
+        assert_eq!(spec.hybrid_activation(), None);
+        let classical_signature = sign(&spec);
+
+        let mut upgraded = spec.clone();
+        upgraded
+            .consensus_upgrades
+            .hybrid_signature_activation_height = Some(500);
+        // Same chain identity; the activation is in force.
+        assert_eq!(upgraded.compute_genesis_hash().unwrap(), genesis);
+        upgraded.validate_consensus_identity_for_client().unwrap();
+        assert_eq!(
+            upgraded.hybrid_activation(),
+            Some((500, ActivationSource::Upgrade))
+        );
+        assert!(upgraded.effective_consensus_params().vote_v4_active_at(500));
+        assert!(!upgraded.effective_consensus_params().vote_v4_active_at(499));
+        assert_eq!(
+            upgraded.consensus_params.hybrid_signature_activation_height, None,
+            "the genesis-hashed parameters are never rewritten"
+        );
+        // The spec signature covers the upgrade: the old signature no longer
+        // verifies, and a signature over the upgraded spec does.
+        assert!(upgraded
+            .verify_signature(&classical_signature, &pubkey)
+            .is_err());
+        upgraded
+            .verify_signature(&sign(&upgraded), &pubkey)
+            .unwrap();
+        // A parser that does not know the field (an older binary) loses it,
+        // so that binary cannot verify the new signature.
+        let mut forgotten = upgraded.clone();
+        forgotten.consensus_upgrades = ConsensusUpgrades::default();
+        assert!(forgotten
+            .verify_signature(&sign(&upgraded), &pubkey)
+            .is_err());
+
+        // Round trip, unknown fields refused.
+        let json = serde_json::to_value(&upgraded).unwrap();
+        assert_eq!(
+            json["consensus_upgrades"]["hybrid_signature_activation_height"],
+            500
+        );
+        let decoded: ChainSpec = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(decoded, upgraded);
+        let mut unknown = json;
+        unknown["consensus_upgrades"]["namespace_authority_activation_height"] =
+            serde_json::json!(9);
+        assert!(serde_json::from_value::<ChainSpec>(unknown).is_err());
+    }
+
+    #[test]
+    fn hybrid_activation_comes_from_exactly_one_place() {
+        let mut genesis_scheduled = four_validator_spec();
+        genesis_scheduled
+            .consensus_params
+            .hybrid_signature_activation_height = Some(40);
+        let genesis_scheduled = rehash(genesis_scheduled);
+        genesis_scheduled
+            .validate_consensus_identity_for_client()
+            .unwrap();
+        assert_eq!(
+            genesis_scheduled.hybrid_activation(),
+            Some((40, ActivationSource::Genesis))
+        );
+
+        let mut both = genesis_scheduled.clone();
+        both.consensus_upgrades.hybrid_signature_activation_height = Some(40);
+        assert!(both
+            .validate_consensus_identity_for_client()
+            .unwrap_err()
+            .to_string()
+            .contains("both"));
+
+        let mut at_genesis = four_validator_spec();
+        at_genesis
+            .consensus_upgrades
+            .hybrid_signature_activation_height = Some(0);
+        assert!(at_genesis
+            .validate_consensus_identity_for_client()
+            .unwrap_err()
+            .to_string()
+            .contains("above genesis"));
     }
 
     #[test]
