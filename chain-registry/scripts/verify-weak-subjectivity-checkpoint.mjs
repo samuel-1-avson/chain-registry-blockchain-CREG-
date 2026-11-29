@@ -15,6 +15,24 @@ import {
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// ADR-017 §10.10: hybrid checkpoint witnesses are verified with the pinned
+// pure-JS verifier in scripts/hybrid-verifier (install it with
+// `npm ci --prefix scripts/hybrid-verifier --ignore-scripts`). Classical
+// checkpoints need nothing beyond Node, so the import is optional.
+let hybridVerifier = null;
+try {
+  hybridVerifier = await import("./hybrid-verifier/verifier.mjs");
+} catch {
+  hybridVerifier = null;
+}
+
+/** Whether this installation can verify hybrid checkpoint witnesses. */
+export function hybridVerificationAvailable() {
+  return hybridVerifier !== null;
+}
+
+export const HYBRID_SCHEME_ID = "hybrid-ed25519-mldsa44-v1";
+
 export const CHECKPOINT_EVIDENCE_DOMAIN =
   "creg-weak-subjectivity-checkpoint-evidence-v1";
 export const CHECKPOINT_EVIDENCE_KIND =
@@ -29,6 +47,9 @@ const MAX_INPUT_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_PRIVATE_KEY_BYTES = 64 * 1024;
 const LOWER_HASH_RE = /^[0-9a-f]{64}$/u;
 const LOWER_SIGNATURE_RE = /^[0-9a-f]{128}$/u;
+// ADR-017: ML-DSA-44 public key (1,312 bytes) and signature (2,420 bytes).
+const LOWER_MLDSA44_PUBLIC_KEY_RE = /^[0-9a-f]{2624}$/u;
+const LOWER_MLDSA44_SIGNATURE_RE = /^[0-9a-f]{4840}$/u;
 const UTC_SECONDS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
@@ -168,11 +189,11 @@ function normalizeValidator(value, path) {
   requireExactKeys(
     value,
     ["id", "alias", "pubkey", "stake", "reputation", "status"],
-    ["eth_address", "performance_score", "contribution_count"],
+    ["eth_address", "performance_score", "contribution_count", "pq_pubkey"],
     path,
   );
   const pubkey = requireLowerHash(value.pubkey, `${path}.pubkey`);
-  return {
+  const normalized = {
     // Keep this field order synchronized with common::Validator. Rust's
     // serde_json serializer uses declaration order for the consensus hash.
     id: requireString(value.id, `${path}.id`),
@@ -201,6 +222,17 @@ function normalizeValidator(value, path) {
       0xffff_ffff,
     ),
   };
+  // ADR-017: Rust serializes the optional ML-DSA-44 key last, only when set.
+  if (value.pq_pubkey !== undefined) {
+    if (
+      typeof value.pq_pubkey !== "string" ||
+      !LOWER_MLDSA44_PUBLIC_KEY_RE.test(value.pq_pubkey)
+    ) {
+      fail(`${path}.pq_pubkey must be a lowercase 1,312-byte ML-DSA-44 key`);
+    }
+    normalized.pq_pubkey = value.pq_pubkey;
+  }
+  return normalized;
 }
 
 export function normalizeValidatorSet(value, path = "validator_set") {
@@ -220,12 +252,19 @@ export function normalizeValidatorSet(value, path = "validator_set") {
   );
   const ids = new Set();
   const pubkeys = new Set();
+  const pqPubkeys = new Set();
   for (const validator of validators) {
     if (ids.has(validator.id)) {
       fail(`${path} contains duplicate validator identity ${validator.id}`);
     }
     if (pubkeys.has(validator.pubkey)) {
       fail(`${path} contains duplicate validator public key`);
+    }
+    if (validator.pq_pubkey !== undefined) {
+      if (pqPubkeys.has(validator.pq_pubkey)) {
+        fail(`${path} contains duplicate validator ML-DSA-44 key`);
+      }
+      pqPubkeys.add(validator.pq_pubkey);
     }
     ids.add(validator.id);
     pubkeys.add(validator.pubkey);
@@ -238,10 +277,10 @@ function normalizeTransitionSignature(value, path) {
   requireExactKeys(
     value,
     ["validator_id", "validator_pubkey", "signature"],
-    [],
+    ["pq_signature"],
     path,
   );
-  return {
+  const normalized = {
     validator_id: requireString(value.validator_id, `${path}.validator_id`),
     validator_pubkey: requireLowerHash(
       value.validator_pubkey,
@@ -249,6 +288,17 @@ function normalizeTransitionSignature(value, path) {
     ),
     signature: requireLowerSignature(value.signature, `${path}.signature`),
   };
+  // ADR-017: the ML-DSA-44 half of a hybrid witness, serialized last.
+  if (value.pq_signature !== undefined) {
+    if (
+      typeof value.pq_signature !== "string" ||
+      !LOWER_MLDSA44_SIGNATURE_RE.test(value.pq_signature)
+    ) {
+      fail(`${path}.pq_signature must be a lowercase 2,420-byte ML-DSA-44 signature`);
+    }
+    normalized.pq_signature = value.pq_signature;
+  }
+  return normalized;
 }
 
 export function normalizeCheckpoint(value, path = "checkpoint") {
@@ -293,6 +343,12 @@ export function normalizeCheckpoint(value, path = "checkpoint") {
     }
     signerIds.add(signature.validator_id);
   }
+  const hybridWitnesses = transitionSignatures.filter(
+    (signature) => signature.pq_signature !== undefined,
+  ).length;
+  if (hybridWitnesses !== 0 && hybridWitnesses !== transitionSignatures.length) {
+    fail(`${path} witness mixes Ed25519 and hybrid signatures`);
+  }
 
   const checkpoint = {
     // Keep this field order synchronized with
@@ -326,15 +382,47 @@ export function normalizeCheckpoint(value, path = "checkpoint") {
   return checkpoint;
 }
 
+function isActiveStatus(status) {
+  // common::validator_status_is_active
+  return ["online", "self", "active"].includes(status.trim().toLowerCase());
+}
+
 export function validatorSetHash(value) {
   const set = normalizeValidatorSet(value);
-  const validators = [...set.validators].sort(
-    (left, right) =>
-      compareRustStrings(left.id, right.id) ||
-      compareRustStrings(left.pubkey.toLowerCase(), right.pubkey.toLowerCase()),
-  );
+  const validators = [...set.validators]
+    .sort(
+      (left, right) =>
+        compareRustStrings(left.id, right.id) ||
+        compareRustStrings(left.pubkey.toLowerCase(), right.pubkey.toLowerCase()),
+    )
+    // Like common::canonical_validator_set_hash: node-local liveness labels
+    // collapse to "active", and identities hash lowercase.
+    .map((validator) => ({
+      ...validator,
+      eth_address: validator.eth_address.toLowerCase(),
+      status: isActiveStatus(validator.status) ? "active" : validator.status,
+    }));
   // Rust hashes serde_json::to_vec(&validators), not the ValidatorSet wrapper.
   return sha256Hex(JSON.stringify(validators));
+}
+
+/**
+ * ADR-017 height rule for a checkpoint witness: hybrid at or above the
+ * activation height, Ed25519 below it or when none is scheduled.
+ */
+export function hybridSignaturesRequired(hybridActivationHeight, height) {
+  return (
+    hybridActivationHeight !== null &&
+    hybridActivationHeight !== undefined &&
+    height >= hybridActivationHeight
+  );
+}
+
+function normalizeActivationHeight(value, path) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return requireSafeInteger(value, path);
 }
 
 export function transitionMessage(checkpointInput) {
@@ -384,8 +472,56 @@ function publicKeyFromRawHex(value, path) {
   });
 }
 
-export function validateCheckpointQuorum(checkpointInput, previousSetInput) {
+function verifyWitnessSignature(validator, witness, message, hybrid, index) {
+  if (!hybrid) {
+    if (witness.pq_signature !== undefined) {
+      fail(
+        `checkpoint witness ${index} is hybrid but the checkpoint is below the hybrid activation height (or none is scheduled)`,
+      );
+    }
+    return verifyMessage(
+      null,
+      message,
+      publicKeyFromRawHex(validator.pubkey, `prior signer ${validator.id}`),
+      Buffer.from(witness.signature, "hex"),
+    );
+  }
+  if (witness.pq_signature === undefined) {
+    fail(
+      `checkpoint witness ${index} is Ed25519-only but the checkpoint is at or above the hybrid activation height`,
+    );
+  }
+  if (validator.pq_pubkey === undefined) {
+    fail(`checkpoint witness ${index} signer ${validator.id} has no ML-DSA-44 key in the prior set`);
+  }
+  if (!hybridVerifier) {
+    fail(
+      "hybrid checkpoint verification needs the pinned JS verifier: npm ci --prefix scripts/hybrid-verifier --ignore-scripts",
+    );
+  }
+  return hybridVerifier.verifyHybridSignatureParts({
+    ed25519Pk: Buffer.from(validator.pubkey, "hex"),
+    mldsa44Pk: Buffer.from(validator.pq_pubkey, "hex"),
+    ed25519Sig: Buffer.from(witness.signature, "hex"),
+    mldsa44Sig: Buffer.from(witness.pq_signature, "hex"),
+    message,
+  }).valid;
+}
+
+export function validateCheckpointQuorum(
+  checkpointInput,
+  previousSetInput,
+  hybridActivationHeight = null,
+) {
   const checkpoint = normalizeCheckpoint(checkpointInput);
+  const activationHeight = normalizeActivationHeight(
+    hybridActivationHeight,
+    "hybrid_activation_height",
+  );
+  const hybrid = hybridSignaturesRequired(
+    activationHeight,
+    checkpoint.effective_from_height,
+  );
   const previousSet = normalizeValidatorSet(
     previousSetInput,
     "previous_validator_set",
@@ -413,14 +549,10 @@ export function validateCheckpointQuorum(checkpointInput, previousSetInput) {
     if (validator.pubkey !== witness.validator_pubkey) {
       fail(`checkpoint witness ${index} public key does not match its signer`);
     }
-    const valid = verifyMessage(
-      null,
-      message,
-      publicKeyFromRawHex(validator.pubkey, `prior signer ${validator.id}`),
-      Buffer.from(witness.signature, "hex"),
-    );
-    if (!valid) {
-      fail(`checkpoint witness ${index} has an invalid Ed25519 signature`);
+    if (!verifyWitnessSignature(validator, witness, message, hybrid, index)) {
+      fail(
+        `checkpoint witness ${index} has an invalid ${hybrid ? "hybrid Ed25519 + ML-DSA-44" : "Ed25519"} signature`,
+      );
     }
     validSigners.push(validator.id);
   }
@@ -437,6 +569,8 @@ export function validateCheckpointQuorum(checkpointInput, previousSetInput) {
     previousSet,
     validSigners: [...validSigners].sort(compareRustStrings),
     quorumRequired,
+    activationHeight,
+    scheme: hybrid ? HYBRID_SCHEME_ID : "ed25519",
   };
 }
 
@@ -552,8 +686,8 @@ function checkpointEnvJson(checkpoint) {
   return serialized;
 }
 
-function makeChecklist({ hasPredecessor }) {
-  return [
+function makeChecklist({ hasPredecessor, scheme = null }) {
+  const checklist = [
     { id: "checkpoint-schema-and-exact-json", status: "pass" },
     { id: "next-validator-set-hash", status: "pass" },
     { id: "prior-validator-set-hash", status: "pass" },
@@ -568,6 +702,17 @@ function makeChecklist({ hasPredecessor }) {
       mode: hasPredecessor ? "checked" : "explicit-initial-release",
     },
   ];
+  // ADR-017 §10.10: only evidence for a chain that schedules hybrid
+  // activation records the height-rule check, so existing classical
+  // evidence keeps its exact payload.
+  if (scheme !== null) {
+    checklist.push({
+      id: "witness-signature-scheme-for-height",
+      status: "pass",
+      scheme,
+    });
+  }
+  return checklist;
 }
 
 function normalizeTrustedPublicKey(value, path) {
@@ -645,10 +790,12 @@ function buildPayloadCore({
   verifiedAt,
   releaseSequence,
   predecessorEvidenceSha256,
+  hybridActivationHeight = null,
 }) {
   const quorum = validateCheckpointQuorum(
     checkpoint,
     previousValidatorSet,
+    hybridActivationHeight,
   );
   const anchorResult = validateCanonicalAnchor(
     quorum.checkpoint,
@@ -672,7 +819,8 @@ function buildPayloadCore({
     );
   }
   const envJson = checkpointEnvJson(quorum.checkpoint);
-  return {
+  const scheduled = quorum.activationHeight !== null;
+  const payload = {
     domain: CHECKPOINT_EVIDENCE_DOMAIN,
     tool_version: TOOL_VERSION,
     chain_id: anchorResult.anchor.chain_id,
@@ -705,13 +853,21 @@ function buildPayloadCore({
     },
     checklist: makeChecklist({
       hasPredecessor: predecessorEvidenceSha256 !== null,
+      scheme: scheduled ? quorum.scheme : null,
     }),
   };
+  // ADR-017 §10.10: the signed claim of which activation height the
+  // witness scheme was checked against. Omitted when none is scheduled.
+  if (scheduled) {
+    payload.hybrid_activation_height = quorum.activationHeight;
+  }
+  return payload;
 }
 
 export function validateEvidenceEnvelope(
   envelopeInput,
   trustedVerifierPublicKey,
+  { hybridActivationHeight } = {},
 ) {
   const envelope = requireObject(envelopeInput, "evidence");
   requireExactKeys(
@@ -727,6 +883,18 @@ export function validateEvidenceEnvelope(
     fail("evidence.kind is unsupported");
   }
   const payload = requireObject(envelope.payload, "evidence.payload");
+  const claimedActivationHeight = payload.hybrid_activation_height ?? null;
+  // A caller that knows the chain's signed activation height checks the
+  // evidence against it, so evidence cannot silently claim none.
+  if (
+    hybridActivationHeight !== undefined &&
+    normalizeActivationHeight(hybridActivationHeight, "hybrid_activation_height") !==
+      claimedActivationHeight
+  ) {
+    fail(
+      `evidence was checked against hybrid activation height ${claimedActivationHeight ?? "none"}, not ${hybridActivationHeight ?? "none"}`,
+    );
+  }
   const expectedPayload = buildPayloadCore({
     checkpoint: payload.checkpoint,
     previousValidatorSet: payload.previous_validator_set,
@@ -737,6 +905,7 @@ export function validateEvidenceEnvelope(
     verifiedAt: payload.verified_at,
     releaseSequence: payload.release_sequence,
     predecessorEvidenceSha256: payload.predecessor_evidence_sha256,
+    hybridActivationHeight: claimedActivationHeight,
   });
   if (canonicalJson(payload) !== canonicalJson(expectedPayload)) {
     fail("evidence payload contains inconsistent, missing, or unknown claims");
@@ -795,6 +964,7 @@ export function buildCheckpointEvidence({
   initialRelease = false,
   predecessorEvidence = null,
   trustedPredecessorPublicKey = null,
+  hybridActivationHeight = null,
 }) {
   if (initialRelease === (predecessorEvidence !== null)) {
     fail(
@@ -826,6 +996,7 @@ export function buildCheckpointEvidence({
     verifiedAt,
     releaseSequence,
     predecessorEvidenceSha256,
+    hybridActivationHeight,
   });
   if (predecessor) {
     validateSuccession(payload, predecessor.payload);
@@ -970,16 +1141,31 @@ function usage() {
     --max-anchor-age-blocks N --verifier-id ID --verified-at RFC3339 \\
     --evidence-signing-key ED25519_PKCS8_PEM --output FILE \\
     (--initial-release | --predecessor-evidence FILE \\
-      --trusted-predecessor-public-key LOWER_HEX)
+      --trusted-predecessor-public-key LOWER_HEX) \\
+    [--hybrid-activation-height H]
 
   node scripts/verify-weak-subjectivity-checkpoint.mjs verify-evidence \\
     --evidence FILE --trusted-verifier-public-key LOWER_HEX \\
-    [--predecessor-evidence FILE --trusted-predecessor-public-key LOWER_HEX]
+    [--predecessor-evidence FILE --trusted-predecessor-public-key LOWER_HEX] \\
+    [--hybrid-activation-height H]
 
 The publish command validates the exact normalized checkpoint, prior-set
 quorum, operator-supplied canonical anchor, freshness window, and
 replay/rollback lineage before writing a signed evidence record. It never
-creates a validator certificate, validator key, or canonical-chain anchor.`);
+creates a validator certificate, validator key, or canonical-chain anchor.
+
+--hybrid-activation-height is the chain's signed ADR-017 activation height.
+A checkpoint at or above it must carry hybrid Ed25519 + ML-DSA-44 witness
+signatures, verified against the prior set's ML-DSA-44 keys; below it, or
+without the option, witnesses must be Ed25519-only. Hybrid verification
+needs: npm ci --prefix scripts/hybrid-verifier --ignore-scripts`);
+}
+
+function optionalActivationHeight(options) {
+  const raw = options.get("--hybrid-activation-height");
+  return raw === undefined
+    ? undefined
+    : parseUnsignedInteger(raw, "--hybrid-activation-height");
 }
 
 function runCli(argv) {
@@ -1002,6 +1188,7 @@ function runCli(argv) {
         "--output",
         "--predecessor-evidence",
         "--trusted-predecessor-public-key",
+        "--hybrid-activation-height",
       ],
       "publish",
     );
@@ -1060,6 +1247,7 @@ function runCli(argv) {
       trustedPredecessorPublicKey: options.get(
         "--trusted-predecessor-public-key",
       ),
+      hybridActivationHeight: optionalActivationHeight(options) ?? null,
     });
     const output = requiredOption(options, "--output");
     writeFileSync(output, `${JSON.stringify(envelope, null, 2)}\n`, {
@@ -1087,9 +1275,11 @@ function runCli(argv) {
         "--trusted-verifier-public-key",
         "--predecessor-evidence",
         "--trusted-predecessor-public-key",
+        "--hybrid-activation-height",
       ],
       "verify-evidence",
     );
+    const expectedActivationHeight = optionalActivationHeight(options);
     const envelope = readJson(
       requiredOption(options, "--evidence"),
       "evidence",
@@ -1116,12 +1306,22 @@ function runCli(argv) {
         requiredOption(options, "--trusted-predecessor-public-key"),
       );
     } else {
-      result = validateEvidenceEnvelope(envelope, trusted);
+      result = validateEvidenceEnvelope(envelope, trusted, {
+        hybridActivationHeight: expectedActivationHeight,
+      });
       if (result.payload.release_sequence !== 1) {
         fail(
           "non-initial evidence requires --predecessor-evidence for lineage verification",
         );
       }
+    }
+    if (
+      expectedActivationHeight !== undefined &&
+      (result.payload.hybrid_activation_height ?? null) !== expectedActivationHeight
+    ) {
+      fail(
+        `evidence was checked against hybrid activation height ${result.payload.hybrid_activation_height ?? "none"}, not ${expectedActivationHeight}`,
+      );
     }
     console.log(
       JSON.stringify({

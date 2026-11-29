@@ -3207,19 +3207,15 @@ fn transparency_log_signer(
     if raw.trim().is_empty() {
         return Ok(None);
     }
-    let decoded = hex::decode(raw.trim().trim_start_matches("0x"))
-        .map_err(|_| "CREG_TRANSPARENCY_LOG_KEY is not valid hex".to_string())?;
-    let bytes: [u8; 32] = decoded
-        .try_into()
-        .map_err(|_| "CREG_TRANSPARENCY_LOG_KEY must be 32 bytes".to_string())?;
+    // ADR-017 §10.10: a 32-byte Ed25519 seed, or a v2 hybrid key file whose
+    // heads then carry hybrid signatures for clients that pin its key.
+    let key = common::keyfile::signing_key_from_secret_text(&raw)
+        .map_err(|error| format!("CREG_TRANSPARENCY_LOG_KEY is invalid: {error}"))?;
     let signer_id = std::env::var("CREG_TRANSPARENCY_LOG_SIGNER_ID")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "log-operator".into());
-    Ok(Some((
-        signer_id,
-        common::crypto::SigningKey::from_ed25519_seed(&bytes),
-    )))
+    Ok(Some((signer_id, key)))
 }
 
 /// Signed tree heads for witnesses. Unsigned GET /head stays monitoring-only.

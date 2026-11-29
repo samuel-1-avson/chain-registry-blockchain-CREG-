@@ -350,18 +350,36 @@ pub fn sign_tree_head(
     }
 }
 
+/// A configured log or witness key. Its length decides the scheme (ADR-017
+/// §10.10): 32 bytes is Ed25519, 1,344 bytes is hybrid Ed25519 + ML-DSA-44.
+/// The key is a trust root the verifier chose, so a signer cannot pick a
+/// weaker scheme by changing what it sends.
+fn trusted_key(public_key_hex: &str) -> Result<PublicKey> {
+    let bytes =
+        hex::decode(public_key_hex.trim().trim_start_matches("0x")).context("invalid hex")?;
+    let scheme = SignatureScheme::for_public_key_len(bytes.len()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "must be a 32-byte Ed25519 or a 1,344-byte hybrid key, got {} bytes",
+            bytes.len()
+        )
+    })?;
+    PublicKey::from_bytes(scheme, &bytes).map_err(anyhow::Error::from)
+}
+
+/// Verify `signature_hex` over `message` under the configured `key`. The
+/// signature must use the key's scheme; Ed25519 is checked strictly, and a
+/// hybrid signature needs both halves.
+fn verify_with_trusted_key(key: &PublicKey, message: &[u8], signature_hex: &str) -> Result<()> {
+    let signature_bytes = hex::decode(signature_hex).context("invalid signature hex")?;
+    let signature = Signature::from_bytes(key.scheme(), &signature_bytes)
+        .with_context(|| format!("signature is not a {} signature", key.scheme()))?;
+    key.verify(message, &signature, VerifyMode::Strict)
+        .map_err(anyhow::Error::from)
+}
+
 pub fn verify_signed_tree_head(signed: &SignedTreeHead, public_key_hex: &str) -> Result<()> {
-    let key_bytes =
-        hex::decode(public_key_hex.trim_start_matches("0x")).context("invalid log public key")?;
-    let key: [u8; 32] = key_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("log public key must be 32 bytes"))?;
-    let signature_bytes = hex::decode(&signed.signature).context("invalid tree-head signature")?;
-    let signature = Signature::from_bytes(SignatureScheme::Ed25519, &signature_bytes)
-        .context("invalid tree-head signature length")?;
-    PublicKey::from_bytes(SignatureScheme::Ed25519, &key)
-        .context("invalid log public key")?
-        .verify(&signed.head.signing_bytes(), &signature, VerifyMode::Strict)
+    let key = trusted_key(public_key_hex).context("invalid log public key")?;
+    verify_with_trusted_key(&key, &signed.head.signing_bytes(), &signed.signature)
         .context("tree-head signature verification failed")
 }
 
@@ -406,24 +424,10 @@ impl WitnessedTreeHead {
             let Some(key) = policy.trusted_witness_keys.get(&witness.witness_id) else {
                 continue;
             };
-            let key_bytes = match hex::decode(key.trim_start_matches("0x")) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
-            };
-            let Ok(key) = <[u8; 32]>::try_from(key_bytes.as_slice()) else {
+            let Ok(key) = trusted_key(key) else {
                 continue;
             };
-            let Ok(signature_bytes) = hex::decode(&witness.signature) else {
-                continue;
-            };
-            let Ok(signature) = Signature::from_bytes(SignatureScheme::Ed25519, &signature_bytes)
-            else {
-                continue;
-            };
-            if PublicKey::from_bytes(SignatureScheme::Ed25519, &key)
-                .and_then(|key| key.verify(&payload, &signature, VerifyMode::Strict))
-                .is_ok()
-            {
+            if verify_with_trusted_key(&key, &payload, &witness.signature).is_ok() {
                 valid_witnesses += 1;
                 if valid_witnesses >= policy.minimum_witnesses {
                     return Ok(());
@@ -721,5 +725,92 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("distinct signed tree heads"));
+    }
+
+    fn hybrid_key(seed: u8) -> SigningKey {
+        SigningKey::hybrid_from_seeds(&[seed; 32], &[seed.wrapping_add(100); 32])
+    }
+
+    fn one_leaf_head() -> TreeHead {
+        TreeHead {
+            version: TRANSPARENCY_LOG_VERSION,
+            log_id: "test-log".into(),
+            tree_size: 1,
+            root_hash: leaves(1)[0].clone(),
+            issued_at: "2026-11-29T00:00:00Z".into(),
+        }
+    }
+
+    /// ADR-017 §10.10: the configured key decides the scheme, for the log
+    /// signer and for each witness independently.
+    #[test]
+    fn heads_and_witnesses_verify_under_the_scheme_of_their_configured_key() {
+        let hybrid_log = hybrid_key(11);
+        let hybrid_witness = hybrid_key(12);
+        let classical_witness = SigningKey::from_ed25519_seed(&[13; 32]);
+        let signed = sign_tree_head(one_leaf_head(), "log-operator", &hybrid_log);
+        assert_eq!(
+            signed.signature.len(),
+            2 * crate::crypto::HYBRID_SIGNATURE_LEN
+        );
+        let log_pin = hybrid_log.public_key().to_hex();
+        verify_signed_tree_head(&signed, &log_pin).unwrap();
+
+        // A hybrid and a classical witness both count.
+        let witnessed = WitnessedTreeHead::merge_from(&[
+            sign_witnessed_tree_head(signed.clone(), "org-a", &hybrid_witness),
+            sign_witnessed_tree_head(signed.clone(), "org-b", &classical_witness),
+        ])
+        .unwrap();
+        let policy = WitnessPolicy {
+            minimum_witnesses: 2,
+            trusted_witness_keys: BTreeMap::from([
+                ("org-a".into(), hybrid_witness.public_key().to_hex()),
+                ("org-b".into(), classical_witness.public_key().to_hex()),
+            ]),
+        };
+        witnessed.verify(&log_pin, &policy).unwrap();
+
+        // A witness pinned as hybrid that signs Ed25519-only does not count.
+        let downgraded = WitnessedTreeHead::merge_from(&[
+            sign_witnessed_tree_head(
+                signed.clone(),
+                "org-a",
+                &SigningKey::from_ed25519_seed(&[12; 32]),
+            ),
+            sign_witnessed_tree_head(signed.clone(), "org-b", &classical_witness),
+        ])
+        .unwrap();
+        assert!(downgraded.verify(&log_pin, &policy).is_err());
+    }
+
+    #[test]
+    fn a_hybrid_log_key_refuses_a_stripped_or_classical_head_signature() {
+        let hybrid_log = hybrid_key(21);
+        let pin = hybrid_log.public_key().to_hex();
+        let mut signed = sign_tree_head(one_leaf_head(), "log-operator", &hybrid_log);
+        let full = signed.signature.clone();
+
+        // The Ed25519 half alone, signed over M', is not a valid head signature.
+        signed.signature = full[..2 * crate::crypto::ED25519_SIGNATURE_LEN].to_string();
+        assert!(verify_signed_tree_head(&signed, &pin).is_err());
+        // Nor is an Ed25519 signature by the same Ed25519 key over the plain head.
+        let classical = sign_tree_head(
+            one_leaf_head(),
+            "log-operator",
+            &SigningKey::from_ed25519_seed(&[21; 32]),
+        );
+        assert!(verify_signed_tree_head(&classical, &pin).is_err());
+        // An Ed25519 pin does not accept the hybrid signature either.
+        signed.signature = full;
+        assert!(verify_signed_tree_head(
+            &signed,
+            &SigningKey::from_ed25519_seed(&[21; 32])
+                .public_key()
+                .to_hex()
+        )
+        .is_err());
+        // A key of any other length is refused.
+        assert!(verify_signed_tree_head(&signed, &"ab".repeat(33)).is_err());
     }
 }

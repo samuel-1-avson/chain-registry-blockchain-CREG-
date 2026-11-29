@@ -19,6 +19,21 @@ pub const CURRENT_SPEC_VERSION: i32 = 1;
 /// Domain separator for spec signature verification.
 pub const SPEC_SIGNATURE_DOMAIN: &str = "creg-chain-spec-v1";
 
+/// Suffix of the detached ADR-017 hybrid spec signature, published next to
+/// the Ed25519 `.sig` (`chain-spec.json.sig` → `chain-spec.json.hybrid.sig`).
+pub const HYBRID_SPEC_SIGNATURE_SUFFIX: &str = ".hybrid.sig";
+
+/// Where the hybrid signature lives, derived from the Ed25519 signature's
+/// location (a URL or a path): a trailing `.sig` becomes `.hybrid.sig`,
+/// otherwise `.hybrid.sig` is appended. The spec does not name the hybrid
+/// signature or key, so its signed bytes stay unchanged (section 10.10).
+pub fn hybrid_spec_signature_location(classical_signature_location: &str) -> String {
+    match classical_signature_location.strip_suffix(".sig") {
+        Some(stem) => format!("{stem}{HYBRID_SPEC_SIGNATURE_SUFFIX}"),
+        None => format!("{classical_signature_location}{HYBRID_SPEC_SIGNATURE_SUFFIX}"),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub struct ChainSpec {
@@ -530,15 +545,90 @@ impl ChainSpec {
         let signature = Signature::from_bytes(scheme, &sig_bytes)
             .map_err(|_| anyhow::anyhow!("signature must be {} bytes", scheme.signature_len()))?;
 
-        let message = format!(
+        pubkey
+            .verify(
+                self.signing_message()?.as_bytes(),
+                &signature,
+                VerifyMode::Strict,
+            )
+            .map_err(|_| anyhow::anyhow!("spec signature verification failed"))
+    }
+
+    /// The message both spec signatures cover:
+    /// `creg-chain-spec-v1|<JCS of the whole spec>`.
+    pub fn signing_message(&self) -> anyhow::Result<String> {
+        Ok(format!(
             "{}|{}",
             SPEC_SIGNATURE_DOMAIN,
             self.canonical_json_for_signing()?
-        );
+        ))
+    }
 
+    /// Verify the ADR-017 hybrid spec signature (`.hybrid.sig`) under a
+    /// binary-pinned hybrid key (1,344 bytes, hex).
+    ///
+    /// It covers the same message as the Ed25519 `.sig`, which stays
+    /// required. The spec names neither this key nor this signature, so a
+    /// binary built before the hybrid key existed keeps verifying `.sig`
+    /// alone. The hybrid key must be generated independently of the spec's
+    /// Ed25519 key: a hybrid key whose Ed25519 half is that key is refused.
+    pub fn verify_hybrid_signature(
+        &self,
+        signature_hex: &str,
+        hybrid_pubkey_hex: &str,
+    ) -> anyhow::Result<()> {
+        use crate::crypto::{PublicKey, Signature, SignatureScheme, VerifyMode};
+
+        let scheme = SignatureScheme::HybridEd25519MlDsa44V1;
+        let pubkey_bytes = hex::decode(hybrid_pubkey_hex.trim())
+            .map_err(|_| anyhow::anyhow!("invalid hybrid spec key hex"))?;
+        if pubkey_bytes.len() != scheme.public_key_len() {
+            anyhow::bail!(
+                "the hybrid spec key must be {} bytes",
+                scheme.public_key_len()
+            );
+        }
+        let pubkey = PublicKey::from_bytes(scheme, &pubkey_bytes)
+            .map_err(|error| anyhow::anyhow!("invalid hybrid spec key: {error}"))?;
+        let classical = hex::decode(
+            self.signing
+                .signing_key_pubkey_hex
+                .trim()
+                .trim_start_matches("0x"),
+        )
+        .unwrap_or_default();
+        if pubkey_bytes[..crate::crypto::ED25519_PUBLIC_KEY_LEN] == classical[..] {
+            anyhow::bail!(
+                "the hybrid spec key reuses the spec's Ed25519 key; it must be generated independently"
+            );
+        }
+
+        let signature_bytes = hex::decode(signature_hex.trim())
+            .map_err(|_| anyhow::anyhow!("invalid hybrid spec signature hex"))?;
+        let signature = Signature::from_bytes(scheme, &signature_bytes).map_err(|_| {
+            anyhow::anyhow!(
+                "the hybrid spec signature must be {} bytes",
+                scheme.signature_len()
+            )
+        })?;
         pubkey
-            .verify(message.as_bytes(), &signature, VerifyMode::Strict)
-            .map_err(|_| anyhow::anyhow!("spec signature verification failed"))
+            .verify(
+                self.signing_message()?.as_bytes(),
+                &signature,
+                VerifyMode::Strict,
+            )
+            .map_err(|_| anyhow::anyhow!("hybrid spec signature verification failed"))
+    }
+
+    /// Sign the spec with a hybrid key, producing the `.hybrid.sig` hex.
+    /// The result is verified before it is returned.
+    pub fn sign_hybrid(&self, key: &crate::crypto::SigningKey) -> anyhow::Result<String> {
+        if key.scheme() != crate::crypto::SignatureScheme::HybridEd25519MlDsa44V1 {
+            anyhow::bail!("the hybrid spec signature needs a hybrid-ed25519-mldsa44-v1 key");
+        }
+        let signature = key.sign(self.signing_message()?.as_bytes()).to_hex();
+        self.verify_hybrid_signature(&signature, &key.public_key().to_hex())?;
+        Ok(signature)
     }
 
     /// Return a JCS-canonicalized JSON string of the full spec (for signing).
@@ -1025,17 +1115,98 @@ mod tests {
     }
 
     #[test]
-    fn verify_signature_rejects_hybrid_spec_until_increment_5() {
+    fn the_detached_sig_stays_ed25519() {
+        // ADR-017 §10.10: the hybrid signature is a separate `.hybrid.sig`
+        // under a pinned key; `.sig` and `signature_algorithm` stay Ed25519.
         let mut spec = test_spec();
         spec.signing.signature_algorithm = crate::crypto::SignatureScheme::HybridEd25519MlDsa44V1
             .id()
             .to_string();
         let err = spec
             .verify_signature(&"00".repeat(2484), &"00".repeat(1344))
-            .expect_err("hybrid chain-spec verification is out of scope for increment 2");
+            .expect_err("the detached .sig is Ed25519");
         assert!(err
             .to_string()
             .contains("unsupported spec signature algorithm"));
+    }
+
+    fn hybrid_spec_key(seed: u8) -> crate::crypto::SigningKey {
+        crate::crypto::SigningKey::hybrid_from_seeds(&[seed; 32], &[seed.wrapping_add(1); 32])
+    }
+
+    fn classically_signed_spec() -> (ChainSpec, crate::crypto::SigningKey) {
+        let classical = crate::crypto::SigningKey::from_ed25519_seed(&[0x51; 32]);
+        let mut spec = test_spec();
+        spec.signing.signing_key_pubkey_hex = classical.public_key().to_hex();
+        (spec, classical)
+    }
+
+    #[test]
+    fn the_hybrid_spec_signature_covers_the_same_message_as_the_ed25519_one() {
+        let (spec, classical) = classically_signed_spec();
+        let classical_signature = classical
+            .sign(spec.signing_message().unwrap().as_bytes())
+            .to_hex();
+        spec.verify_signature(&classical_signature, &spec.signing.signing_key_pubkey_hex)
+            .unwrap();
+
+        let hybrid = hybrid_spec_key(0x61);
+        let signature = spec.sign_hybrid(&hybrid).unwrap();
+        let pin = hybrid.public_key().to_hex();
+        assert_eq!(signature.len(), 2 * crate::crypto::HYBRID_SIGNATURE_LEN);
+        spec.verify_hybrid_signature(&signature, &pin).unwrap();
+
+        // Another key, a changed spec, a stripped or swapped half, or an
+        // Ed25519-only signature over the plain message all fail.
+        assert!(spec
+            .verify_hybrid_signature(&signature, &hybrid_spec_key(0x71).public_key().to_hex())
+            .is_err());
+        let mut changed = spec.clone();
+        changed.chain_id.push('x');
+        assert!(changed.verify_hybrid_signature(&signature, &pin).is_err());
+        let ed25519_half = &signature[..2 * crate::crypto::ED25519_SIGNATURE_LEN];
+        assert!(spec.verify_hybrid_signature(ed25519_half, &pin).is_err());
+        let other = spec.sign_hybrid(&hybrid_spec_key(0x71)).unwrap();
+        let spliced = format!(
+            "{}{}",
+            ed25519_half,
+            &other[2 * crate::crypto::ED25519_SIGNATURE_LEN..]
+        );
+        assert!(spec.verify_hybrid_signature(&spliced, &pin).is_err());
+        let ed25519_only = crate::crypto::SigningKey::from_ed25519_seed(&[0x61; 32])
+            .sign(spec.signing_message().unwrap().as_bytes())
+            .to_hex();
+        assert!(spec.verify_hybrid_signature(&ed25519_only, &pin).is_err());
+
+        // Neither signature verifies in the other's place.
+        assert!(spec
+            .verify_hybrid_signature(&classical_signature, &pin)
+            .is_err());
+        assert!(spec
+            .verify_signature(&signature, &spec.signing.signing_key_pubkey_hex)
+            .is_err());
+    }
+
+    #[test]
+    fn the_hybrid_spec_key_must_be_independent_of_the_ed25519_spec_key() {
+        let (spec, _) = classically_signed_spec();
+        let reused = crate::crypto::SigningKey::hybrid_from_seeds(&[0x51; 32], &[0x52; 32]);
+        let error = spec.sign_hybrid(&reused).unwrap_err();
+        assert!(error.to_string().contains("independently"), "{error:#}");
+        let ed25519 = crate::crypto::SigningKey::from_ed25519_seed(&[0x61; 32]);
+        assert!(spec.sign_hybrid(&ed25519).is_err());
+    }
+
+    #[test]
+    fn the_hybrid_signature_sits_next_to_the_ed25519_one() {
+        assert_eq!(
+            hybrid_spec_signature_location("https://example.org/r7/chain-spec.json.sig"),
+            "https://example.org/r7/chain-spec.json.hybrid.sig"
+        );
+        assert_eq!(
+            hybrid_spec_signature_location("/etc/creg/chain-spec.json"),
+            "/etc/creg/chain-spec.json.hybrid.sig"
+        );
     }
 
     #[test]

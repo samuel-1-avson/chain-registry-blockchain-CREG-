@@ -95,12 +95,29 @@ pub async fn load_verified_chain_spec() -> Result<ChainSpec> {
     let pinned = option_env!("CREG_SPEC_SIGNING_PUBKEY")
         .filter(|key| !key.trim().is_empty())
         .context("resolver has no binary-pinned CREG_SPEC_SIGNING_PUBKEY")?;
-    let (raw, signature) = if let Ok(path) = std::env::var("CREG_CHAIN_SPEC_PATH") {
+    // ADR-017 §10.10: a resolver built with the hybrid chain-spec key also
+    // requires the spec's `.hybrid.sig`.
+    let hybrid_pin =
+        option_env!("CREG_SPEC_HYBRID_SIGNING_PUBKEY").filter(|key| !key.trim().is_empty());
+    let (raw, signature, hybrid_signature) = if let Ok(path) = std::env::var("CREG_CHAIN_SPEC_PATH")
+    {
         let signature_path =
             std::env::var("CREG_CHAIN_SPEC_SIG_PATH").unwrap_or_else(|_| format!("{path}.sig"));
+        let hybrid_signature = match hybrid_pin {
+            Some(_) => Some(
+                std::fs::read_to_string(
+                    std::env::var("CREG_CHAIN_SPEC_HYBRID_SIG_PATH").unwrap_or_else(|_| {
+                        common::hybrid_spec_signature_location(&signature_path)
+                    }),
+                )
+                .context("read the hybrid chain-spec signature")?,
+            ),
+            None => None,
+        };
         (
             std::fs::read_to_string(&path).context("read configured chain spec")?,
             std::fs::read_to_string(signature_path).context("read chain-spec signature")?,
+            hybrid_signature,
         )
     } else {
         let url = std::env::var("CREG_CHAIN_SPEC_URL")
@@ -132,7 +149,27 @@ pub async fn load_verified_chain_spec() -> Result<ChainSpec> {
             .error_for_status()?
             .text()
             .await?;
-        (raw, signature)
+        let hybrid_signature = match hybrid_pin {
+            Some(_) => {
+                let url = reqwest::Url::parse(&common::hybrid_spec_signature_location(
+                    &spec.signing.detached_signature_url,
+                ))?;
+                if url.scheme() != "https" {
+                    bail!("hybrid chain-spec signature URL must use HTTPS");
+                }
+                Some(
+                    client
+                        .get(url)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .text()
+                        .await?,
+                )
+            }
+            None => None,
+        };
+        (raw, signature, hybrid_signature)
     };
     let spec: ChainSpec = serde_json::from_str(&raw)?;
     if !spec
@@ -144,6 +181,9 @@ pub async fn load_verified_chain_spec() -> Result<ChainSpec> {
         bail!("chain-spec signer differs from the binary pin");
     }
     spec.verify_signature(signature.trim(), pinned)?;
+    if let (Some(pin), Some(hybrid_signature)) = (hybrid_pin, hybrid_signature.as_deref()) {
+        spec.verify_hybrid_signature(hybrid_signature.trim(), pin)?;
+    }
     spec.validate_consensus_identity_for_client()?;
     if let Ok(expected) = std::env::var("CREG_CHAIN_ID") {
         if spec.chain_id != expected {

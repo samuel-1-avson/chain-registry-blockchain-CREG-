@@ -36,6 +36,14 @@ Witnesses poll `GET /v1/public/transparency/<log_id>/signed-head`. Without the k
 
 Do not add this pubkey to `CREG_TRANSPARENCY_WITNESS_KEYS`.
 
+### Hybrid keys (ADR-017)
+
+Either role can use a hybrid Ed25519 + ML-DSA-44 key instead: `creg keygen log-signer --scheme hybrid` or `creg keygen witness --scheme hybrid`. The CLI prints the 1,344-byte hybrid public key to pin. Verifiers choose the scheme from the pinned key's length (32 bytes Ed25519, 1,344 bytes hybrid), never from the signature, so a hybrid-pinned signer cannot be downgraded to Ed25519.
+
+- **Log node:** set `CREG_TRANSPARENCY_LOG_KEY` to the key file's decrypted single-line JSON (`{"version":2,...}`) instead of the 32-byte hex.
+- **Witness:** `creg witness run --key-path ~/.creg/witness.hybrid.key` reads the v2 key file, encrypted or not.
+- **Clients:** put the hybrid hex in `CREG_TRANSPARENCY_LOG_PUBKEY` or in that witness's entry in `CREG_TRANSPARENCY_WITNESS_KEYS`. Ed25519 and hybrid witnesses can be mixed in one policy.
+
 ## Each witness operator (separate machines)
 
 Each org, on **their** machine:
