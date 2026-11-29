@@ -1535,7 +1535,7 @@ checksum = "90dbd31c98227229239363921e60fcf5e558e43ec69094d46fc4996f08d1d5bc"
 dependencies = [
  "bitcoin_hashes",
  "rand 0.8.8",
- "rand_core 0.6.4",
+ "rand_core 0.5.1",
  "serde",
  "unicode-normalization",
 ]
@@ -1885,7 +1885,7 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "indicatif",
  "k256",
  "rand 0.8.8",
@@ -2921,7 +2921,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ab67060fc6b8ef687992d439ca0fa36e7ed17e9a0b16b25b601e8757df720de"
 dependencies = [
  "data-encoding",
- "syn 2.0.117",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -3519,7 +3519,7 @@ dependencies = [
  "chrono",
  "common",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "ipnet",
  "l1-tx",
  "metrics",
@@ -9017,7 +9017,7 @@ dependencies = [
  "ed25519-dalek",
  "elliptic-curve",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "k256",
  "pbkdf2 0.12.2",
  "rand 0.8.8",
@@ -11146,7 +11146,7 @@ dependencies = [
  "anyhow",
  "hex",
  "hkdf",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "libc",
  "rand 0.8.8",
  "serde",
