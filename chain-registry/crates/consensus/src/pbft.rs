@@ -9,7 +9,7 @@ use common::{
     Block, BlockSignature, PreparedBlockHeader, PreparedCertificate, ReproposalProof,
     ViewChangeVote,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Default maximum time a round can stay in any single phase before it is
@@ -576,6 +576,9 @@ pub struct PbftEngine {
     view_change_votes: HashMap<(u64, String, u32), HashMap<String, ViewChangeVote>>,
     equivocated_view_change_voters: HashSet<(u64, String, u32, String)>,
     certified_views: HashMap<(u64, String), Vec<ViewChangeVote>>,
+    /// ADR-017 transition fences: height → the validator-set hash this
+    /// validator approved for it (see [`PbftEngine::fence_transition`]).
+    transition_fences: BTreeMap<u64, String>,
 }
 
 fn quorum_threshold(validator_count: usize, allow_small_cluster_quorum: bool) -> usize {
@@ -1057,13 +1060,7 @@ impl PbftEngine {
     }
 
     pub fn new() -> Self {
-        Self {
-            rounds: HashMap::new(),
-            config: PbftConfig::default(),
-            view_change_votes: HashMap::new(),
-            equivocated_view_change_voters: HashSet::new(),
-            certified_views: HashMap::new(),
-        }
+        Self::with_config(PbftConfig::default())
     }
 
     pub fn with_config(config: PbftConfig) -> Self {
@@ -1073,7 +1070,152 @@ impl PbftEngine {
             view_change_votes: HashMap::new(),
             equivocated_view_change_voters: HashSet::new(),
             certified_views: HashMap::new(),
+            transition_fences: BTreeMap::new(),
         }
+    }
+
+    /// Why this validator may not approve a validator-set transition that
+    /// makes `validator_set_hash` the set for `height` on `prev_hash`, or
+    /// `None` when it may.
+    ///
+    /// ADR-017 transition fence. A validator approves a transition for a
+    /// height only while it has no open round there under another set (it
+    /// has not voted there in the current view) and holds no value prepared
+    /// there under another set. Once it approves, it never proposes or votes
+    /// at that height under another set ([`PbftEngine::fence_transition`]).
+    /// A certified transition (`2f+1` approvals) and a block committed under
+    /// another set at the same height then cannot both exist: some honest
+    /// validator would have had to approve and also vote for that block in
+    /// the view that committed it.
+    pub fn transition_fence_conflict(
+        &self,
+        height: u64,
+        prev_hash: &str,
+        validator_set_hash: &str,
+    ) -> Option<&'static str> {
+        let other_set = |hash: &str| !hash.eq_ignore_ascii_case(validator_set_hash);
+        if self
+            .transition_fences
+            .get(&height)
+            .is_some_and(|fenced| other_set(fenced.as_str()))
+        {
+            return Some("this validator already approved another validator set for this height");
+        }
+        for round in self.rounds.values().filter(|round| {
+            round.block.header.height == height
+                && round.block.header.prev_hash == prev_hash
+                && other_set(round.block.header.validator_set_hash.as_str())
+        }) {
+            if !round.is_terminal() {
+                return Some("a PBFT round for this height is open under another validator set");
+            }
+            if round.prepare_sigs.len() >= round.quorum() {
+                return Some("a value for this height is prepared under another validator set");
+            }
+        }
+        if self
+            .certified_view(height, prev_hash)
+            .is_some_and(|(_, _, prepared)| {
+                prepared
+                    .is_some_and(|prepared| other_set(prepared.header.validator_set_hash.as_str()))
+            })
+        {
+            return Some(
+                "the certified PBFT view for this height carries a value prepared under another validator set",
+            );
+        }
+        None
+    }
+
+    /// Fence `height` for `validator_set_hash` before this validator signs a
+    /// transition approval naming that set: from now on no round starts at
+    /// this height for a block that commits to another set. Refused for the
+    /// reasons [`PbftEngine::transition_fence_conflict`] gives. The caller
+    /// holds the node state lock across this check and the signature, so no
+    /// round can start in between.
+    pub fn fence_transition(
+        &mut self,
+        height: u64,
+        prev_hash: &str,
+        validator_set_hash: &str,
+    ) -> Result<()> {
+        if let Some(reason) = self.transition_fence_conflict(height, prev_hash, validator_set_hash)
+        {
+            bail!("cannot fence height {height} for a validator-set transition: {reason}");
+        }
+        self.transition_fences
+            .insert(height, validator_set_hash.to_ascii_lowercase());
+        Ok(())
+    }
+
+    /// Reinstate a fence this validator recorded before a restart. Its
+    /// approval may already be part of a certificate, so the fence holds
+    /// without the round checks of [`PbftEngine::fence_transition`].
+    pub fn restore_transition_fence(&mut self, height: u64, validator_set_hash: &str) {
+        self.transition_fences
+            .insert(height, validator_set_hash.to_ascii_lowercase());
+    }
+
+    /// The validator-set hash this validator approved for `height`, if any.
+    pub fn transition_fence(&self, height: u64) -> Option<&str> {
+        self.transition_fences.get(&height).map(String::as_str)
+    }
+
+    /// Drop the fences at or below `height`, the canonical tip: those
+    /// heights are decided.
+    pub fn release_transition_fences_through(&mut self, height: u64) {
+        self.transition_fences.retain(|fenced, _| *fenced > height);
+    }
+
+    fn ensure_not_fenced(&self, block: &Block) -> Result<()> {
+        if let Some(fenced) = self.transition_fences.get(&block.header.height) {
+            if !fenced.eq_ignore_ascii_case(&block.header.validator_set_hash) {
+                bail!(
+                    "height {} is fenced for a validator-set transition this validator approved",
+                    block.header.height
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// End every open round at `height` on `prev_hash` whose block commits to
+    /// a validator set other than `validator_set_hash`, the set now certified
+    /// for that height. Such a round started before the transition was
+    /// installed here, and it can no longer finish: the transition's `2f+1`
+    /// approvers take no part in it. Ending it lets this validator follow the
+    /// certified set from the next view; the engine and the durable journal
+    /// still refuse a second vote in the view it already voted in. Returns
+    /// how many rounds ended.
+    pub fn retire_rounds_outside_set(
+        &mut self,
+        height: u64,
+        prev_hash: &str,
+        validator_set_hash: &str,
+    ) -> usize {
+        let mut retired = 0;
+        for round in self.rounds.values_mut().filter(|round| {
+            round.block.header.height == height
+                && round.block.header.prev_hash == prev_hash
+                && !round.is_terminal()
+                && !round
+                    .block
+                    .header
+                    .validator_set_hash
+                    .eq_ignore_ascii_case(validator_set_hash)
+        }) {
+            round.phase = PbftPhase::Failed;
+            round.phase_entered_at = Instant::now();
+            retired += 1;
+        }
+        if retired > 0 {
+            tracing::warn!(
+                height,
+                retired,
+                "[PBFT] ended rounds under a superseded validator set: a certified transition takes effect at this height"
+            );
+        }
+        retired
     }
 
     pub fn start_round(&mut self, block: Block, vs: ValidatorSet) -> Result<String> {
@@ -1086,6 +1228,7 @@ impl PbftEngine {
             // PREPARE/COMMIT signatures already collected for this hash.
             return Ok(hash);
         }
+        self.ensure_not_fenced(&block)?;
         if self.rounds.iter().any(|(other_hash, other)| {
             other_hash != &hash
                 && other.block.header.height == block.header.height
@@ -1139,6 +1282,7 @@ impl PbftEngine {
         if target_view <= block.header.view_number {
             bail!("reproposal must advance the original block view");
         }
+        self.ensure_not_fenced(&block)?;
         let hash = block.hash();
         let mut certificate_header = block.header.clone();
         certificate_header.view_number = target_view;
@@ -1951,6 +2095,176 @@ mod tests {
             .collect();
         crate::vrf::select_proposer_deterministic(&active, prev_hash)
             .expect("four-validator set has a proposer")
+    }
+
+    /// ADR-017 transition fence: the selected view-`view` proposal at height
+    /// 1 on `prev_hash`, committing to `validator_set_hash`.
+    fn fenced_height_proposal(
+        vs: &ValidatorSet,
+        prev_hash: &str,
+        view: u32,
+        validator_set_hash: &str,
+    ) -> Block {
+        let mut block = test_block(&selected_proposer_for_view(vs, prev_hash, view).unwrap());
+        block.header.prev_hash = prev_hash.into();
+        block.header.view_number = view;
+        block.header.validator_set_hash = validator_set_hash.into();
+        block
+    }
+
+    #[test]
+    fn a_transition_fence_keeps_the_height_for_the_approved_set() {
+        use super::PbftEngine;
+
+        let vs = four_validator_set();
+        let prev = "11".repeat(32);
+        let (current_set, next_set) = ("aa".repeat(32), "bb".repeat(32));
+        let mut engine = PbftEngine::new();
+        engine.fence_transition(1, &prev, &next_set).unwrap();
+        assert_eq!(engine.transition_fence(1), Some(next_set.as_str()));
+        // One set per height; fencing the same set again is idempotent.
+        assert!(engine.fence_transition(1, &prev, &current_set).is_err());
+        engine
+            .fence_transition(1, &prev, &next_set.to_ascii_uppercase())
+            .unwrap();
+
+        // No round starts at the fenced height under another set.
+        let error = engine
+            .start_round(
+                fenced_height_proposal(&vs, &prev, 0, &current_set),
+                vs.clone(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("fenced"), "{error:#}");
+        assert!(engine.non_terminal_round_at_height(1).is_none());
+        // A round under the approved set does.
+        engine
+            .start_round(fenced_height_proposal(&vs, &prev, 0, &next_set), vs.clone())
+            .unwrap();
+
+        // Fences below the tip are released; higher ones are kept.
+        engine.restore_transition_fence(2, &next_set);
+        engine.release_transition_fences_through(1);
+        assert_eq!(engine.transition_fence(1), None);
+        assert_eq!(engine.transition_fence(2), Some(next_set.as_str()));
+    }
+
+    #[test]
+    fn a_validator_voting_under_the_current_set_fences_only_after_the_view_ends() {
+        use super::{PbftConfig, PbftEngine};
+        use std::time::Duration;
+
+        let vs = four_validator_set();
+        let keys: Vec<_> = (0..4u8)
+            .map(|seed| SigningKey::from_bytes(&[seed + 1; 32]))
+            .collect();
+        let prev = "11".repeat(32);
+        let (current_set, next_set) = ("aa".repeat(32), "bb".repeat(32));
+        let mut engine = PbftEngine::with_config(PbftConfig {
+            round_phase_timeout: Duration::from_millis(1),
+            max_view_changes: 3,
+            stale_round_ttl: Duration::from_secs(120),
+            allow_small_cluster_quorum: false,
+            hybrid_activation_height: None,
+        });
+        engine
+            .start_round(
+                fenced_height_proposal(&vs, &prev, 0, &current_set),
+                vs.clone(),
+            )
+            .unwrap();
+        assert!(engine
+            .transition_fence_conflict(1, &prev, &next_set)
+            .is_some_and(|reason| reason.contains("open")));
+        assert!(engine.fence_transition(1, &prev, &next_set).is_err());
+        assert_eq!(engine.transition_fence(1), None);
+        // A round under the set being approved is no conflict.
+        assert!(engine
+            .transition_fence_conflict(1, &prev, &current_set)
+            .is_none());
+
+        // A certified view change without a prepared value ends view 0.
+        std::thread::sleep(Duration::from_millis(5));
+        let vote = engine.timeout_rounds("v0").remove(0).vote;
+        for (index, key) in keys.iter().enumerate().take(3) {
+            let mut vote = vote.clone();
+            vote.validator_id = format!("v{index}");
+            vote.signature.clear();
+            engine
+                .receive_view_change(signed_view_change_vote(vote, key), &vs)
+                .unwrap();
+        }
+        assert!(engine.non_terminal_round_at_height(1).is_none());
+        assert_eq!(engine.transition_fence_conflict(1, &prev, &next_set), None);
+        engine.fence_transition(1, &prev, &next_set).unwrap();
+    }
+
+    #[test]
+    fn a_value_prepared_under_the_current_set_blocks_the_fence() {
+        use super::PbftEngine;
+
+        let vs = four_validator_set();
+        let keys: Vec<_> = (0..4u8)
+            .map(|seed| SigningKey::from_bytes(&[seed + 1; 32]))
+            .collect();
+        let prev = "11".repeat(32);
+        let (current_set, next_set) = ("aa".repeat(32), "bb".repeat(32));
+        let mut engine = PbftEngine::new();
+        let hash = engine
+            .start_round(
+                fenced_height_proposal(&vs, &prev, 0, &current_set),
+                vs.clone(),
+            )
+            .unwrap();
+        for (index, key) in keys.iter().enumerate().take(3) {
+            let id = format!("v{index}");
+            engine
+                .prepare(&hash, &id, signed_block_vote(&id, key, "prepare", &hash))
+                .unwrap();
+        }
+        // Even after its round ends, the prepared value keeps the height.
+        assert_eq!(engine.retire_rounds_outside_set(1, &prev, &next_set), 1);
+        assert!(engine
+            .transition_fence_conflict(1, &prev, &next_set)
+            .is_some_and(|reason| reason.contains("prepared")));
+    }
+
+    #[test]
+    fn installing_a_transition_ends_rounds_under_the_superseded_set() {
+        use super::PbftEngine;
+
+        let vs = four_validator_set();
+        let prev = "11".repeat(32);
+        let (current_set, next_set) = ("aa".repeat(32), "bb".repeat(32));
+        let mut engine = PbftEngine::new();
+        let superseded = engine
+            .start_round(
+                fenced_height_proposal(&vs, &prev, 0, &current_set),
+                vs.clone(),
+            )
+            .unwrap();
+        // Rounds under the certified set and at other parents are kept.
+        assert_eq!(
+            engine.retire_rounds_outside_set(1, &"22".repeat(32), &next_set),
+            0
+        );
+        assert_eq!(engine.retire_rounds_outside_set(1, &prev, &current_set), 0);
+
+        assert_eq!(engine.retire_rounds_outside_set(1, &prev, &next_set), 1);
+        assert!(engine.non_terminal_round_at_height(1).is_none());
+        assert_eq!(
+            engine
+                .observability_snapshot()
+                .iter()
+                .find(|round| round.block_hash == superseded)
+                .map(|round| round.phase.clone()),
+            Some("failed".to_owned())
+        );
+        // The validator still casts no second vote in the view it voted in.
+        assert!(engine
+            .start_round(fenced_height_proposal(&vs, &prev, 0, &next_set), vs)
+            .is_err());
+        assert_eq!(engine.retire_rounds_outside_set(1, &prev, &next_set), 0);
     }
 
     #[test]

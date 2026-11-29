@@ -25,8 +25,8 @@ use alloy::primitives::Address;
 use anyhow::Context;
 
 use super::{
-    now_ms, transition_quorum_required, AttestationStore, TransitionGossipMessage,
-    TransitionProposalKey, TRANSITION_TOPIC,
+    fence_before_transition_approval, now_ms, transition_quorum_required, AttestationStore,
+    TransitionGossipMessage, TransitionProposalKey, TransitionSigning, TRANSITION_TOPIC,
 };
 use crate::state::SharedState;
 
@@ -338,16 +338,34 @@ async fn tick_with_quiet_period(
         return Ok(());
     }
 
-    // Never sign two distinct validator sets for the same height.
-    if !store
-        .check_and_record_signed_transition_height(effective_from_height, &next_set_hash)
-        .await
+    // Never sign two distinct validator sets for the same height, and never
+    // approve a key update for a height this validator already votes at
+    // under the current set (ADR-017 transition fence).
+    match fence_before_transition_approval(
+        state,
+        store,
+        effective_from_height,
+        &tip_hash,
+        &next_set_hash,
+    )
+    .await?
     {
-        tracing::debug!(
-            effective_from_height,
-            "Another validator-set transition was signed at this height; the ML-DSA-44 key update waits for the next block"
-        );
-        return Ok(());
+        TransitionSigning::Fenced => {}
+        TransitionSigning::OtherSetSigned => {
+            tracing::debug!(
+                effective_from_height,
+                "Another validator-set transition was signed at this height; the ML-DSA-44 key update waits for the next block"
+            );
+            return Ok(());
+        }
+        TransitionSigning::Wait(reason) => {
+            tracing::debug!(
+                effective_from_height,
+                reason,
+                "The ML-DSA-44 key update approval waits"
+            );
+            return Ok(());
+        }
     }
 
     let previous_set_hash = common::canonical_validator_set_hash(&authority);
@@ -906,5 +924,267 @@ mod tests {
             .await
             .unwrap();
         assert!(broadcast_topics(&mut f.rx).is_empty());
+    }
+
+    // ── ADR-017 transition fence ─────────────────────────────────────────────
+    //
+    // The race found while testing Increment 5a: a key update certified for
+    // `tip + 1` while the PBFT round for that height already runs under the
+    // current set. These tests drive each side of it deterministically.
+
+    /// Validator 2's enrolment of `pq(0x22)`, the key update these tests
+    /// certify for height 2.
+    fn enrolment(f: &Fixture) -> common::ValidatorSet {
+        key_update_next_set(
+            &f.bootstrap,
+            &BTreeMap::from([("validator-2".to_owned(), enrol(pq(0x22)))]),
+        )
+    }
+
+    /// The selected view-0 PBFT proposal for height 2 on the fixture's tip,
+    /// committing to `validators`, and the authority its round runs under.
+    fn proposal(
+        f: &Fixture,
+        validators: &common::ValidatorSet,
+    ) -> (common::Block, consensus::ValidatorSet) {
+        let active: Vec<_> = validators
+            .validators
+            .iter()
+            .filter(|validator| common::validator_status_is_active(&validator.status))
+            .map(|validator| consensus::vrf::VrfValidator {
+                id: validator.id.clone(),
+                pubkey: validator.pubkey.clone(),
+                vrf_output: None,
+                vrf_proof: None,
+            })
+            .collect();
+        let block = common::Block {
+            header: common::BlockHeader {
+                height: 2,
+                prev_hash: f.tip_hash.clone(),
+                merkle_root: common::merkle_root(&[]),
+                proposer_id: consensus::vrf::rank_proposers(&active, &f.tip_hash)[0].clone(),
+                timestamp: chrono::Utc::now(),
+                validator_set_hash: common::canonical_validator_set_hash(validators),
+                vrf_output: None,
+                vrf_proof: None,
+                view_number: 0,
+                view_change_certificate: Vec::new(),
+                status_root: None,
+            },
+            transactions: Vec::new(),
+            pbft_signatures: Vec::new(),
+        };
+        (block, validators.clone().into())
+    }
+
+    #[tokio::test]
+    async fn a_validator_voting_at_the_next_height_does_not_approve_a_key_update() {
+        let members: Vec<_> = (1..=4).map(member).collect();
+        let mut f = fixture(registrations([registration(&members[1], Some(pq(0x22)))]));
+        let next_hash = common::canonical_validator_set_hash(&enrolment(&f));
+        // The round for height 2 already runs here under the current set.
+        let (block, authority) = proposal(&f, &f.bootstrap);
+        f.state
+            .write()
+            .await
+            .pbft_engine
+            .start_round(block, authority.clone())
+            .unwrap();
+
+        tick_with_quiet_period(&f.state, &f.store, &f.p2p, 0)
+            .await
+            .unwrap();
+        assert!(
+            broadcast_topics(&mut f.rx).is_empty(),
+            "no approval for a height whose round runs under the current set"
+        );
+        assert_eq!(f.state.read().await.pbft_engine.transition_fence(2), None);
+
+        // A certified view change ends view 0 with nothing prepared. This
+        // validator then approves the key update and fences the height.
+        {
+            let mut s = f.state.write().await;
+            for signer in 1..=3u8 {
+                let mut vote = common::ViewChangeVote {
+                    height: 2,
+                    prev_hash: f.tip_hash.clone(),
+                    new_view: 1,
+                    validator_id: format!("validator-{signer}"),
+                    prepared: None,
+                    signature: String::new(),
+                };
+                vote.signature = key(signer).sign(vote.signing_message().as_bytes()).to_hex();
+                s.pbft_engine.receive_view_change(vote, &authority).unwrap();
+            }
+        }
+        tick_with_quiet_period(&f.state, &f.store, &f.p2p, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            broadcast_topics(&mut f.rx),
+            vec![TRANSITION_TOPIC.to_owned()]
+        );
+        assert_eq!(
+            f.state.read().await.pbft_engine.transition_fence(2),
+            Some(next_hash.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approving_validator_votes_at_the_height_only_under_the_certified_set() {
+        let members: Vec<_> = (1..=4).map(member).collect();
+        let mut f = fixture(registrations([registration(&members[1], Some(pq(0x22)))]));
+        let next = enrolment(&f);
+        tick_with_quiet_period(&f.state, &f.store, &f.p2p, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            broadcast_topics(&mut f.rx),
+            vec![TRANSITION_TOPIC.to_owned()]
+        );
+
+        // Until the key update is certified, no round runs at height 2: not
+        // under the current set, which this validator no longer votes for.
+        {
+            let mut s = f.state.write().await;
+            let (block, authority) = proposal(&f, &f.bootstrap);
+            let error = s.pbft_engine.start_round(block, authority).unwrap_err();
+            assert!(error.to_string().contains("fenced"), "{error:#}");
+            assert!(s.pbft_engine.non_terminal_round_at_height(2).is_none());
+        }
+
+        // Two more approvals certify it; the round then runs under it.
+        let key = TransitionProposalKey {
+            applicant: format!("0x{:040x}", Address::repeat_byte(2)),
+            effective_from_height: 2,
+            previous_block_hash: f.tip_hash.clone(),
+            validator_set_hash: common::canonical_validator_set_hash(&next),
+        };
+        for signer in [2, 3] {
+            f.store
+                .insert_transition_approval(
+                    key.clone(),
+                    approval(&next, &f.bootstrap, &f.tip_hash, signer),
+                )
+                .await;
+        }
+        tick_with_quiet_period(&f.state, &f.store, &f.p2p, 0)
+            .await
+            .unwrap();
+        let mut s = f.state.write().await;
+        let certified =
+            crate::validator_set_history::verification_set_at(&s.config.data_dir, 2, &f.bootstrap)
+                .unwrap();
+        assert_eq!(
+            common::canonical_validator_set_hash(&certified),
+            common::canonical_validator_set_hash(&next)
+        );
+        let (block, authority) = proposal(&f, &next);
+        s.pbft_engine.start_round(block, authority).unwrap();
+    }
+
+    #[tokio::test]
+    async fn installing_a_certified_key_update_ends_a_round_under_the_superseded_set() {
+        let members: Vec<_> = (1..=4).map(member).collect();
+        let mut f = fixture(registrations([registration(&members[1], Some(pq(0x22)))]));
+        let next = enrolment(&f);
+        // This validator already votes at height 2 under the current set, so
+        // it does not approve...
+        let (block, authority) = proposal(&f, &f.bootstrap);
+        f.state
+            .write()
+            .await
+            .pbft_engine
+            .start_round(block, authority)
+            .unwrap();
+        tick_with_quiet_period(&f.state, &f.store, &f.p2p, 0)
+            .await
+            .unwrap();
+        assert!(broadcast_topics(&mut f.rx).is_empty());
+
+        // ...but validators 2, 3 and 4 certify the key update, and this node
+        // installs it, as from gossip or the transition API.
+        let snapshot = common::AuthenticatedValidatorSetSnapshot {
+            schema_version: common::VALIDATOR_SNAPSHOT_SCHEMA_VERSION,
+            effective_from_height: 2,
+            previous_block_hash: f.tip_hash.clone(),
+            previous_validator_set_hash: common::canonical_validator_set_hash(&f.bootstrap),
+            validators: next.clone(),
+            validator_set_hash: common::canonical_validator_set_hash(&next),
+            transition_signatures: [2, 3, 4]
+                .into_iter()
+                .map(|signer| approval(&next, &f.bootstrap, &f.tip_hash, signer))
+                .collect(),
+        };
+        let mut s = f.state.write().await;
+        crate::validator_set_history::validate_transition_at_tip(&snapshot, 1, &f.tip_hash)
+            .unwrap();
+        crate::validator_set_history::record_authenticated(
+            &s.config.data_dir,
+            snapshot,
+            &f.bootstrap,
+            None,
+        )
+        .unwrap();
+        s.refresh_runtime_validator_set_from_certified_history()
+            .unwrap();
+
+        // The round under the superseded set ended, so block 2 can only be
+        // finalized under the certified set. This validator joins from the
+        // next view: it casts no second vote in view 0.
+        assert!(s.pbft_engine.non_terminal_round_at_height(2).is_none());
+        let (block, authority) = proposal(&f, &next);
+        let error = s.pbft_engine.start_round(block, authority).unwrap_err();
+        assert!(error.to_string().contains("this view"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_transition_fence_survives_a_restart() {
+        let f = fixture(HashMap::new());
+        let dir = tempfile::tempdir().unwrap();
+        let (approved, other) = ("ab".repeat(32), "cd".repeat(32));
+        let store = AttestationStore::for_chain_in_dir(None, Some(dir.path().to_path_buf()));
+        assert_eq!(
+            fence_before_transition_approval(&f.state, &store, 2, &f.tip_hash, &approved)
+                .await
+                .unwrap(),
+            TransitionSigning::Fenced
+        );
+        // Only the anchor tip can sign for the next height.
+        assert!(matches!(
+            fence_before_transition_approval(&f.state, &store, 3, &f.tip_hash, &approved)
+                .await
+                .unwrap(),
+            TransitionSigning::Wait(_)
+        ));
+
+        // A restarted node has a fresh PBFT engine and reloads the store.
+        f.state.write().await.pbft_engine = crate::state::PbftEngine::new();
+        let reloaded = AttestationStore::for_chain_in_dir(None, Some(dir.path().to_path_buf()));
+        assert_eq!(
+            super::super::restore_transition_fences(&f.state, &reloaded)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            f.state.read().await.pbft_engine.transition_fence(2),
+            Some(approved.as_str())
+        );
+        assert!(matches!(
+            fence_before_transition_approval(&f.state, &reloaded, 2, &f.tip_hash, &other)
+                .await
+                .unwrap(),
+            TransitionSigning::Wait(_)
+        ));
+        let (block, authority) = proposal(&f, &f.bootstrap);
+        assert!(f
+            .state
+            .write()
+            .await
+            .pbft_engine
+            .start_round(block, authority)
+            .is_err());
     }
 }

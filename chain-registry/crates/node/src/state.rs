@@ -364,11 +364,11 @@ impl NodeState {
     }
 
     /// Reconcile `validator_set`, `validator_set_snapshot`, and
-    /// `validator_registrations` from certified validator-set history.
+    /// `validator_registrations` from certified validator-set history, and
+    /// end PBFT rounds at the next height that commit to another set.
     pub fn refresh_runtime_validator_set_from_certified_history(&mut self) -> anyhow::Result<()> {
-        let next_height = self
-            .chain
-            .tip_height()?
+        let tip_height = self.chain.tip_height()?;
+        let next_height = tip_height
             .checked_add(1)
             .context("invalid chain tip height")?;
         let mut authority = crate::validator_set_history::verification_set_at(
@@ -377,6 +377,18 @@ impl NodeState {
             &self.validator_set_bootstrap,
         )
         .map_err(anyhow::Error::msg)?;
+        // ADR-017 transition fence: a round this node opened at the next
+        // height before a transition certified for that height was installed
+        // can no longer finish (the transition's approvers take no part in
+        // it), so it ends here and the node follows the certified set.
+        let tip_hash = self.chain.tip_hash()?;
+        self.pbft_engine.retire_rounds_outside_set(
+            next_height,
+            &tip_hash,
+            &common::canonical_validator_set_hash(&authority),
+        );
+        self.pbft_engine
+            .release_transition_fences_through(tip_height);
         let node_id = self.config.node_id.clone();
         // ADR-017 key rotation: sign with the ML-DSA-44 seed whose key the
         // certified set now names for this validator.
