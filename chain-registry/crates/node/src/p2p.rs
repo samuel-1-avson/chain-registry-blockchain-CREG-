@@ -253,6 +253,14 @@ async fn sign_and_record_commit(
         .pbft_engine
         .prepared_certificate(block_hash)
         .ok_or_else(|| anyhow::anyhow!("COMMIT has no prepared certificate"))?;
+    // ADR-017 transition fence: never COMMIT at a height under a set other
+    // than the one this validator approved for it.
+    if let Some(fenced) = state.pbft_engine.transition_fence(height) {
+        anyhow::ensure!(
+            fenced.eq_ignore_ascii_case(&prepared_block.header.validator_set_hash),
+            "COMMIT refused: this validator approved another validator set for height {height}"
+        );
+    }
     let authority = state
         .pbft_engine
         .round_validator_set(block_hash)
@@ -1713,6 +1721,33 @@ impl P2PNode {
                                                 continue;
                                             }
                                         };
+                                        // ADR-017 transition fence: after approving a
+                                        // validator-set transition for this height, this
+                                        // validator takes part in it only under that set,
+                                        // once it is certified here. The proposer is not at
+                                        // fault, so the proposal is ignored, not rejected.
+                                        if s
+                                            .pbft_engine
+                                            .transition_fence(block.header.height)
+                                            .is_some_and(|fenced| {
+                                                !fenced.eq_ignore_ascii_case(
+                                                    &common::canonical_validator_set_hash(&vs),
+                                                )
+                                            })
+                                        {
+                                            tracing::info!(
+                                                peer = %peer_id,
+                                                height = block.header.height,
+                                                "Deferred a PBFT proposal: this validator approved a validator-set transition for this height and waits for its certificate"
+                                            );
+                                            report_validation_result(
+                                                &mut self.swarm,
+                                                &id,
+                                                &peer_id,
+                                                gossipsub::MessageAcceptance::Ignore,
+                                            );
+                                            continue;
+                                        }
                                         let Some(tip_timestamp) = s
                                             .chain
                                             .get_block_by_height(tip_height)

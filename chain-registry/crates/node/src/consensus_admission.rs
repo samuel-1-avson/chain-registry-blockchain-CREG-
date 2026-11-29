@@ -676,6 +676,20 @@ impl AttestationStore {
         true
     }
 
+    /// Heights above `tip_height` this validator signed a transition
+    /// approval for, with the validator-set hash it approved.
+    async fn signed_transition_heights_above(&self, tip_height: u64) -> Vec<(u64, String)> {
+        let g = self.inner.lock().await;
+        let mut heights: Vec<_> = g
+            .signed_transition_heights
+            .iter()
+            .filter(|(height, _)| **height > tip_height)
+            .map(|(height, hash)| (*height, hash.clone()))
+            .collect();
+        heights.sort_unstable();
+        heights
+    }
+
     async fn tx_record(&self, applicant: &str, nonce: U256, epoch: U256) -> Option<L1TxRecord> {
         let key = tx_record_key(applicant, nonce, epoch);
         let g = self.inner.lock().await;
@@ -971,6 +985,98 @@ fn transition_quorum_required(member_count: usize) -> usize {
     } else {
         (2 * member_count) / 3 + 1
     }
+}
+
+/// Whether this validator may sign a validator-set transition approval now
+/// (see [`fence_before_transition_approval`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransitionSigning {
+    /// The height is fenced for the set: sign.
+    Fenced,
+    /// This validator already signed another set for the height.
+    OtherSetSigned,
+    /// Not now: the tip moved, or this validator already takes part in the
+    /// height under the current set. A later tick retries.
+    Wait(&'static str),
+}
+
+/// ADR-017 transition fence, taken before every validator-set transition
+/// approval this validator signs (admission and ML-DSA-44 key updates).
+///
+/// A transition certified for `tip + 1` must never take effect at a height
+/// whose PBFT round already runs under the current set, and a block at that
+/// height must never be committed under the current set once the transition
+/// is certified. Under the node state write lock, so no round can start in
+/// between, this checks that the tip is still the transition's anchor, that
+/// this validator has no open round at the height under another set and
+/// holds no prepared value there (in memory or in its durable PBFT journal),
+/// and then records the signed height (the per-height equivocation guard,
+/// persisted) and fences the height in the PBFT engine. From then on this
+/// validator neither proposes nor votes at that height under another set; it
+/// waits for the transition's certificate. So a certified transition (`2f+1`
+/// approvals) leaves at most `2f` validators able to vote for a block under
+/// the current set at that height, short of a quorum, and a block prepared
+/// under the current set leaves too few approvers to certify the transition.
+pub(crate) async fn fence_before_transition_approval(
+    state: &SharedState,
+    store: &AttestationStore,
+    effective_from_height: u64,
+    previous_block_hash: &str,
+    validator_set_hash: &str,
+) -> anyhow::Result<TransitionSigning> {
+    let mut s = state.write().await;
+    let tip_height = s.chain.tip_height()?;
+    if tip_height.checked_add(1) != Some(effective_from_height)
+        || s.chain.tip_hash()? != previous_block_hash
+    {
+        return Ok(TransitionSigning::Wait("the chain tip moved"));
+    }
+    s.pbft_engine.release_transition_fences_through(tip_height);
+    if let Some(reason) = s.pbft_engine.transition_fence_conflict(
+        effective_from_height,
+        previous_block_hash,
+        validator_set_hash,
+    ) {
+        return Ok(TransitionSigning::Wait(reason));
+    }
+    if let Ok(journal) = s.chain.pbft_safety_journal() {
+        if journal.has_prepared_or_commit_lock(effective_from_height, previous_block_hash)? {
+            return Ok(TransitionSigning::Wait(
+                "this validator holds a prepared or committed value for this height",
+            ));
+        }
+    }
+    if !store
+        .check_and_record_signed_transition_height(effective_from_height, validator_set_hash)
+        .await
+    {
+        return Ok(TransitionSigning::OtherSetSigned);
+    }
+    s.pbft_engine.fence_transition(
+        effective_from_height,
+        previous_block_hash,
+        validator_set_hash,
+    )?;
+    Ok(TransitionSigning::Fenced)
+}
+
+/// Reinstate, after a restart, the transition fences for every height above
+/// the tip that this validator signed a transition approval for: an approval
+/// may already be part of a certificate, so it keeps binding the validator.
+/// Run before the P2P and block-producer tasks start. Returns how many
+/// fences were restored.
+pub async fn restore_transition_fences(
+    state: &SharedState,
+    store: &AttestationStore,
+) -> anyhow::Result<usize> {
+    let tip_height = state.read().await.chain.tip_height()?;
+    let fences = store.signed_transition_heights_above(tip_height).await;
+    let mut s = state.write().await;
+    for (height, validator_set_hash) in &fences {
+        s.pbft_engine
+            .restore_transition_fence(*height, validator_set_hash);
+    }
+    Ok(fences.len())
 }
 
 pub async fn run(state: SharedState, store: Arc<AttestationStore>, p2p: crate::p2p::P2PHandle) {
@@ -2132,17 +2238,36 @@ async fn auto_tick(
         let prev_set_hash = common::canonical_validator_set_hash(&fresh_authority);
         let next_set_hash = common::canonical_validator_set_hash(&next_set);
 
-        // Equivocation guard: never sign two distinct validator sets for the same height.
-        if !store
-            .check_and_record_signed_transition_height(effective_from_height, &next_set_hash)
-            .await
+        // Equivocation guard: never sign two distinct validator sets for the
+        // same height. ADR-017 transition fence: never approve a set for a
+        // height this validator already votes at under the current one.
+        match fence_before_transition_approval(
+            state,
+            store,
+            effective_from_height,
+            &fresh_tip_hash,
+            &next_set_hash,
+        )
+        .await?
         {
-            tracing::warn!(
-                effective_from_height,
-                applicant = %head.applicant_key,
-                "Refusing to sign conflicting validator-set transition at height; waiting for tip to advance"
-            );
-            return Ok(());
+            TransitionSigning::Fenced => {}
+            TransitionSigning::OtherSetSigned => {
+                tracing::warn!(
+                    effective_from_height,
+                    applicant = %head.applicant_key,
+                    "Refusing to sign conflicting validator-set transition at height; waiting for tip to advance"
+                );
+                return Ok(());
+            }
+            TransitionSigning::Wait(reason) => {
+                tracing::debug!(
+                    effective_from_height,
+                    applicant = %head.applicant_key,
+                    reason,
+                    "Validator-set transition approval waits"
+                );
+                return Ok(());
+            }
         }
 
         let unsigned = common::AuthenticatedValidatorSetSnapshot {

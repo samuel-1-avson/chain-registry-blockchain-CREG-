@@ -1087,6 +1087,7 @@ async fn prepare_proposer_context(
         bootstrap,
         vrf_proofs,
         certified_view,
+        transition_fence,
     ) = {
         let s = state.read().await;
         let tip_height = s.chain.tip_height()?;
@@ -1096,6 +1097,10 @@ async fn prepare_proposer_context(
         let certified_view = s
             .pbft_engine
             .certified_view(tip_height.saturating_add(1), &prev_hash);
+        let transition_fence = s
+            .pbft_engine
+            .transition_fence(tip_height.saturating_add(1))
+            .map(str::to_owned);
 
         (
             tip_height,
@@ -1108,6 +1113,7 @@ async fn prepare_proposer_context(
             s.validator_set_bootstrap.clone(),
             s.vrf_proofs.clone(),
             certified_view,
+            transition_fence,
         )
     };
 
@@ -1135,6 +1141,17 @@ async fn prepare_proposer_context(
         .find(|validator| validator.id == node_id)
         .map(|validator| validator.pubkey.clone());
     let validator_set_hash = common::canonical_validator_set_hash(&authority);
+    // ADR-017 transition fence: after approving a validator-set transition
+    // for this height, propose only under that set, once it is certified.
+    if transition_fence
+        .as_deref()
+        .is_some_and(|fenced| !fenced.eq_ignore_ascii_case(&validator_set_hash))
+    {
+        anyhow::bail!(
+            "height {} waits for the validator-set transition this validator approved",
+            tip_height.saturating_add(1)
+        );
+    }
 
     let epoch_seed = prev_hash.clone();
 
@@ -1911,6 +1928,55 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(pending_txs.len(), 1, "buffer must retain the transaction");
+    }
+
+    /// ADR-017 transition fence: after approving a validator-set transition
+    /// for the next height, the selected proposer waits for its certificate
+    /// instead of proposing under the current set.
+    #[tokio::test]
+    async fn a_fenced_proposer_does_not_propose_under_the_current_set() {
+        let (state, _dir, primary_sk, secondary_sk) =
+            two_validator_state("validator-a", "validator-b").await;
+        let (rank0, _rank1) = proposer_ranking(&state).await.expect("proposer ranking");
+        let p2p = noop_p2p();
+        {
+            let mut s = state.write().await;
+            s.config.node_id = rank0.clone();
+            s.config.validator_privkey = Some(
+                privkey_for_id(
+                    &rank0,
+                    "validator-a",
+                    &primary_sk,
+                    "validator-b",
+                    &secondary_sk,
+                )
+                .into(),
+            );
+            let next_height = s.chain.tip_height().unwrap() + 1;
+            s.pbft_engine
+                .restore_transition_fence(next_height, &"ab".repeat(32));
+        }
+
+        let error = prepare_proposer_context(Arc::clone(&state), &p2p, 0)
+            .await
+            .err()
+            .expect("a fenced proposer does not propose under the current set");
+        assert!(
+            error
+                .to_string()
+                .contains("waits for the validator-set transition"),
+            "unexpected error: {error:#}"
+        );
+
+        // Without the fence the same validator proposes.
+        state
+            .write()
+            .await
+            .pbft_engine
+            .release_transition_fences_through(u64::MAX);
+        prepare_proposer_context(Arc::clone(&state), &p2p, 0)
+            .await
+            .unwrap_or_else(|error| panic!("rank-0 validator {rank0} proposes: {error:#}"));
     }
 
     #[tokio::test]

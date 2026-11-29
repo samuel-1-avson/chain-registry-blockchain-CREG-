@@ -1129,6 +1129,20 @@ async fn main() -> Result<()> {
         chain_spec.as_ref().map(|spec| spec.l1.chain_id),
         Some(config.data_dir.clone()),
     );
+    // ADR-017 transition fence: a transition approval signed before a restart
+    // keeps binding this validator, so restore its fences before any PBFT
+    // round can start.
+    let restored_fences = consensus_admission::restore_transition_fences(&state, &admission_store)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("cannot restore validator-set transition fences: {error:#}")
+        })?;
+    if restored_fences > 0 {
+        tracing::info!(
+            restored_fences,
+            "Restored validator-set transition fences for approvals signed before the restart"
+        );
+    }
     tokio::spawn(p2p_node.run(
         Arc::clone(&state),
         Arc::clone(&event_bus),
