@@ -1,6 +1,6 @@
 # ADR-017: Hybrid Ed25519 + ML-DSA-44 signatures
 
-- **Status:** Proposed (2026-11-21). Approach (hybrid, not replacement) chosen by the maintainer on 2026-11-21. Increment 1 (the scheme abstraction, no behaviour change) and Increment 2 (2a + 2b + 2c: ML-DSA-44/hybrid primitives, ACVP & malformed-corpus tests, key file v2, `creg keygen --scheme hybrid`, JS verifier, and Rust/JS differential corpus check) are implemented, Increment 3 (key binding in the chain spec, registration API, gossip and admission) on 2026-11-27, and Increments 3b and 3c (onboarding sends the binding; quorum-certified key enrollment for existing validators) on 2026-11-28. Increment 4 is split into 4a (height-gated hybrid PBFT, view-change, re-proposal and validator-set transition signatures, deduplicated gossip, launcher key wiring; implemented 2026-11-28, no chain spec schedules activation), 4b (the activation mechanism for a live chain and a local four-validator run across the height; implemented 2026-11-28, no activation is signed for R7) and 4c (ML-DSA-44 key rotation); see sections 10.1 to 10.6. Decisions 1, 2, 4 and 6 are decided, decision 3 is deferred to Increment 5, and decisions 5 and 7 are open (section 9).
+- **Status:** Proposed (2026-11-21). Approach (hybrid, not replacement) chosen by the maintainer on 2026-11-21. Increment 1 (the scheme abstraction, no behaviour change) and Increment 2 (2a + 2b + 2c: ML-DSA-44/hybrid primitives, ACVP & malformed-corpus tests, key file v2, `creg keygen --scheme hybrid`, JS verifier, and Rust/JS differential corpus check) are implemented, Increment 3 (key binding in the chain spec, registration API, gossip and admission) on 2026-11-27, and Increments 3b and 3c (onboarding sends the binding; quorum-certified key enrollment for existing validators) on 2026-11-28. Increment 4 is split into 4a (height-gated hybrid PBFT, view-change, re-proposal and validator-set transition signatures, deduplicated gossip, launcher key wiring; implemented 2026-11-28, no chain spec schedules activation), 4b (the activation mechanism for a live chain and a local four-validator run across the height; implemented 2026-11-28, no activation is signed for R7) and 4c (quorum-certified ML-DSA-44 key rotation authorised by the current key, with an automatic switch to the next seed; implemented 2026-11-28); see sections 10.1 to 10.7. Decisions 1, 2, 4 and 6 are decided, decision 3 is deferred to Increment 5, and decisions 5 and 7 are open (section 9).
 - **Context/problem:** every CREG-native signature is Ed25519: PBFT votes, package votes, view changes, validator-set transitions, the chain spec, weak-subjectivity checkpoints, the transparency log and its witnesses, publisher and namespace-controller signatures, revocations, and threshold-decryption shares. A large enough quantum computer breaks Ed25519 by recovering the private key from the public key, and every validator and publisher public key is public. Today Ed25519 and ML-DSA-44 offer about the same classical security (roughly 128-bit; ML-DSA-44 is NIST category 2). The reason to migrate is quantum resistance, not classical strength.
 - **Options:** (a) keep Ed25519; (b) replace Ed25519 with ML-DSA-44; (c) hybrid: every signature carries both, and both must verify.
 - **Decision:** (c). Ed25519 protects against a bug in the young ML-DSA implementations; ML-DSA-44 protects against a quantum attacker. Forging a hybrid signature needs both broken. Scheme identifier `hybrid-ed25519-mldsa44-v1`. Rolled out behind a consensus activation height, following the CR-07 activation pattern.
@@ -271,5 +271,54 @@ A running chain can now schedule `H` (decision 6), and four local validators cro
   - ML-DSA-44 key rotation (4c).
   - The observer canary and the R7 rollout. R7 needs this build on every node and `2f+1` enrolled validators before anyone signs a spec with `consensus_upgrades`.
   - Using the same field for CR-07's activation height (decision 6) is left for when CR-07 activates.
+
+### 10.7 Increment 4c result (2026-11-28)
+
+A certified validator can replace its ML-DSA-44 key on a running chain, before or after `H`. Maintainer decisions for 4c (2026-11-28):
+
+- the current key must authorise every rotation;
+- the node holds both seeds and switches by itself;
+- the onboarding CLI, the signing example and the JS registration scripts all produce rotations.
+
+- **Rotation statement (`common/src/vote_v4.rs`).**
+  - The statement is `creg-pq-rotation-v1|<validator_id>|<ed25519_pk>|<previous_mldsa44_pk>|<new_mldsa44_pk>|<chain_id>`. It is hybrid-signed by the Ed25519 key and the **current** ML-DSA-44 key (`sign_pq_key_rotation`, `verify_pq_key_rotation`). The new key proves possession separately with its own `creg-pq-binding-v1` binding.
+  - An attacker who recovers the Ed25519 key (for example a quantum attacker working from the public key) therefore cannot replace the ML-DSA-44 key and forge that validator's hybrid votes.
+  - The cost: a lost or leaked ML-DSA-44 key cannot be rotated this way. That validator is removed and re-admitted instead.
+  - Only canonical lowercase hex is accepted, and the new key must differ from the old one.
+- **Registration and gossip.**
+  - `POST /v1/validators/register`, `RegistrationProof`, the `creg/v1/validators` gossip message and the journal gain optional `pq_previous_pubkey` and `pq_rotation_signature` fields. They must come together and need the new key's binding; otherwise the request gets a 400, and a rotation that fails verification gets a 401.
+  - The verified previous key is stored as `ValidatorRegistrationStatus::pq_rotation_from`.
+  - The identity proofs do not cover the ML-DSA-44 fields, so an observer could replay the old key's public binding, or strip the rotation from the gossiped proof. Either replay keeps a pending rotation, in memory and in `validator-registrations.json`. Only a binding for a third key, which needs that key, replaces it.
+- **Key update transition (`node/src/consensus_admission/pq_enrollment.rs`).** The 3c enrolment generalises to a key update. Each change is a `PqKeyChange`:
+  - a member without a key with a verified binding is enrolled;
+  - a member whose registration carries a verified rotation from exactly its certified key is rotated.
+  - The same quorum, quiet period and one-transition-per-height rules apply, and enrolments and rotations can share a transition.
+  - `validate_pq_key_update` accepts only verified changes and never removes a key. A new key already held by any member, or claimed twice, is skipped.
+  - Receivers accept the result as an ordinary certified transition, so older nodes follow it.
+- **Key handover.**
+  - The node reads a next seed from `CREG_VALIDATOR_PQ_KEY_NEXT`, `CREG_VALIDATOR_PQ_KEY_NEXT_FILE`, or Vault (`secret/data/creg/validator-pq-next`, new secrets role `ValidatorMlDsa44Next`). It is added to the zone-isolation lists and the supervisor allowlist.
+  - `NodeConfig::select_validator_pq_seed` makes whichever seed derives the key certified for the validator the one it signs with. The two seeds swap, so the old one stays available until the operator removes it.
+  - It runs at startup against the set at `tip + 1`, and whenever certified history is refreshed. A certified rotation therefore takes effect without a restart: transition approvals for the rotation itself are signed with the old key, which the previous set verifies, and blocks from the effective height with the new one.
+  - Startup no longer compares the seed with the bootstrap spec's key, which goes stale after a rotation. The certified-history check from 4b now fails only if neither seed derives the certified key.
+- **Operator tools.**
+  - `creg validator onboard --manage-existing --rotate-pq-key` checks that `validator.pq.key` derives the certified key. It then creates `validator.pq.next.key` and registers the new key with the rotation.
+  - `sign_validator_identity --previous-validator-pq-key-hex <current seed>` prints the rotation fields, and `testnet/register-validator.js` and `register-validator-identity.js` pass them through after checking their format.
+  - `start-external-validator.ps1` and `.sh` mount or pass `validator.pq.next.key`, `docker-compose.validator-v2.yml` passes `CREG_VALIDATOR_PQ_KEY_NEXT`, and `prepare-r7-node-envs.ps1` reads an optional `creg-fresh-testnet-validator-N-mldsa44-next` secret.
+- **Rotation procedure.**
+  1. Create the next seed with `--rotate-pq-key`.
+  2. Restart the node with both seeds.
+  3. Register.
+  4. Wait for the key update. The node logs the switch.
+  5. Make the new seed `validator.pq.key` and remove the old one.
+- **Four-validator run (`node/tests/pq_key_rotation_rehearsal.rs`).** Four in-process validators run hybrid PBFT from height 2, with the admission loop running and validator 1 holding both seeds.
+  - Blocks 1 and 2 are produced first.
+  - Validator 1 posts the rotation over HTTP. Every node certifies its new key from the same height `E`, and nothing else in the set changes. `E` is read from certified history, because the harness can add a block while the approvals are collected.
+  - Validator 1 switches seeds without a restart. Two more blocks follow, and all nodes agree on every block.
+  - Every certificate verifies against the certified set at its height.
+  - Validator 1's COMMIT verifies with the old key from height 2 up to `E - 1`, and only with the new key from `E`.
+- **Fix found by the rehearsal: transition gossip after activation.** A hybrid transition approval carries the 4,840-character ML-DSA-44 signature, about 5.6 KB of JSON. The `creg/v1/admission-transitions` topic limit was 4 KiB, so every approval was dropped after `H`: no admission or key update could have been certified over gossip once hybrid signatures were active. The limit is now 16 KiB (`MAX_TRANSITION_GOSSIP_BYTES`), with a test that a hybrid approval exceeds the old limit and fits the new one. Nodes on older builds still drop these approvals, which is one more reason R7 needs this build on every node before activation.
+- **Known limits.**
+  - Rotating back to a key this validator used before re-enables the earlier rotation statement from that key. The CLI always generates a fresh seed.
+  - The rotation does not expire: it applies whenever the certified key equals the statement's previous key.
 
 Test requirements across increments: ACVP vectors; the malformed corpus; stripped-component and swapped-component rejection; an Ed25519 component over `M'` must fail as a legacy signature over `M`; height-boundary tests on both sides of `H`; certificate-size tests at the largest supported validator count; and replay of the full pre-`H` chain on the new binary.

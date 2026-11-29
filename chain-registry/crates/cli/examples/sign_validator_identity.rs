@@ -8,6 +8,7 @@ struct Args {
     node_id: String,
     validator_key_hex: String,
     validator_pq_key_hex: Option<String>,
+    previous_validator_pq_key_hex: Option<String>,
     nonce: String,
 }
 
@@ -44,6 +45,25 @@ fn main() -> Result<()> {
         )?;
         output["pq_pubkey"] = serde_json::json!(binding.pq_pubkey);
         output["pq_binding_signature"] = serde_json::json!(binding.compact_signature());
+
+        // ADR-017 key rotation: the current (previous) seed authorises the
+        // new key to replace it.
+        if let Some(previous_hex) = &args.previous_validator_pq_key_hex {
+            let previous_seed = decode_seed(previous_hex, "previous ML-DSA-44 seed")?;
+            let previous_key = SigningKey::hybrid_from_seeds(&key_array, &previous_seed);
+            let signature = common::sign_pq_key_rotation(
+                &args.node_id,
+                &args.chain_id,
+                &previous_key,
+                &binding.pq_pubkey,
+            )?;
+            output["pq_previous_pubkey"] = serde_json::json!(
+                common::validator_signature::validator_mldsa44_pubkey_hex(&previous_key)
+            );
+            output["pq_rotation_signature"] = serde_json::json!(signature);
+        }
+    } else if args.previous_validator_pq_key_hex.is_some() {
+        bail!("--previous-validator-pq-key-hex needs --validator-pq-key-hex (the new seed)");
     }
 
     println!("{output}");
@@ -87,6 +107,12 @@ fn parse_args() -> Result<Args> {
                 parsed.validator_pq_key_hex =
                     Some(required_value(&mut args, "--validator-pq-key-hex")?)
             }
+            "--previous-validator-pq-key-hex" => {
+                parsed.previous_validator_pq_key_hex = Some(required_value(
+                    &mut args,
+                    "--previous-validator-pq-key-hex",
+                )?)
+            }
             "--nonce" => parsed.nonce = required_value(&mut args, "--nonce")?,
             "--help" | "-h" => {
                 print_usage();
@@ -123,9 +149,13 @@ fn print_usage() {
   --node-id validator-1 \\
   --validator-key-hex <32-byte-ed25519-private-key-hex> \\
   [--validator-pq-key-hex <32-byte-ml-dsa-44-seed-hex>] \\
+  [--previous-validator-pq-key-hex <32-byte-current-ml-dsa-44-seed-hex>] \\
   --nonce <unique-nonce>
 
 With --validator-pq-key-hex the output also carries pq_pubkey and
-pq_binding_signature (ADR-017 creg-pq-binding-v1) for the registration."
+pq_binding_signature (ADR-017 creg-pq-binding-v1) for the registration.
+To rotate a certified key, pass the NEW seed as --validator-pq-key-hex and
+the CURRENT seed as --previous-validator-pq-key-hex; the output then also
+carries pq_previous_pubkey and pq_rotation_signature (creg-pq-rotation-v1)."
     );
 }

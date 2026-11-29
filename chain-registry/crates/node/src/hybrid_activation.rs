@@ -241,7 +241,7 @@ pub fn check_local_pq_key(
             Ok(LocalKeyStatus::Enrolled)
         }
         (Some(_), Some(_)) => Err(format!(
-            "CREG_VALIDATOR_PQ_KEY does not derive the ML-DSA-44 public key certified for validator {} in the validator-set history",
+            "neither CREG_VALIDATOR_PQ_KEY nor CREG_VALIDATOR_PQ_KEY_NEXT derives the ML-DSA-44 public key certified for validator {} in the validator-set history",
             entry.id
         )),
         (Some(_), None) => Err(format!(

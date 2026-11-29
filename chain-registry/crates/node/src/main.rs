@@ -302,6 +302,49 @@ async fn fetch_contract_code(rpc_url: &str, address: &str) -> Result<alloy::prim
     })
 }
 
+/// ADR-017 Increment 4c: with a next ML-DSA-44 seed configured
+/// (`CREG_VALIDATOR_PQ_KEY_NEXT`), sign with whichever seed derives the key
+/// the certified validator set at `tip + 1` names for this validator. While
+/// the rotation is pending that is the current seed; once it is certified,
+/// the next one. At runtime the switch happens when the rotation installs.
+fn select_validator_pq_seed_at_startup(config: &mut config::NodeConfig, tip: u64) -> Result<()> {
+    if config.validator_pq_seed_next.is_none() {
+        return Ok(());
+    }
+    let Some(keys) = config
+        .validator_signing_keys()
+        .map_err(anyhow::Error::msg)?
+    else {
+        return Ok(());
+    };
+    let ed25519_pubkey = keys.ed25519.public_key().to_hex();
+    let authority = validator_set_history::verification_set_at(
+        &config.data_dir,
+        tip.saturating_add(1),
+        &config.validator_set,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let certified = authority
+        .validators
+        .iter()
+        .find(|validator| validator.pubkey.eq_ignore_ascii_case(&ed25519_pubkey))
+        .and_then(|validator| validator.pq_pubkey.clone());
+    match config
+        .select_validator_pq_seed(certified.as_deref())
+        .map_err(anyhow::Error::msg)?
+    {
+        config::PqSeedSelection::SwitchedToNext => tracing::warn!(
+            "The certified validator set names the key of CREG_VALIDATOR_PQ_KEY_NEXT: the ML-DSA-44 rotation took effect, so the node signs with it. Make it CREG_VALIDATOR_PQ_KEY and remove the old seed"
+        ),
+        config::PqSeedSelection::Current => tracing::info!(
+            "ML-DSA-44 key rotation pending: signing with CREG_VALIDATOR_PQ_KEY until the certified set names the next key"
+        ),
+        // The key check reports a seed that derives neither key.
+        config::PqSeedSelection::NoMatch => {}
+    }
+    Ok(())
+}
+
 /// ADR-017 Increment 4b startup checks for a signed-spec node: reconcile the
 /// activation schedule with the adopted one, warn while fewer than 2f+1
 /// validators are enrolled, and check this validator's ML-DSA-44 seed
@@ -840,6 +883,9 @@ async fn main() -> Result<()> {
     }
     let tip = chain.tip_height()?;
     tracing::info!("  chain tip:   height={}", tip);
+    // ADR-017 Increment 4c: during a key rotation, sign with the seed whose
+    // key the certified set names for this validator.
+    select_validator_pq_seed_at_startup(&mut config, tip)?;
     // ADR-017 Increment 4b: adopt the signed activation schedule before
     // joining consensus, and check this validator's ML-DSA-44 key against the
     // certified validator-set history rather than the bootstrap spec.

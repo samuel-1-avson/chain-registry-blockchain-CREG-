@@ -1013,6 +1013,14 @@ struct RegisterValidatorIdentityRequest {
     /// Compact `creg-pq-binding-v1` hybrid signature (4,968 lowercase hex chars).
     #[serde(default)]
     pq_binding_signature: Option<String>,
+    /// ADR-017 key rotation: the certified ML-DSA-44 key `pq_pubkey`
+    /// replaces, sent with `pq_rotation_signature` or not at all.
+    #[serde(default)]
+    pq_previous_pubkey: Option<String>,
+    /// Compact `creg-pq-rotation-v1` hybrid signature by the Ed25519 key and
+    /// the previous ML-DSA-44 key (4,968 lowercase hex chars).
+    #[serde(default)]
+    pq_rotation_signature: Option<String>,
 }
 
 fn non_zero_address(value: &str) -> Option<String> {
@@ -1404,6 +1412,53 @@ fn verify_registration_pq_binding(
     }
 }
 
+/// ADR-017 §10.7: a registration that rotates the validator's ML-DSA-44 key
+/// carries a `creg-pq-rotation-v1` statement signed by the Ed25519 key and
+/// the PREVIOUS ML-DSA-44 key, next to the new key's own binding. Returns
+/// the verified previous key, or `None` when the registration rotates
+/// nothing. Whether that key is the one certified for the validator is
+/// decided by the key-update transition, not here.
+fn verify_registration_pq_rotation(
+    chain_id: &str,
+    node_id: &str,
+    ed25519_pubkey: &str,
+    new_pq_pubkey: Option<&str>,
+    pq_previous_pubkey: Option<&str>,
+    pq_rotation_signature: Option<&str>,
+) -> Result<Option<String>, (StatusCode, String)> {
+    match (pq_previous_pubkey, pq_rotation_signature) {
+        (None, None) => Ok(None),
+        (Some(previous), Some(signature)) => {
+            let new_pq_pubkey = new_pq_pubkey.ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "a key rotation needs the new pq_pubkey and its pq_binding_signature"
+                        .to_string(),
+                )
+            })?;
+            common::verify_pq_key_rotation(
+                node_id,
+                ed25519_pubkey,
+                previous,
+                new_pq_pubkey,
+                chain_id,
+                signature,
+            )
+            .map_err(|error| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    format!("Invalid ML-DSA-44 key rotation: {error:#}"),
+                )
+            })?;
+            Ok(Some(previous.to_string()))
+        }
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "pq_previous_pubkey and pq_rotation_signature must be sent together".to_string(),
+        )),
+    }
+}
+
 /// Validate, verify ownership proofs, and apply a validator identity
 /// registration to local state (insert + reconcile). Shared by the HTTP
 /// handler and the gossip-receive path so a registration is processed
@@ -1442,6 +1497,14 @@ pub(crate) async fn apply_validator_registration(
         &ed25519_pubkey,
         proof.pq_pubkey.as_deref(),
         proof.pq_binding_signature.as_deref(),
+    )?;
+    let pq_rotation_from = verify_registration_pq_rotation(
+        &chain_id,
+        &node_id,
+        &ed25519_pubkey,
+        pq_pubkey.as_deref(),
+        proof.pq_previous_pubkey.as_deref(),
+        proof.pq_rotation_signature.as_deref(),
     )?;
 
     let normalized_key = normalized_validator_key(&evm_address);
@@ -1522,12 +1585,28 @@ pub(crate) async fn apply_validator_registration(
 
         // A classical proof (for example an older one replayed over gossip)
         // keeps the ML-DSA-44 key already bound to this same identity; a new
-        // binding replaces it, and a changed identity drops it.
-        registration.pq_pubkey = match pq_pubkey {
-            Some(pq) => Some(pq),
-            None if registration.identity == identity => registration.pq_pubkey.take(),
-            None => None,
-        };
+        // binding replaces it, and a changed identity drops it. A plain
+        // binding for either key of a pending rotation keeps that rotation
+        // (ADR-017 §10.7): the identity proofs do not cover the ML-DSA-44
+        // fields, so anyone could replay the old key's binding, or strip the
+        // rotation from the gossiped proof, to cancel it.
+        let same_identity = registration.identity == identity;
+        let replays_pending_rotation = same_identity
+            && pq_rotation_from.is_none()
+            && registration.pq_rotation_from.is_some()
+            && (pq_pubkey == registration.pq_rotation_from || pq_pubkey == registration.pq_pubkey);
+        match pq_pubkey {
+            Some(_) if replays_pending_rotation => {}
+            Some(pq) => {
+                registration.pq_pubkey = Some(pq);
+                registration.pq_rotation_from = pq_rotation_from;
+            }
+            None if same_identity => {}
+            None => {
+                registration.pq_pubkey = None;
+                registration.pq_rotation_from = None;
+            }
+        }
         registration.alias = alias;
         registration.identity = identity;
         registration.registered_with_node = true;
@@ -1596,6 +1675,8 @@ async fn register_validator_identity(
         ed25519_signature: request.ed25519_signature,
         pq_pubkey: request.pq_pubkey,
         pq_binding_signature: request.pq_binding_signature,
+        pq_previous_pubkey: request.pq_previous_pubkey,
+        pq_rotation_signature: request.pq_rotation_signature,
     };
 
     match apply_validator_registration(&state, &proof).await {
@@ -6754,6 +6835,126 @@ mod tests {
         other["pq_binding_signature"] = serde_json::json!(other_binding.compact_signature());
         assert_eq!(post(other).await?, StatusCode::CONFLICT);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_register_validator_identity_records_a_verified_pq_rotation() -> anyhow::Result<()>
+    {
+        let (state, _tempdir, p2p_handle, tx_sender, _tx_receiver) = make_test_state(0).await?;
+        let chain_id = {
+            let s = state.read().await;
+            node_chain_id(&s.config)
+        };
+        let (evm_key, evm_address) = make_evm_keypair();
+        let (ed_key, ed_pubkey) = make_keypair();
+        let current = common::crypto::SigningKey::hybrid_from_seeds(&ed_key.to_bytes(), &[42; 32]);
+        let next = common::crypto::SigningKey::hybrid_from_seeds(&ed_key.to_bytes(), &[43; 32]);
+        let old_binding = common::PqKeyBindingV1::sign_with("node-1", chain_id.clone(), &current)?;
+        let new_binding = common::PqKeyBindingV1::sign_with("node-1", chain_id.clone(), &next)?;
+        let rotation =
+            common::sign_pq_key_rotation("node-1", &chain_id, &current, &new_binding.pq_pubkey)?;
+        let app = router(
+            state.clone(),
+            new_event_bus(),
+            RateLimiter::new(RateLimitConfig::default()),
+            AttestationStore::new(),
+            crate::config::CorsConfig::default(),
+            tx_sender,
+            p2p_handle,
+        );
+        let post = |body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::post("/v1/validators/register")
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&body)?))?,
+                    )
+                    .await?;
+                anyhow::Ok(response.status())
+            }
+        };
+        let stored = || async {
+            state
+                .read()
+                .await
+                .validator_registrations
+                .get(&evm_address)
+                .map(|registration| {
+                    (
+                        registration.pq_pubkey.clone(),
+                        registration.pq_rotation_from.clone(),
+                    )
+                })
+        };
+        let classical =
+            identity_proof_request(&chain_id, &evm_key, &evm_address, &ed_key, &ed_pubkey);
+        let bound = |binding: &common::PqKeyBindingV1| {
+            let mut request = classical.clone();
+            request["pq_pubkey"] = serde_json::json!(binding.pq_pubkey);
+            request["pq_binding_signature"] = serde_json::json!(binding.compact_signature());
+            request
+        };
+        let rotating = |previous: &str, signature: &str| {
+            let mut request = bound(&new_binding);
+            request["pq_previous_pubkey"] = serde_json::json!(previous);
+            request["pq_rotation_signature"] = serde_json::json!(signature);
+            request
+        };
+
+        assert_eq!(post(bound(&old_binding)).await?, StatusCode::ACCEPTED);
+        assert_eq!(
+            stored().await,
+            Some((Some(old_binding.pq_pubkey.clone()), None))
+        );
+
+        // Half a rotation, or one without the new key's binding, is malformed.
+        let mut half = bound(&new_binding);
+        half["pq_previous_pubkey"] = serde_json::json!(old_binding.pq_pubkey);
+        assert_eq!(post(half).await?, StatusCode::BAD_REQUEST);
+        let mut unbound = classical.clone();
+        unbound["pq_previous_pubkey"] = serde_json::json!(old_binding.pq_pubkey);
+        unbound["pq_rotation_signature"] = serde_json::json!(rotation);
+        assert_eq!(post(unbound).await?, StatusCode::BAD_REQUEST);
+        // Only the previous key can authorise it: the new key cannot.
+        let by_new =
+            common::sign_pq_key_rotation("node-1", &chain_id, &next, &old_binding.pq_pubkey)?;
+        assert_eq!(
+            post(rotating(&old_binding.pq_pubkey, &by_new)).await?,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            stored().await,
+            Some((Some(old_binding.pq_pubkey.clone()), None))
+        );
+
+        assert_eq!(
+            post(rotating(&old_binding.pq_pubkey, &rotation)).await?,
+            StatusCode::ACCEPTED
+        );
+        let pending = Some((
+            Some(new_binding.pq_pubkey.clone()),
+            Some(old_binding.pq_pubkey.clone()),
+        ));
+        assert_eq!(stored().await, pending);
+
+        // Replaying the old key's binding or the classical proof keeps it.
+        assert_eq!(post(bound(&old_binding)).await?, StatusCode::ACCEPTED);
+        assert_eq!(stored().await, pending);
+        assert_eq!(post(classical.clone()).await?, StatusCode::ACCEPTED);
+        assert_eq!(stored().await, pending);
+
+        // Stripping the rotation from the gossiped proof does not cancel it.
+        assert_eq!(post(bound(&new_binding)).await?, StatusCode::ACCEPTED);
+        assert_eq!(stored().await, pending);
+
+        // Binding a third key (which needs that key) replaces the rotation.
+        let third = common::crypto::SigningKey::hybrid_from_seeds(&ed_key.to_bytes(), &[44; 32]);
+        let third_binding = common::PqKeyBindingV1::sign_with("node-1", chain_id, &third)?;
+        assert_eq!(post(bound(&third_binding)).await?, StatusCode::ACCEPTED);
+        assert_eq!(stored().await, Some((Some(third_binding.pq_pubkey), None)));
         Ok(())
     }
 

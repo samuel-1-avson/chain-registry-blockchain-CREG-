@@ -373,6 +373,14 @@ pub enum GossipMessage {
         /// node ID, Ed25519 key, `pq_pubkey` and chain ID.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pq_binding_signature: Option<String>,
+        /// ADR-017 key rotation: the ML-DSA-44 key `pq_pubkey` replaces, sent
+        /// together with `pq_rotation_signature` (both or neither).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pq_previous_pubkey: Option<String>,
+        /// Compact `creg-pq-rotation-v1` hybrid signature by the Ed25519 key
+        /// and the PREVIOUS ML-DSA-44 key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pq_rotation_signature: Option<String>,
     },
     /// A quorum-signed validator-set transition. Receivers must verify the
     /// certificate against their own persisted prior set before accepting it.

@@ -120,5 +120,9 @@ path = "tests/admission_rehearsal.rs"
 name = "hybrid_activation_rehearsal"
 path = "tests/hybrid_activation_rehearsal.rs"
 
+[[test]]
+name = "pq_key_rotation_rehearsal"
+path = "tests/pq_key_rotation_rehearsal.rs"
+
 [lints]
 workspace = true

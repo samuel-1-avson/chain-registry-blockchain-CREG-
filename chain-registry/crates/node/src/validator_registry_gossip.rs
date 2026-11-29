@@ -47,6 +47,14 @@ pub struct RegistrationProof {
     /// `pq_pubkey`. Sent together with it (both or neither).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_binding_signature: Option<String>,
+    /// ADR-017 key rotation: the certified ML-DSA-44 key that `pq_pubkey`
+    /// replaces. Sent together with `pq_rotation_signature`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_previous_pubkey: Option<String>,
+    /// Compact `creg-pq-rotation-v1` hybrid signature by the Ed25519 key and
+    /// `pq_previous_pubkey`'s key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_rotation_signature: Option<String>,
 }
 
 impl RegistrationProof {
@@ -61,7 +69,20 @@ impl RegistrationProof {
             ed25519_signature: self.ed25519_signature,
             pq_pubkey: self.pq_pubkey,
             pq_binding_signature: self.pq_binding_signature,
+            pq_previous_pubkey: self.pq_previous_pubkey,
+            pq_rotation_signature: self.pq_rotation_signature,
         }
+    }
+
+    fn has_rotation(&self) -> bool {
+        self.pq_previous_pubkey.is_some() || self.pq_rotation_signature.is_some()
+    }
+
+    fn copy_pq_fields_from(&mut self, other: &Self) {
+        self.pq_pubkey = other.pq_pubkey.clone();
+        self.pq_binding_signature = other.pq_binding_signature.clone();
+        self.pq_previous_pubkey = other.pq_previous_pubkey.clone();
+        self.pq_rotation_signature = other.pq_rotation_signature.clone();
     }
 
     fn same_identity(&self, other: &Self) -> bool {
@@ -157,15 +178,22 @@ pub fn load_all(data_dir: &Path) -> Vec<RegistrationProof> {
 /// A proof without an ML-DSA-44 binding keeps the binding already journaled
 /// for the same (wallet, node ID, Ed25519 key) identity, so replaying an
 /// older classical proof cannot strip a validator's post-quantum key
-/// (ADR-017). Changing the identity drops the binding, which covers it.
+/// (ADR-017). Likewise, a plain binding for either key of a journaled
+/// rotation (the old key's, or the rotation stripped from the gossiped
+/// proof) keeps that rotation. Changing the identity drops the binding,
+/// which covers it.
 pub fn persist(data_dir: &Path, proof: &RegistrationProof) -> anyhow::Result<()> {
     let mut all = load_all(data_dir);
     let key = proof.evm_address.trim().to_ascii_lowercase();
     let mut proof = proof.clone();
-    if proof.pq_pubkey.is_none() && proof.pq_binding_signature.is_none() {
-        if let Some(previous) = all.iter().find(|p| p.same_identity(&proof)) {
-            proof.pq_pubkey = previous.pq_pubkey.clone();
-            proof.pq_binding_signature = previous.pq_binding_signature.clone();
+    if let Some(previous) = all.iter().find(|p| p.same_identity(&proof)) {
+        let classical_replay = proof.pq_pubkey.is_none() && proof.pq_binding_signature.is_none();
+        let replays_rotation = !proof.has_rotation()
+            && previous.pq_previous_pubkey.is_some()
+            && (proof.pq_pubkey == previous.pq_previous_pubkey
+                || proof.pq_pubkey == previous.pq_pubkey);
+        if classical_replay || replays_rotation {
+            proof.copy_pq_fields_from(previous);
         }
     }
     all.retain(|p| p.evm_address.trim().to_ascii_lowercase() != key);
@@ -195,6 +223,8 @@ mod tests {
             ed25519_signature: "0xsig".into(),
             pq_pubkey: None,
             pq_binding_signature: None,
+            pq_previous_pubkey: None,
+            pq_rotation_signature: None,
         }
     }
 
@@ -202,6 +232,33 @@ mod tests {
         proof.pq_pubkey = Some(pq.repeat(2624 / pq.len()));
         proof.pq_binding_signature = Some(pq.repeat(4968 / pq.len()));
         proof
+    }
+
+    fn rotated(proof: RegistrationProof, from: &str, to: &str) -> RegistrationProof {
+        let mut proof = with_pq(proof, to);
+        proof.pq_previous_pubkey = Some(from.repeat(2624 / from.len()));
+        proof.pq_rotation_signature = Some(from.repeat(4968 / from.len()));
+        proof
+    }
+
+    #[test]
+    fn replays_keep_a_journaled_rotation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rotation = rotated(proof("0xabc", "node-1"), "ab", "cd");
+        persist(dir.path(), &rotation).expect("persist rotation");
+
+        // The old key's binding, or a classical proof, keeps the rotation.
+        persist(dir.path(), &with_pq(proof("0xabc", "node-1"), "ab")).expect("old binding");
+        assert_eq!(load_all(dir.path())[0], rotation);
+        persist(dir.path(), &proof("0xabc", "node-1")).expect("classical replay");
+        assert_eq!(load_all(dir.path())[0], rotation);
+        persist(dir.path(), &with_pq(proof("0xabc", "node-1"), "cd")).expect("stripped replay");
+        assert_eq!(load_all(dir.path())[0], rotation);
+
+        // A binding for another key replaces it.
+        let other = with_pq(proof("0xabc", "node-1"), "ef");
+        persist(dir.path(), &other).expect("other binding");
+        assert_eq!(load_all(dir.path())[0], other);
     }
 
     #[test]

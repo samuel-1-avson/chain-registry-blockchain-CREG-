@@ -184,6 +184,7 @@ foreach ($slot in $slots) {
 
 $validatorKeys = @{}
 $validatorPqKeys = @{}
+$validatorPqNextKeys = @{}
 $publicKeyScript = Join-Path $PSScriptRoot 'ed25519-public-from-env.js'
 foreach ($slot in $slots | Where-Object { $_.Validator }) {
     $key = (& gcloud secrets versions access latest "--secret=$($slot.Secret)" "--project=$ValidatorSecretProject" 2>$null | Out-String).Trim()
@@ -221,6 +222,23 @@ foreach ($slot in $slots | Where-Object { $_.Validator }) {
         $validatorPqKeys[$slot.Slot] = $pqKey
     }
     $pqKey = $null
+
+    # ADR-017 key rotation: an optional next seed while a rotation is pending.
+    $pqNextSecret = $slot.Secret -replace '-ed25519$', '-mldsa44-next'
+    $pqNextKey = (& gcloud secrets versions access latest "--secret=$pqNextSecret" "--project=$ValidatorSecretProject" 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $pqNextKey) {
+        if ($pqNextKey -notmatch '^(0x)?[0-9a-fA-F]{64}$') {
+            $pqNextKey = $null
+            throw "The next ML-DSA-44 seed secret for $($slot.Id) is malformed."
+        }
+        if (-not $validatorPqKeys.ContainsKey($slot.Slot)) {
+            $pqNextKey = $null
+            throw "$($slot.Id) has a next ML-DSA-44 seed but no current one."
+        }
+        $validatorPqNextKeys[$slot.Slot] = $pqNextKey
+        "{0}: next ML-DSA-44 seed loaded for a pending key rotation" -f $slot.Slot
+    }
+    $pqNextKey = $null
 }
 
 foreach ($slot in $slots) {
@@ -285,6 +303,9 @@ foreach ($slot in $slots) {
     if ($slot.Validator -and $validatorPqKeys.ContainsKey($slot.Slot)) {
         $lines.Add("CREG_VALIDATOR_PQ_KEY=$($validatorPqKeys[$slot.Slot])")
     }
+    if ($slot.Validator -and $validatorPqNextKeys.ContainsKey($slot.Slot)) {
+        $lines.Add("CREG_VALIDATOR_PQ_KEY_NEXT=$($validatorPqNextKeys[$slot.Slot])")
+    }
 
     $envPath = Join-Path $slotDir 'node.env'
     [IO.File]::WriteAllText($envPath, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
@@ -292,3 +313,4 @@ foreach ($slot in $slots) {
 }
 $validatorKeys.Clear()
 $validatorPqKeys.Clear()
+$validatorPqNextKeys.Clear()

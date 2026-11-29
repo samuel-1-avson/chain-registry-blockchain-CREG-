@@ -1,20 +1,23 @@
-//! ADR-017 Increment 3c: enrol the ML-DSA-44 keys of validators that are
-//! already certified members.
+//! ADR-017 ML-DSA-44 key updates for validators that are already certified
+//! members: enrolment of a first key (Increment 3c) and rotation of a
+//! certified key (Increment 4c).
 //!
-//! A member proves possession of its key by registering again with a
-//! `creg-pq-binding-v1` proof, which `api::apply_validator_registration`
-//! verifies before storing the key. Every active validator then builds the
-//! same next set (the certified set with each such member's `pq_pubkey`
-//! filled in), signs it with the ordinary validator-set transition approval,
-//! and installs it once `2f+1` approvals for that exact set arrive. Receivers,
-//! including nodes on older builds, accept the result like any other
-//! quorum-certified transition.
+//! A member proves possession of its new key by registering again with a
+//! `creg-pq-binding-v1` proof, and a rotation also carries a
+//! `creg-pq-rotation-v1` statement signed by the Ed25519 key and the member's
+//! CURRENT ML-DSA-44 key. `api::apply_validator_registration` verifies both
+//! before storing the key. Every active validator then builds the same next
+//! set (the certified set with each such member's `pq_pubkey` set or
+//! replaced), signs it with the ordinary validator-set transition approval,
+//! and installs it once `2f+1` approvals for that exact set arrive.
+//! Receivers, including nodes on older builds, accept the result like any
+//! other quorum-certified transition.
 //!
-//! Only members without a key are enrolled (rotation is out of scope), one
-//! transition can enrol several members, and a quiet period lets
-//! registrations settle so signers converge on one set per height. Admission
-//! of a new validator takes precedence, because only one transition can be
-//! certified per height.
+//! A member without a key is enrolled; a member with one is rotated only
+//! from exactly its certified key. One transition can update several
+//! members, and a quiet period lets registrations settle so signers converge
+//! on one set per height. Admission of a new validator takes precedence,
+//! because only one transition can be certified per height.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -40,17 +43,40 @@ fn quiet_period_ms() -> i64 {
     i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX)
 }
 
-/// Active members of `authority` without an ML-DSA-44 key whose registration
-/// carries a verified one for exactly their certified identity, keyed by
-/// validator id. A key that would end up on two validators is skipped.
-pub(crate) fn pending_pq_enrollments(
+/// One member's ML-DSA-44 key change: an enrolment (`previous` is `None`) or
+/// a rotation from the member's certified `previous` key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PqKeyChange {
+    pub(crate) previous: Option<String>,
+    pub(crate) pq_pubkey: String,
+}
+
+impl PqKeyChange {
+    fn is_rotation(&self) -> bool {
+        self.previous.is_some()
+    }
+}
+
+/// Key changes this node verified for active members of `authority`, keyed
+/// by validator id:
+///
+/// - a member without an ML-DSA-44 key whose registration carries a verified
+///   binding (and no rotation) is enrolled;
+/// - a member whose registration carries a verified rotation from exactly its
+///   certified key to a different key is rotated.
+///
+/// The registration must be for exactly the member's certified identity. A
+/// new key already held by any member, or claimed by two, is skipped.
+pub(crate) fn pending_pq_key_updates(
     authority: &common::ValidatorSet,
     registrations: &HashMap<String, crate::ValidatorRegistrationStatus>,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<String, PqKeyChange> {
     let mut candidates = BTreeMap::new();
-    for validator in authority.validators.iter().filter(|validator| {
-        common::validator_status_is_active(&validator.status) && validator.pq_pubkey.is_none()
-    }) {
+    for validator in authority
+        .validators
+        .iter()
+        .filter(|validator| common::validator_status_is_active(&validator.status))
+    {
         let Some(registration) =
             registrations.get(&crate::normalized_validator_key(&validator.eth_address))
         else {
@@ -60,17 +86,31 @@ pub(crate) fn pending_pq_enrollments(
             continue;
         };
         let identity = registration.identity.normalized();
-        if registration.registered_with_node
+        if !(registration.registered_with_node
             && identity.node_id == validator.id
             && identity
                 .ed25519_pubkey
                 .eq_ignore_ascii_case(&validator.pubkey)
             && identity
                 .evm_address
-                .eq_ignore_ascii_case(&validator.eth_address)
+                .eq_ignore_ascii_case(&validator.eth_address))
         {
-            candidates.insert(validator.id.clone(), pq_pubkey.clone());
+            continue;
         }
+        let previous = match (&validator.pq_pubkey, &registration.pq_rotation_from) {
+            (None, None) => None,
+            (Some(certified), Some(from)) if from == certified && pq_pubkey != certified => {
+                Some(certified.clone())
+            }
+            _ => continue,
+        };
+        candidates.insert(
+            validator.id.clone(),
+            PqKeyChange {
+                previous,
+                pq_pubkey: pq_pubkey.clone(),
+            },
+        );
     }
 
     let mut uses: HashMap<&str, usize> = HashMap::new();
@@ -78,7 +118,7 @@ pub(crate) fn pending_pq_enrollments(
         .validators
         .iter()
         .filter_map(|validator| validator.pq_pubkey.as_deref())
-        .chain(candidates.values().map(String::as_str))
+        .chain(candidates.values().map(|change| change.pq_pubkey.as_str()))
     {
         *uses.entry(pq_pubkey).or_default() += 1;
     }
@@ -87,69 +127,75 @@ pub(crate) fn pending_pq_enrollments(
         .filter(|(_, count)| *count > 1)
         .map(|(pq_pubkey, _)| pq_pubkey.to_owned())
         .collect();
-    candidates.retain(|_, pq_pubkey| !shared.contains(pq_pubkey));
+    candidates.retain(|_, change| !shared.contains(&change.pq_pubkey));
     candidates
 }
 
-/// The certified set with each pending member's ML-DSA-44 key filled in.
-pub(crate) fn enrollment_next_set(
+/// The certified set with each pending member's ML-DSA-44 key set or
+/// replaced.
+pub(crate) fn key_update_next_set(
     authority: &common::ValidatorSet,
-    enrollments: &BTreeMap<String, String>,
+    changes: &BTreeMap<String, PqKeyChange>,
 ) -> common::ValidatorSet {
     let mut next = authority.clone();
     for validator in &mut next.validators {
-        if let Some(pq_pubkey) = enrollments.get(&validator.id) {
-            validator.pq_pubkey = Some(pq_pubkey.clone());
+        if let Some(change) = changes.get(&validator.id) {
+            validator.pq_pubkey = Some(change.pq_pubkey.clone());
         }
     }
     next
 }
 
-/// A key-enrollment transition keeps every member and field and only adds
-/// `pq_pubkey` to members that had none, each one a key this node verified.
-pub(crate) fn validate_pq_enrollment(
+/// A key-update transition keeps every member and field and changes only
+/// `pq_pubkey`, each change one this node verified: a key for a member that
+/// had none, or a rotation from exactly the member's certified key.
+pub(crate) fn validate_pq_key_update(
     current: &common::ValidatorSet,
     next: &common::ValidatorSet,
-    verified: &BTreeMap<String, String>,
+    verified: &BTreeMap<String, PqKeyChange>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         current.validators.len() == next.validators.len(),
-        "a key enrollment must keep the validator set's membership"
+        "a key update must keep the validator set's membership"
     );
-    let mut enrolled = 0usize;
+    let mut changed = 0usize;
     for (before, after) in current.validators.iter().zip(&next.validators) {
         let mut without_key_change = after.clone();
         without_key_change.pq_pubkey = before.pq_pubkey.clone();
         anyhow::ensure!(
             serde_json::to_value(&without_key_change)? == serde_json::to_value(before)?,
-            "a key enrollment may only change ML-DSA-44 keys"
+            "a key update may only change ML-DSA-44 keys"
         );
-        match (&before.pq_pubkey, &after.pq_pubkey) {
-            (None, Some(pq_pubkey)) => {
-                anyhow::ensure!(
-                    verified.get(&after.id) == Some(pq_pubkey),
-                    "validator {} would get an ML-DSA-44 key this node did not verify",
-                    after.id
-                );
-                enrolled += 1;
-            }
-            (previous, proposed) => anyhow::ensure!(
-                previous == proposed,
-                "a key enrollment cannot replace or remove validator {}'s ML-DSA-44 key",
-                after.id
-            ),
+        if before.pq_pubkey == after.pq_pubkey {
+            continue;
         }
+        let Some(proposed) = &after.pq_pubkey else {
+            anyhow::bail!(
+                "a key update cannot remove validator {}'s ML-DSA-44 key",
+                after.id
+            );
+        };
+        let change = PqKeyChange {
+            previous: before.pq_pubkey.clone(),
+            pq_pubkey: proposed.clone(),
+        };
+        anyhow::ensure!(
+            verified.get(&after.id) == Some(&change),
+            "validator {} would get an ML-DSA-44 key change this node did not verify",
+            after.id
+        );
+        changed += 1;
     }
-    anyhow::ensure!(enrolled > 0, "a key enrollment must enrol at least one key");
+    anyhow::ensure!(changed > 0, "a key update must change at least one key");
     Ok(())
 }
 
 /// The approval gossip and store are keyed by one EVM address. Use the lowest
-/// address among the enrolled members so every signer derives the same key,
+/// address among the updated members so every signer derives the same key,
 /// and receivers find the registration they require for it.
 fn proposal_applicant(
     authority: &common::ValidatorSet,
-    enrollments: &BTreeMap<String, String>,
+    enrollments: &BTreeMap<String, PqKeyChange>,
 ) -> anyhow::Result<String> {
     authority
         .validators
@@ -265,7 +311,7 @@ async fn tick_with_quiet_period(
         return Ok(());
     }
 
-    let enrollments = pending_pq_enrollments(&authority, &registrations);
+    let enrollments = pending_pq_key_updates(&authority, &registrations);
     if enrollments.is_empty() {
         store.clear_pq_enrollment_watch().await;
         return Ok(());
@@ -273,8 +319,16 @@ async fn tick_with_quiet_period(
     if store.admission_awaiting_transition(&authority).await {
         return Ok(());
     }
-    let next_set = enrollment_next_set(&authority, &enrollments);
-    validate_pq_enrollment(&authority, &next_set, &enrollments)?;
+    let ids = |rotation: bool| -> Vec<String> {
+        enrollments
+            .iter()
+            .filter(|(_, change)| change.is_rotation() == rotation)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    let (enrolled, rotated) = (ids(false), ids(true));
+    let next_set = key_update_next_set(&authority, &enrollments);
+    validate_pq_key_update(&authority, &next_set, &enrollments)?;
     common::validate_validator_identities(&next_set).map_err(anyhow::Error::msg)?;
     let next_set_hash = common::canonical_validator_set_hash(&next_set);
     if !store
@@ -291,7 +345,7 @@ async fn tick_with_quiet_period(
     {
         tracing::debug!(
             effective_from_height,
-            "Another validator-set transition was signed at this height; key enrollment waits for the next block"
+            "Another validator-set transition was signed at this height; the ML-DSA-44 key update waits for the next block"
         );
         return Ok(());
     }
@@ -331,8 +385,9 @@ async fn tick_with_quiet_period(
     {
         tracing::info!(
             effective_from_height,
-            validators = ?enrollments.keys().collect::<Vec<_>>(),
-            "Signed ML-DSA-44 key enrollment"
+            ?enrolled,
+            ?rotated,
+            "Signed ML-DSA-44 key update"
         );
     }
     let approval = TransitionGossipMessage::TransitionApproval {
@@ -361,7 +416,7 @@ async fn tick_with_quiet_period(
 
     let mut snapshot = unsigned;
     snapshot.transition_signatures = collected;
-    validate_pq_enrollment(&authority, &snapshot.validators, &enrollments)?;
+    validate_pq_key_update(&authority, &snapshot.validators, &enrollments)?;
     {
         let mut s = state.write().await;
         crate::validator_set_history::validate_transition_at_tip(
@@ -389,12 +444,13 @@ async fn tick_with_quiet_period(
         })
         .await
     {
-        tracing::warn!(%error, "Failed to broadcast the certified ML-DSA-44 key enrollment");
+        tracing::warn!(%error, "Failed to broadcast the certified ML-DSA-44 key update");
     }
     tracing::info!(
         effective_from_height,
-        validators = ?enrollments.keys().collect::<Vec<_>>(),
-        "Certified ML-DSA-44 key enrollment installed and broadcast"
+        ?enrolled,
+        ?rotated,
+        "Certified ML-DSA-44 key update installed and broadcast"
     );
     Ok(())
 }
@@ -451,6 +507,31 @@ mod tests {
             .collect()
     }
 
+    fn rotating(
+        validator: &common::Validator,
+        from: String,
+        to: String,
+    ) -> crate::ValidatorRegistrationStatus {
+        crate::ValidatorRegistrationStatus {
+            pq_rotation_from: Some(from),
+            ..registration(validator, Some(to))
+        }
+    }
+
+    fn enrol(pq_pubkey: String) -> PqKeyChange {
+        PqKeyChange {
+            previous: None,
+            pq_pubkey,
+        }
+    }
+
+    fn rotate(previous: String, pq_pubkey: String) -> PqKeyChange {
+        PqKeyChange {
+            previous: Some(previous),
+            pq_pubkey,
+        }
+    }
+
     #[test]
     fn only_members_with_a_verified_key_for_their_exact_identity_are_enrolled() {
         let mut set = common::ValidatorSet::new((1..=5).map(member).collect());
@@ -459,25 +540,25 @@ mod tests {
         stale.identity.node_id = "another-node".into();
         let mut unregistered = registration(&set.validators[3], Some(pq(0x44)));
         unregistered.registered_with_node = false;
-        let found = pending_pq_enrollments(
+        let found = pending_pq_key_updates(
             &set,
             &registrations([
                 registration(&set.validators[0], Some(pq(0x11))),
                 registration(&set.validators[1], None),
                 stale,
                 unregistered,
-                // Already enrolled: rotation is out of scope.
+                // Already enrolled, and no verified rotation.
                 registration(&set.validators[4], Some(pq(0x66))),
             ]),
         );
         assert_eq!(
             found,
-            BTreeMap::from([("validator-1".to_owned(), pq(0x11))])
+            BTreeMap::from([("validator-1".to_owned(), enrol(pq(0x11)))])
         );
 
         // A key claimed by two members, or already held by another member,
         // is never enrolled.
-        let found = pending_pq_enrollments(
+        let found = pending_pq_key_updates(
             &set,
             &registrations([
                 registration(&set.validators[0], Some(pq(0x77))),
@@ -488,8 +569,58 @@ mod tests {
         );
         assert_eq!(
             found,
-            BTreeMap::from([("validator-4".to_owned(), pq(0x44))])
+            BTreeMap::from([("validator-4".to_owned(), enrol(pq(0x44)))])
         );
+    }
+
+    #[test]
+    fn a_member_is_rotated_only_from_exactly_its_certified_key() {
+        let mut set = common::ValidatorSet::new((1..=4).map(member).collect());
+        for (index, byte) in [(0, 0x11), (1, 0x22), (2, 0x33)] {
+            set.validators[index].pq_pubkey = Some(pq(byte));
+        }
+        let found = pending_pq_key_updates(
+            &set,
+            &registrations([
+                rotating(&set.validators[0], pq(0x11), pq(0x1a)),
+                // From a key it does not hold: skipped.
+                rotating(&set.validators[1], pq(0x99), pq(0x2a)),
+                // To another member's key: skipped.
+                rotating(&set.validators[2], pq(0x33), pq(0x11)),
+                // A rotation for a member without a key is not an enrolment.
+                rotating(&set.validators[3], pq(0x44), pq(0x4a)),
+            ]),
+        );
+        assert_eq!(
+            found,
+            BTreeMap::from([("validator-1".to_owned(), rotate(pq(0x11), pq(0x1a)))])
+        );
+
+        // Once certified, the same registration is no longer pending.
+        set.validators[0].pq_pubkey = Some(pq(0x1a));
+        assert!(pending_pq_key_updates(
+            &set,
+            &registrations([rotating(&set.validators[0], pq(0x11), pq(0x1a))])
+        )
+        .is_empty());
+
+        // Enrolment and rotation can share one transition.
+        let mut current = common::ValidatorSet::new((1..=4).map(member).collect());
+        current.validators[0].pq_pubkey = Some(pq(0x11));
+        let verified = BTreeMap::from([
+            ("validator-1".to_owned(), rotate(pq(0x11), pq(0x1a))),
+            ("validator-2".to_owned(), enrol(pq(0x22))),
+        ]);
+        let next = key_update_next_set(&current, &verified);
+        validate_pq_key_update(&current, &next, &verified).unwrap();
+        // A rotation this node did not verify, or one from another key, is
+        // refused.
+        let mut unverified = next.clone();
+        unverified.validators[0].pq_pubkey = Some(pq(0x1b));
+        assert!(validate_pq_key_update(&current, &unverified, &verified).is_err());
+        let mut from_other = current.clone();
+        from_other.validators[0].pq_pubkey = Some(pq(0x12));
+        assert!(validate_pq_key_update(&from_other, &next, &verified).is_err());
     }
 
     #[test]
@@ -497,18 +628,18 @@ mod tests {
         let mut current = common::ValidatorSet::new((1..=4).map(member).collect());
         current.validators[3].pq_pubkey = Some(pq(0x44));
         let verified = BTreeMap::from([
-            ("validator-1".to_owned(), pq(0x11)),
-            ("validator-2".to_owned(), pq(0x22)),
+            ("validator-1".to_owned(), enrol(pq(0x11))),
+            ("validator-2".to_owned(), enrol(pq(0x22))),
         ]);
-        let next = enrollment_next_set(&current, &verified);
-        validate_pq_enrollment(&current, &next, &verified).unwrap();
+        let next = key_update_next_set(&current, &verified);
+        validate_pq_key_update(&current, &next, &verified).unwrap();
         assert_ne!(
             common::canonical_validator_set_hash(&next),
             common::canonical_validator_set_hash(&current)
         );
 
         let rejects = |next: &common::ValidatorSet| {
-            validate_pq_enrollment(&current, next, &verified).is_err()
+            validate_pq_key_update(&current, next, &verified).is_err()
         };
         assert!(rejects(&current), "nothing enrolled");
         let mut unverified = next.clone();
@@ -517,6 +648,7 @@ mod tests {
         let mut wrong_key = next.clone();
         wrong_key.validators[0].pq_pubkey = Some(pq(0x99));
         assert!(rejects(&wrong_key));
+        // Replacing a key needs a verified rotation.
         let mut replaced = next.clone();
         replaced.validators[3].pq_pubkey = Some(pq(0x45));
         assert!(rejects(&replaced));
@@ -671,7 +803,11 @@ mod tests {
             ("validator-2".to_owned(), pq(0x22)),
             ("validator-3".to_owned(), pq(0x33)),
         ]);
-        let next = enrollment_next_set(&f.bootstrap, &expected);
+        let changes = expected
+            .iter()
+            .map(|(id, pq_pubkey)| (id.clone(), enrol(pq_pubkey.clone())))
+            .collect();
+        let next = key_update_next_set(&f.bootstrap, &changes);
 
         // A quiet period that has not elapsed signs nothing.
         tick_with_quiet_period(&f.state, &f.store, &f.p2p, 60_000)

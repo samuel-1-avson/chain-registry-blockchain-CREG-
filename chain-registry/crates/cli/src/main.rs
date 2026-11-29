@@ -610,6 +610,13 @@ enum ValidatorCommands {
         #[arg(long, requires_all = ["node_id", "local_node_url"])]
         manage_existing: bool,
 
+        /// Rotate the certified ML-DSA-44 key (ADR-017): create
+        /// `validator.pq.next.key` and register it with a rotation signed by
+        /// the current `validator.pq.key`. Mount the new seed as
+        /// `CREG_VALIDATOR_PQ_KEY_NEXT_FILE` before registering.
+        #[arg(long, requires = "manage_existing")]
+        rotate_pq_key: bool,
+
         /// Print the local session link without opening it.
         #[arg(long)]
         no_browser: bool,
@@ -1338,6 +1345,7 @@ async fn run(cli: Cli) -> Result<()> {
                     key_file,
                     local_node_url,
                     manage_existing,
+                    rotate_pq_key,
                     no_browser,
                 } => {
                     validator_onboarding::run(
@@ -1346,6 +1354,7 @@ async fn run(cli: Cli) -> Result<()> {
                         cli.node_url,
                         local_node_url,
                         manage_existing,
+                        rotate_pq_key,
                         no_browser,
                     )
                     .await?;

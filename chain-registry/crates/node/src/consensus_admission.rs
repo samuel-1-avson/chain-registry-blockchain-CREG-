@@ -39,7 +39,11 @@ mod pq_enrollment;
 pub(crate) const TOPIC: &str = "creg/v1/admission-attestations";
 pub(crate) const TRANSITION_TOPIC: &str = "creg/v1/admission-transitions";
 pub(crate) const MAX_GOSSIP_BYTES: usize = 2_048;
-pub(crate) const MAX_TRANSITION_GOSSIP_BYTES: usize = 4_096;
+/// From hybrid activation a transition approval carries the 4,840-character
+/// ML-DSA-44 signature (about 5.6 KB of JSON), so the classical 4 KiB limit
+/// would drop every approval and no transition could be certified (ADR-017
+/// §10.7). 16 KiB leaves room for the approval and the transaction notice.
+pub(crate) const MAX_TRANSITION_GOSSIP_BYTES: usize = 16_384;
 
 const ADMISSION_STATE_FILE: &str = "validator-admission-state.json";
 const DEFAULT_ADMISSION_POLL_SECS: u64 = 3;
@@ -3429,6 +3433,27 @@ pub async fn accept_peer_attestation(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer as _, SigningKey};
+
+    #[test]
+    fn a_hybrid_transition_approval_fits_the_gossip_limit() {
+        let approval = TransitionGossipMessage::TransitionApproval {
+            applicant: format!("0x{}", "ab".repeat(20)),
+            effective_from_height: u64::MAX,
+            previous_block_hash: "cd".repeat(32),
+            previous_validator_set_hash: "ef".repeat(32),
+            validator_set_hash: "12".repeat(32),
+            signature: common::ValidatorSetTransitionSignature {
+                validator_id: "v".repeat(64),
+                validator_pubkey: "34".repeat(32),
+                signature: "56".repeat(64),
+                pq_signature: Some("78".repeat(common::crypto::MLDSA44_SIGNATURE_LEN)),
+            },
+            delivery_id: uuid::Uuid::new_v4(),
+        };
+        let bytes = serde_json::to_vec(&approval).unwrap().len();
+        assert!(bytes > 4_096, "the classical limit could not carry it");
+        assert!(bytes <= MAX_TRANSITION_GOSSIP_BYTES, "{bytes} bytes");
+    }
 
     fn member(id: &str, key: &SigningKey, address: Address) -> common::Validator {
         common::Validator {
