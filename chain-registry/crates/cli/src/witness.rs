@@ -164,7 +164,7 @@ pub fn write_witnessed_head(path: &Path, head: &WitnessedTreeHead) -> Result<()>
 pub fn load_witness_signing_key(path: &Path) -> Result<SigningKey> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read witness key {}", path.display()))?;
-    let hex_secret = if content.starts_with("CREG-ENC-V1") {
+    let secret = if content.starts_with("CREG-ENC-V1") {
         let passphrase = std::env::var(WITNESS_KEY_PASSPHRASE_ENV).map_err(|_| {
             anyhow::anyhow!(
                 "witness key is encrypted; set {WITNESS_KEY_PASSPHRASE_ENV} for non-interactive run"
@@ -174,12 +174,10 @@ pub fn load_witness_signing_key(path: &Path) -> Result<SigningKey> {
     } else {
         content.trim().to_string()
     };
-    let secret = hex::decode(hex_secret.trim().trim_start_matches("0x"))
-        .context("witness key is not valid hex")?;
-    let bytes: [u8; 32] = secret
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("witness key must be 32 bytes"))?;
-    Ok(SigningKey::from_ed25519_seed(&bytes))
+    // ADR-017 §10.10: a 32-byte Ed25519 seed, or a v2 hybrid key file from
+    // `creg keygen witness --scheme hybrid`.
+    common::keyfile::signing_key_from_secret_text(&secret)
+        .map_err(|error| anyhow::anyhow!("invalid witness key {}: {error}", path.display()))
 }
 
 pub fn default_witness_key_path() -> PathBuf {

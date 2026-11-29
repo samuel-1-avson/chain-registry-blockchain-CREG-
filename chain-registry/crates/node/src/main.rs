@@ -620,6 +620,42 @@ async fn main() -> Result<()> {
             spec.verify_signature(&sig, pinned_pubkey)
                 .map_err(|e| anyhow::anyhow!("Spec signature invalid: {}", e))?;
             tracing::info!("Spec signature verified");
+
+            // ADR-017 §10.10: a binary that pins the hybrid spec key also
+            // requires the hybrid signature over the same spec, published as
+            // `.hybrid.sig` next to `.sig`.
+            if let Some(hybrid_pin) = option_env!("CREG_SPEC_HYBRID_SIGNING_PUBKEY") {
+                let hybrid_url = std::env::var("CREG_SPEC_HYBRID_SIGNATURE_URL")
+                    .unwrap_or_else(|_| common::hybrid_spec_signature_location(&sig_url));
+                let hybrid_path = std::env::var_os("CREG_CHAIN_SPEC_HYBRID_SIG_PATH")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        signature_path.as_ref().map(|path| {
+                            std::path::PathBuf::from(common::hybrid_spec_signature_location(
+                                &path.to_string_lossy(),
+                            ))
+                        })
+                    });
+                let hybrid_signature = chain_spec_boot::resolve_spec_hybrid_signature(
+                    &hybrid_url,
+                    &config.data_dir,
+                    spec_offline,
+                    hybrid_path.as_deref(),
+                )
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "this binary pins a hybrid chain-spec key but the spec's hybrid signature is unavailable: {e}"
+                    )
+                })?;
+                spec.verify_hybrid_signature(&hybrid_signature, hybrid_pin)
+                    .map_err(|e| anyhow::anyhow!("Spec hybrid signature invalid: {e}"))?;
+                tracing::info!("Spec hybrid (Ed25519 + ML-DSA-44) signature verified");
+            } else {
+                tracing::info!(
+                    "This binary pins no hybrid chain-spec key; the spec is verified with Ed25519 only"
+                );
+            }
         }
         let chain_spec_signature_verified = true;
 
@@ -891,6 +927,21 @@ async fn main() -> Result<()> {
     // certified validator-set history rather than the bootstrap spec.
     if chain_spec.is_some() {
         adopt_hybrid_activation(&config, &chain, tip)?;
+    }
+    // ADR-017 §10.10: a configured weak-subjectivity checkpoint must use the
+    // signature scheme of its height; a classical checkpoint at or above the
+    // activation height is refused.
+    if let Some(checkpoint) =
+        validator_set_history::checkpoint_from_env().map_err(anyhow::Error::msg)?
+    {
+        checkpoint
+            .validate_checkpoint_scheme(config.vote_v4_activation_height)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "CREG_WEAK_SUBJECTIVITY_CHECKPOINT at height {} is refused: {error}",
+                    checkpoint.effective_from_height
+                )
+            })?;
     }
     // ADR-017: PBFT signatures are hybrid from the signed chain spec's
     // activation height; the environment cannot set it.

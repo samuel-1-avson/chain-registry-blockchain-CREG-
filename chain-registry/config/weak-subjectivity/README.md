@@ -28,3 +28,18 @@ The evidence-signing key is an independent verifier identity. It must not be a
 validator, node, chain-spec, or deployment key. Trust in that verifier key is
 established out of band; an evidence record's embedded key is never
 self-authorizing.
+
+## Hybrid checkpoints (ADR-017)
+
+On a chain whose signed spec schedules hybrid activation at height `H`, pass
+`--hybrid-activation-height H` to both `publish` and `verify-evidence`. A
+checkpoint at or above `H` must carry hybrid witness signatures (`signature`
+plus `pq_signature`), verified against the ML-DSA-44 keys (`pq_pubkey`) in the
+prior validator set; one below `H` must be Ed25519-only. The evidence records
+the height it was checked against, and `verify-evidence` refuses a mismatch.
+Hybrid verification needs the pinned JS library:
+`npm ci --prefix scripts/hybrid-verifier --ignore-scripts`.
+
+Nodes apply the same rule on their own at startup: a configured
+`CREG_WEAK_SUBJECTIVITY_CHECKPOINT` whose witness scheme does not match its
+height under the signed activation height stops the node.

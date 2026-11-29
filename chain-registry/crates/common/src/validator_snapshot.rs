@@ -254,6 +254,45 @@ impl AuthenticatedValidatorSetSnapshot {
         schemes.all(|hybrid| hybrid == first).then_some(first)
     }
 
+    /// ADR-017 §10.10: a weak-subjectivity checkpoint is a configured trust
+    /// root whose prior set a node may no longer hold, so its signatures
+    /// cannot always be re-verified. Its witness must at least use the scheme
+    /// the height rule assigns to its effective height: hybrid at or above
+    /// `hybrid_activation_height`, so a quantum forger of Ed25519 keys cannot
+    /// supply a classical checkpoint for a hybrid height, and Ed25519 below
+    /// it. Every signature must carry a well-formed half for that scheme.
+    pub fn validate_checkpoint_scheme(
+        &self,
+        hybrid_activation_height: Option<u64>,
+    ) -> Result<(), &'static str> {
+        let required = crate::validator_signature::hybrid_signatures_required(
+            hybrid_activation_height,
+            self.effective_from_height,
+        );
+        match self.witness_is_hybrid() {
+            None => Err("the checkpoint witness mixes Ed25519 and hybrid signatures"),
+            Some(false) if required => Err(
+                "the checkpoint is at or above the hybrid activation height but its witness is Ed25519-only",
+            ),
+            Some(true) if !required => {
+                Err("the checkpoint is below the hybrid activation height but its witness is hybrid")
+            }
+            Some(_) => {
+                let well_formed = self.transition_signatures.iter().all(|signature| {
+                    signature.pq_signature.as_deref().is_none_or(|pq| {
+                        pq.len() == 2 * crate::crypto::MLDSA44_SIGNATURE_LEN
+                            && pq.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                    })
+                });
+                if well_formed {
+                    Ok(())
+                } else {
+                    Err("a checkpoint ML-DSA-44 signature is not 2,420 bytes of lowercase hex")
+                }
+            }
+        }
+    }
+
     /// Re-verify a transition from this node's own persisted history, which
     /// [`Self::validate_against`] already accepted under the height rule
     /// before it was written. The scheme is read from the witness (uniformly
@@ -352,6 +391,60 @@ mod tests {
             contribution_count: 0,
             pq_pubkey: None,
         }
+    }
+
+    /// ADR-017 §10.10: a configured checkpoint's witness uses the scheme of
+    /// its height.
+    #[test]
+    fn a_checkpoint_witness_uses_the_scheme_of_its_height() {
+        let key = SigningKey::generate(&mut OsRng);
+        let witness = |pq_signature: Option<String>| ValidatorSetTransitionSignature {
+            validator_id: "v0".into(),
+            validator_pubkey: hex::encode(key.verifying_key().as_bytes()),
+            signature: "11".repeat(64),
+            pq_signature,
+        };
+        let pq = "ab".repeat(crate::crypto::MLDSA44_SIGNATURE_LEN);
+        let checkpoint = |effective_from_height, signatures| AuthenticatedValidatorSetSnapshot {
+            schema_version: VALIDATOR_SNAPSHOT_SCHEMA_VERSION,
+            effective_from_height,
+            previous_block_hash: "33".repeat(32),
+            previous_validator_set_hash: "44".repeat(32),
+            validators: ValidatorSet::new(vec![validator("v0", &key)]),
+            validator_set_hash: "55".repeat(32),
+            transition_signatures: signatures,
+        };
+        let classical = |height| checkpoint(height, vec![witness(None)]);
+        let hybrid = |height| checkpoint(height, vec![witness(Some(pq.clone()))]);
+
+        // No activation scheduled: Ed25519 only.
+        assert!(classical(10).validate_checkpoint_scheme(None).is_ok());
+        assert!(hybrid(10).validate_checkpoint_scheme(None).is_err());
+        // Activation at 20: Ed25519 below, hybrid from 20 on.
+        assert!(classical(19).validate_checkpoint_scheme(Some(20)).is_ok());
+        assert!(hybrid(19).validate_checkpoint_scheme(Some(20)).is_err());
+        assert!(hybrid(20).validate_checkpoint_scheme(Some(20)).is_ok());
+        let refused = classical(20)
+            .validate_checkpoint_scheme(Some(20))
+            .unwrap_err();
+        assert!(refused.contains("Ed25519-only"), "{refused}");
+        assert!(classical(25).validate_checkpoint_scheme(Some(20)).is_err());
+        // A mixed witness or a malformed ML-DSA-44 half is refused.
+        let mixed = checkpoint(
+            20,
+            vec![
+                witness(Some(pq.clone())),
+                ValidatorSetTransitionSignature {
+                    validator_id: "v1".into(),
+                    ..witness(None)
+                },
+            ],
+        );
+        assert!(mixed.validate_checkpoint_scheme(Some(20)).is_err());
+        let short = checkpoint(20, vec![witness(Some("22".repeat(10)))]);
+        assert!(short.validate_checkpoint_scheme(Some(20)).is_err());
+        let upper = checkpoint(20, vec![witness(Some(pq.to_ascii_uppercase()))]);
+        assert!(upper.validate_checkpoint_scheme(Some(20)).is_err());
     }
 
     #[test]

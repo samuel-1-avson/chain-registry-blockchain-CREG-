@@ -20,6 +20,37 @@ pub enum ChainSpecCommands {
         /// Skip signature verification even when a `.sig` file exists.
         #[arg(long)]
         skip_signature: bool,
+        /// Detached hybrid Ed25519 + ML-DSA-44 signature (ADR-017). Defaults
+        /// to `<FILE>.hybrid.sig` when present.
+        #[arg(long, value_name = "FILE")]
+        hybrid_signature: Option<String>,
+        /// The pinned hybrid chain-spec key (1,344 bytes, hex). The spec does
+        /// not name it, so it must come from here or the environment.
+        #[arg(long, value_name = "HEX", env = "CREG_SPEC_HYBRID_SIGNING_PUBKEY")]
+        hybrid_pubkey: Option<String>,
+        /// Fail if no hybrid signature is found.
+        #[arg(long)]
+        require_hybrid_signature: bool,
+    },
+    /// Sign a chain spec with the hybrid chain-spec key (ADR-017 §10.10).
+    ///
+    /// Writes the detached `<FILE>.hybrid.sig`, next to the Ed25519 `.sig`,
+    /// and prints the hybrid public key that release builds pin as
+    /// CREG_SPEC_HYBRID_SIGNING_PUBKEY. Run it in the key ceremony on the
+    /// machine that holds the key (docs/CHAIN_SPEC_HYBRID_KEY_CEREMONY.md).
+    SignHybrid {
+        /// The chain-spec.json to sign. It must already carry its final bytes.
+        #[arg(value_name = "FILE")]
+        path: String,
+        /// The v2 hybrid key file from `creg keygen spec-signer --scheme hybrid`
+        /// (default ~/.creg/spec-signer.hybrid.key). An encrypted file reads
+        /// its passphrase from CREG_SPEC_SIGNER_PASSPHRASE or a prompt.
+        #[arg(long, value_name = "FILE")]
+        key_path: Option<PathBuf>,
+        /// Where to write the signature (default `<FILE>.hybrid.sig`). An
+        /// existing file is never overwritten.
+        #[arg(long, value_name = "FILE")]
+        out: Option<String>,
     },
     /// Compute and print the genesis hash for a spec file.
     ComputeGenesisHash {
@@ -68,13 +99,26 @@ pub async fn run(cmd: ChainSpecCommands) -> Result<()> {
             pubkey,
             require_signature,
             skip_signature,
+            hybrid_signature,
+            hybrid_pubkey,
+            require_hybrid_signature,
         } => validate_spec(
             &path,
             signature.as_deref(),
             pubkey.as_deref(),
             require_signature,
             skip_signature,
+            &HybridSignatureCheck {
+                signature: hybrid_signature,
+                pubkey: hybrid_pubkey,
+                required: require_hybrid_signature,
+            },
         ),
+        ChainSpecCommands::SignHybrid {
+            path,
+            key_path,
+            out,
+        } => sign_hybrid(&path, key_path, out),
         ChainSpecCommands::ComputeGenesisHash { path } => {
             let spec = load_spec(&path)?;
             let hash = spec.compute_genesis_hash()?;
@@ -239,6 +283,131 @@ fn resolve_signature_path(spec_path: &str, signature: Option<&str>) -> Option<Pa
     }
 }
 
+/// What `creg chain-spec validate` checks of the ADR-017 hybrid signature.
+#[derive(Debug, Default)]
+pub struct HybridSignatureCheck {
+    /// The `.hybrid.sig` file; defaults to the sibling of the spec.
+    pub signature: Option<String>,
+    /// The pinned hybrid chain-spec key.
+    pub pubkey: Option<String>,
+    /// Fail when no hybrid signature is found.
+    pub required: bool,
+}
+
+fn default_hybrid_signature_path(spec_path: &Path) -> PathBuf {
+    PathBuf::from(common::hybrid_spec_signature_location(
+        &default_signature_path(spec_path).to_string_lossy(),
+    ))
+}
+
+/// Verify the hybrid signature if one is present (or required). Returns
+/// whether one was verified.
+fn check_hybrid_signature(
+    spec: &common::ChainSpec,
+    path: &str,
+    check: &HybridSignatureCheck,
+    skip_signature: bool,
+) -> Result<bool> {
+    let sibling = default_hybrid_signature_path(Path::new(path));
+    let signature_path = check
+        .signature
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| sibling.is_file().then_some(sibling.clone()));
+    match (signature_path, check.required, skip_signature) {
+        (_, true, true) => {
+            bail!("--require-hybrid-signature and --skip-signature cannot be used together")
+        }
+        (None, true, _) => bail!(
+            "hybrid signature required but no file found (use --hybrid-signature or place {} next to the spec)",
+            sibling.display()
+        ),
+        (Some(signature_path), _, false) => {
+            let pubkey = check.pubkey.as_deref().map(str::trim).filter(|key| !key.is_empty()).context(
+                "a hybrid signature is present but no hybrid chain-spec key is pinned; pass --hybrid-pubkey or set CREG_SPEC_HYBRID_SIGNING_PUBKEY",
+            )?;
+            let signature = std::fs::read_to_string(&signature_path)
+                .with_context(|| format!("read hybrid signature file {}", signature_path.display()))?;
+            spec.verify_hybrid_signature(signature.trim(), pubkey)
+                .with_context(|| {
+                    format!(
+                        "hybrid signature verification failed ({})",
+                        signature_path.display()
+                    )
+                })?;
+            println!(
+                "✓ Hybrid Ed25519 + ML-DSA-44 signature valid ({})",
+                signature_path.display()
+            );
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// `creg chain-spec sign-hybrid`: sign with the ceremony's hybrid key.
+fn sign_hybrid(path: &str, key_path: Option<PathBuf>, out: Option<String>) -> Result<()> {
+    let spec = load_spec(path)?;
+    spec.validate_consensus_identity_for_client()
+        .context("refusing to sign a chain spec this build cannot interpret")?;
+    let key_path = key_path.unwrap_or_else(|| {
+        crate::keygen::default_key_path_for_scheme(
+            "spec-signer",
+            common::crypto::SignatureScheme::HybridEd25519MlDsa44V1,
+        )
+    });
+    let content = std::fs::read_to_string(&key_path)
+        .with_context(|| format!("cannot read hybrid spec key {}", key_path.display()))?;
+    let secret = if content.starts_with("CREG-ENC-V1") {
+        let passphrase = match std::env::var("CREG_SPEC_SIGNER_PASSPHRASE") {
+            Ok(passphrase) => passphrase,
+            Err(_) => dialoguer::Password::new()
+                .with_prompt("Passphrase for the hybrid chain-spec key")
+                .interact()
+                .context("failed to read the passphrase")?,
+        };
+        crate::keygen::decrypt_key_file(&key_path, &passphrase)?
+    } else {
+        content.trim().to_string()
+    };
+    let key = common::keyfile::KeyFileV2::parse_json(secret.trim())
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "{} is not a v2 hybrid key file ({error}); create one with `creg keygen spec-signer --scheme hybrid`",
+                key_path.display()
+            )
+        })?
+        .to_signing_key();
+    let signature = spec.sign_hybrid(&key)?;
+
+    let out = out
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_hybrid_signature_path(Path::new(path)));
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&out)
+        .with_context(|| {
+            format!(
+                "cannot create {} (an existing file is never overwritten)",
+                out.display()
+            )
+        })?;
+    writeln!(file, "{signature}").with_context(|| format!("write {}", out.display()))?;
+
+    println!(
+        "✓ Wrote the hybrid chain-spec signature to {}",
+        out.display()
+    );
+    println!("  chain_id:      {}", spec.chain_id);
+    println!("  genesis_hash:  {}", spec.compute_genesis_hash()?);
+    println!("  key id:        {}", key.key_id());
+    println!("  Pin this public key in release builds as CREG_SPEC_HYBRID_SIGNING_PUBKEY:");
+    println!("  {}", key.public_key().to_hex());
+    Ok(())
+}
+
 /// Structural validation used by `creg chain-spec validate` (SEC-203).
 pub fn validate_spec(
     path: &str,
@@ -246,6 +415,7 @@ pub fn validate_spec(
     pubkey: Option<&str>,
     require_signature: bool,
     skip_signature: bool,
+    hybrid: &HybridSignatureCheck,
 ) -> Result<()> {
     let spec = load_spec(path)?;
 
@@ -301,6 +471,7 @@ pub fn validate_spec(
         }
         _ => {}
     }
+    check_hybrid_signature(&spec, path, hybrid, skip_signature)?;
 
     println!("✓ Spec is valid");
     println!("  chain_id:      {}", spec.chain_id);
@@ -406,8 +577,15 @@ mod tests {
         let mut json = minimal_unsigned_spec_json();
         json = json.replace("\"genesis_hash\": \"\"", "\"genesis_hash\": \"0xdeadbeef\"");
         file.write_all(json.as_bytes()).unwrap();
-        let err =
-            validate_spec(file.path().to_str().unwrap(), None, None, false, true).unwrap_err();
+        let err = validate_spec(
+            file.path().to_str().unwrap(),
+            None,
+            None,
+            false,
+            true,
+            &HybridSignatureCheck::default(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("genesis_hash mismatch"));
     }
 
@@ -424,7 +602,66 @@ mod tests {
             &format!("\"genesis_hash\": \"{}\"", hash),
         );
         file2.write_all(json2.as_bytes()).unwrap();
-        validate_spec(file2.path().to_str().unwrap(), None, None, false, true).unwrap();
+        validate_spec(
+            file2.path().to_str().unwrap(),
+            None,
+            None,
+            false,
+            true,
+            &HybridSignatureCheck::default(),
+        )
+        .unwrap();
+    }
+
+    /// ADR-017 §10.10: `validate` checks the `.hybrid.sig` next to the spec
+    /// under the pinned hybrid key, and `--require-hybrid-signature` fails
+    /// without one.
+    #[test]
+    fn validate_checks_the_hybrid_signature_next_to_the_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain-spec.json");
+        let mut spec: common::ChainSpec =
+            serde_json::from_str(&minimal_unsigned_spec_json()).unwrap();
+        spec.genesis_hash = spec.compute_genesis_hash().unwrap();
+        std::fs::write(&path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let key = common::crypto::SigningKey::hybrid_from_seeds(&[0x31; 32], &[0x32; 32]);
+        let pin = key.public_key().to_hex();
+        let pinned = |required| HybridSignatureCheck {
+            signature: None,
+            pubkey: Some(pin.clone()),
+            required,
+        };
+
+        // Required but absent.
+        let error = validate_spec(&path, None, None, false, false, &pinned(true)).unwrap_err();
+        assert!(
+            error.to_string().contains("hybrid signature required"),
+            "{error:#}"
+        );
+
+        std::fs::write(
+            format!("{path}.hybrid.sig"),
+            format!("{}\n", spec.sign_hybrid(&key).unwrap()),
+        )
+        .unwrap();
+        assert!(check_hybrid_signature(&spec, &path, &pinned(true), false).unwrap());
+        validate_spec(&path, None, None, false, false, &pinned(true)).unwrap();
+
+        // Present without a pinned key, or under another key, fails.
+        let unpinned = HybridSignatureCheck::default();
+        assert!(validate_spec(&path, None, None, false, false, &unpinned).is_err());
+        let other = HybridSignatureCheck {
+            pubkey: Some(
+                common::crypto::SigningKey::hybrid_from_seeds(&[0x41; 32], &[0x42; 32])
+                    .public_key()
+                    .to_hex(),
+            ),
+            ..HybridSignatureCheck::default()
+        };
+        assert!(validate_spec(&path, None, None, false, false, &other).is_err());
+        // --skip-signature skips it.
+        validate_spec(&path, None, None, false, true, &unpinned).unwrap();
     }
 
     fn ready_report(

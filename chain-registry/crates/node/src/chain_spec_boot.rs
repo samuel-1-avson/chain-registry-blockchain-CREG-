@@ -114,11 +114,44 @@ pub async fn resolve_spec_signature(
     offline: bool,
     signature_path: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
+    resolve_detached_signature(
+        url,
+        &data_dir.join("chain-spec.cached.json.sig"),
+        offline,
+        signature_path,
+    )
+    .await
+}
+
+/// Resolve the ADR-017 hybrid spec signature (`.hybrid.sig`) the same way,
+/// with its own cache file. The caller verifies it against the
+/// binary-pinned hybrid key.
+pub async fn resolve_spec_hybrid_signature(
+    url: &str,
+    data_dir: &std::path::Path,
+    offline: bool,
+    signature_path: Option<&std::path::Path>,
+) -> anyhow::Result<String> {
+    resolve_detached_signature(
+        url,
+        &data_dir.join("chain-spec.cached.json.hybrid.sig"),
+        offline,
+        signature_path,
+    )
+    .await
+}
+
+async fn resolve_detached_signature(
+    url: &str,
+    cache_path: &std::path::Path,
+    offline: bool,
+    signature_path: Option<&std::path::Path>,
+) -> anyhow::Result<String> {
     if let Some(path) = signature_path {
         return read_signature(path).await;
     }
 
-    let cache_path = data_dir.join("chain-spec.cached.json.sig");
+    let cache_path = cache_path.to_path_buf();
     if !offline {
         match fetch_spec_signature(url).await {
             Ok(signature) => {
@@ -214,5 +247,28 @@ mod tests {
                 .unwrap();
 
         assert_eq!(signature, "cached-signature");
+
+        // The hybrid signature has its own cache file and never falls back
+        // to the Ed25519 one.
+        assert!(resolve_spec_hybrid_signature(
+            "http://127.0.0.1:1/unreachable",
+            dir.path(),
+            true,
+            None
+        )
+        .await
+        .is_err());
+        tokio::fs::write(
+            dir.path().join("chain-spec.cached.json.hybrid.sig"),
+            "cached-hybrid-signature",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolve_spec_hybrid_signature("http://127.0.0.1:1/unreachable", dir.path(), true, None)
+                .await
+                .unwrap(),
+            "cached-hybrid-signature"
+        );
     }
 }

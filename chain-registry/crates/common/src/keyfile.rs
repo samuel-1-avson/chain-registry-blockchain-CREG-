@@ -148,6 +148,27 @@ impl KeyFileV2 {
     }
 }
 
+/// Parse a log-signer or witness secret (ADR-017 §10.10): either a 32-byte
+/// Ed25519 seed as hex (optionally `0x`-prefixed), as before, or a v2 hybrid
+/// key file JSON. The key's scheme then decides how its signatures look.
+pub fn signing_key_from_secret_text(text: &str) -> Result<SigningKey, String> {
+    let text = text.trim();
+    if text.starts_with('{') {
+        return KeyFileV2::parse_json(text)
+            .map(|keyfile| keyfile.to_signing_key())
+            .map_err(|error| error.to_string());
+    }
+    let seed = zeroize::Zeroizing::new(
+        hex::decode(text.trim_start_matches("0x"))
+            .map_err(|_| "the key is neither hex nor a v2 hybrid key file".to_string())?,
+    );
+    let seed: [u8; ED25519_SEED_LEN] = seed
+        .as_slice()
+        .try_into()
+        .map_err(|_| "an Ed25519 key must be 32 bytes".to_string())?;
+    Ok(SigningKey::from_ed25519_seed(&seed))
+}
+
 impl fmt::Debug for KeyFileV2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyFileV2")
@@ -207,6 +228,32 @@ fn decode_lowercase_seed_hex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_or_witness_secret_is_an_ed25519_seed_or_a_hybrid_key_file() {
+        let classical = signing_key_from_secret_text(&format!("0x{}\n", "07".repeat(32))).unwrap();
+        assert_eq!(classical.scheme(), SignatureScheme::Ed25519);
+        assert_eq!(
+            classical.public_key().to_hex(),
+            SigningKey::from_ed25519_seed(&[7; 32])
+                .public_key()
+                .to_hex()
+        );
+
+        let json = KeyFileV2::from_seeds([8; 32], [9; 32]).to_json().unwrap();
+        let hybrid = signing_key_from_secret_text(&format!("  {}\n", json.as_str())).unwrap();
+        assert_eq!(hybrid.scheme(), SignatureScheme::HybridEd25519MlDsa44V1);
+        assert_eq!(
+            hybrid.public_key().to_hex(),
+            SigningKey::hybrid_from_seeds(&[8; 32], &[9; 32])
+                .public_key()
+                .to_hex()
+        );
+
+        for bad in ["", "zz", &"07".repeat(31), "{\"version\":1}"] {
+            assert!(signing_key_from_secret_text(bad).is_err(), "{bad:?}");
+        }
+    }
     use crate::crypto::VerifyMode;
 
     const VALID_ED_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

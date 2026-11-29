@@ -150,13 +150,22 @@ fn print_derived_eth_address_line(privkey_hex: &str) {
 }
 
 /// Roles that `creg keygen` will write. Witness and log-signer keys are for
-/// WITNESSED-LOG Track B (operators generate on their own machines).
-pub const KEYGEN_ROLES: &[&str] = &["publisher", "validator", "witness", "log-signer"];
+/// WITNESSED-LOG Track B (operators generate on their own machines). The
+/// spec-signer key signs the chain spec's `.hybrid.sig` (ADR-017 §10.10) and
+/// is created only in its recorded ceremony.
+pub const KEYGEN_ROLES: &[&str] = &[
+    "publisher",
+    "validator",
+    "witness",
+    "log-signer",
+    "spec-signer",
+];
 
 /// Normalize and reject unknown keygen roles.
 pub fn normalize_keygen_role(role: &str) -> Result<String> {
     let normalized = match role.trim().to_ascii_lowercase().as_str() {
         "log_signer" | "logsigner" => "log-signer".to_string(),
+        "spec_signer" | "specsigner" => "spec-signer".to_string(),
         other => other.to_string(),
     };
     if KEYGEN_ROLES.contains(&normalized.as_str()) {
@@ -244,12 +253,17 @@ fn print_role_next_steps(role: &str, key_path: &Path, pubkey_hex: &str) {
             println!("     export CREG_TRANSPARENCY_LOG_PUBKEY={pubkey_hex}");
             println!("  2. Store the secret on the log-operator machine only.");
             println!(
-                "  3. On that log node: export CREG_TRANSPARENCY_LOG_KEY=<this 32-byte hex> (optional CREG_TRANSPARENCY_LOG_SIGNER_ID=log-operator)."
+                "  3. On that log node: export CREG_TRANSPARENCY_LOG_KEY=<this 32-byte hex, or a v2 hybrid key file's JSON> (optional CREG_TRANSPARENCY_LOG_SIGNER_ID=log-operator)."
             );
             println!(
                 "     Witnesses poll GET /v1/public/transparency/<log_id>/signed-head. Unsigned GET /head stays monitoring-only."
             );
             println!("  Runbook: docs/WITNESS_KEY_CEREMONY.md");
+        }
+        "spec-signer" => {
+            println!("  This is an Ed25519 key. The hybrid chain-spec key needs --scheme hybrid:");
+            println!("    creg keygen spec-signer --scheme hybrid");
+            println!("  Runbook: docs/CHAIN_SPEC_HYBRID_KEY_CEREMONY.md");
         }
         _ => {}
     }
@@ -668,6 +682,20 @@ pub fn run_hybrid(output_path: Option<&Path>, role: &str) -> Result<()> {
         "{}",
         format_hybrid_keygen_summary(&role, &key_path, &pubkey)
     );
+    // ADR-017 §10.10: these roles are trust roots that verifiers pin by the
+    // full public key, whose length selects the hybrid scheme.
+    let pin = match role.as_str() {
+        "witness" => Some("its entry in CREG_TRANSPARENCY_WITNESS_KEYS"),
+        "log-signer" => Some("CREG_TRANSPARENCY_LOG_PUBKEY"),
+        "spec-signer" => {
+            Some("CREG_SPEC_HYBRID_SIGNING_PUBKEY (see docs/CHAIN_SPEC_HYBRID_KEY_CEREMONY.md)")
+        }
+        _ => None,
+    };
+    if let Some(pin) = pin {
+        println!("  Hybrid public key to pin as {pin}:");
+        println!("  {}\n", pubkey.to_hex());
+    }
 
     Ok(())
 }

@@ -18,6 +18,8 @@ import { fileURLToPath } from "node:url";
 import {
   buildCheckpointEvidence,
   canonicalJson,
+  hybridSignaturesRequired,
+  hybridVerificationAvailable,
   logicalTransitionId,
   validateCheckpointQuorum,
   validateEvidenceEnvelope,
@@ -25,6 +27,18 @@ import {
   validatorSetHash,
   witnessHash,
 } from "./verify-weak-subjectivity-checkpoint.mjs";
+
+// ADR-017 §10.10: hybrid fixtures need the pinned JS ML-DSA-44 library
+// (npm ci --prefix scripts/hybrid-verifier --ignore-scripts).
+let hybridTools = null;
+try {
+  hybridTools = await import("./hybrid-verifier/verifier.mjs");
+} catch {
+  hybridTools = null;
+}
+const skipHybrid = hybridTools
+  ? false
+  : "needs npm ci --prefix scripts/hybrid-verifier --ignore-scripts";
 
 const scriptPath = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -428,4 +442,191 @@ test("publish and verify-evidence CLI writes a reusable signed record", () => {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+// ── ADR-017 §10.10: hybrid checkpoints ──────────────────────────────────────
+
+test("the height rule: Ed25519 below the activation height, hybrid from it", () => {
+  assert.equal(hybridSignaturesRequired(null, 10), false);
+  assert.equal(hybridSignaturesRequired(20, 19), false);
+  assert.equal(hybridSignaturesRequired(20, 20), true);
+  assert.equal(hybridSignaturesRequired(20, 25), true);
+  assert.equal(hybridVerificationAvailable(), hybridTools !== null);
+});
+
+test("the validator-set hash normalizes liveness labels and addresses like Rust", () => {
+  const { set } = validatorSet("labels", 2);
+  const online = structuredClone(set);
+  online.validators[0].status = "self";
+  online.validators[1].status = "online";
+  online.validators[1].eth_address = online.validators[1].eth_address.toUpperCase().replace("0X", "0x");
+  const active = structuredClone(set);
+  active.validators.forEach((validator) => {
+    validator.status = "active";
+  });
+  assert.equal(validatorSetHash(online), validatorSetHash(active));
+  const jailed = structuredClone(active);
+  jailed.validators[1].status = "jailed";
+  assert.notEqual(validatorSetHash(jailed), validatorSetHash(active));
+});
+
+test("a classical checkpoint is refused at or above the activation height", () => {
+  const fixture = initialFixture();
+  const height = fixture.checkpoint.effective_from_height;
+  assert.doesNotThrow(() =>
+    validateCheckpointQuorum(fixture.checkpoint, fixture.previous.set, height + 1),
+  );
+  assert.throws(
+    () => validateCheckpointQuorum(fixture.checkpoint, fixture.previous.set, height),
+    /Ed25519-only but the checkpoint is at or above the hybrid activation height/u,
+  );
+  assert.throws(
+    () =>
+      buildCheckpointEvidence({
+        ...fixture.input,
+        hybridActivationHeight: height - 5,
+      }),
+    /Ed25519-only/u,
+  );
+});
+
+function hybridValidatorSet(prefix, count = 4) {
+  const base = validatorSet(prefix, count);
+  base.pq = base.keys.map((_, index) =>
+    hybridTools.mldsa44KeygenForTest(
+      new Uint8Array(32).fill(index + 1 + prefix.length * 16),
+    ),
+  );
+  base.set.validators.forEach((validator, index) => {
+    validator.pq_pubkey = Buffer.from(base.pq[index].publicKey).toString("hex");
+  });
+  return base;
+}
+
+function hybridSignedCheckpoint({ height, previous, next, signerIndexes = [0, 1, 2] }) {
+  const checkpoint = signedCheckpoint({ height, previous, next, signerIndexes });
+  const message = new Uint8Array(
+    Buffer.from(rawTransitionMessage(checkpoint), "utf8"),
+  );
+  const mPrime = hybridTools.buildHybridMessage(message);
+  checkpoint.transition_signatures = signerIndexes.map((index) => ({
+    validator_id: previous.set.validators[index].id,
+    validator_pubkey: previous.keys[index].publicKeyHex,
+    signature: signMessage(
+      null,
+      Buffer.from(mPrime),
+      previous.keys[index].privateKey,
+    ).toString("hex"),
+    pq_signature: Buffer.from(
+      hybridTools.mldsa44SignForTest(mPrime, previous.pq[index].secretKey, {
+        context: hybridTools.HYBRID_MLDSA_CONTEXT,
+        extraEntropy: false,
+      }),
+    ).toString("hex"),
+  }));
+  return checkpoint;
+}
+
+function hybridFixture(activationHeight = 10) {
+  const previous = hybridValidatorSet("hprior");
+  const next = hybridValidatorSet("hnext");
+  const checkpoint = hybridSignedCheckpoint({ height: 10, previous, next });
+  const verifier = keyMaterial();
+  const input = {
+    checkpoint,
+    previousValidatorSet: previous.set,
+    canonicalAnchor: canonicalAnchor(checkpoint),
+    maxAnchorAgeBlocks: 10,
+    verifierId: "independent-test-verifier",
+    verifiedAt: "2026-07-29T10:01:00Z",
+    evidencePrivateKey: verifier.privatePem,
+    initialRelease: true,
+    hybridActivationHeight: activationHeight,
+  };
+  return { previous, next, checkpoint, verifier, input };
+}
+
+test("a hybrid checkpoint verifies from the activation height and records it", { skip: skipHybrid }, () => {
+  const fixture = hybridFixture(10);
+  const evidence = buildCheckpointEvidence(fixture.input);
+  assert.equal(evidence.payload.hybrid_activation_height, 10);
+  assert.deepEqual(evidence.payload.checklist.at(-1), {
+    id: "witness-signature-scheme-for-height",
+    status: "pass",
+    scheme: "hybrid-ed25519-mldsa44-v1",
+  });
+  const verified = validateEvidenceEnvelope(evidence, fixture.verifier.publicKeyHex, {
+    hybridActivationHeight: 10,
+  });
+  // The node's environment value carries both halves, in Rust field order.
+  const env = JSON.parse(verified.payload.checkpoint_env_json);
+  assert.deepEqual(Object.keys(env.transition_signatures[0]), [
+    "validator_id",
+    "validator_pubkey",
+    "signature",
+    "pq_signature",
+  ]);
+  assert.equal(Object.keys(env.validators.validators[0]).at(-1), "pq_pubkey");
+  // Evidence cannot be presented as checked against another schedule.
+  assert.throws(
+    () =>
+      validateEvidenceEnvelope(evidence, fixture.verifier.publicKeyHex, {
+        hybridActivationHeight: null,
+      }),
+    /not none/u,
+  );
+});
+
+test("a hybrid checkpoint below the activation height is refused", { skip: skipHybrid }, () => {
+  const fixture = hybridFixture(11);
+  assert.throws(
+    () => buildCheckpointEvidence(fixture.input),
+    /is hybrid but the checkpoint is below the hybrid activation height/u,
+  );
+  assert.throws(
+    () => buildCheckpointEvidence({ ...fixture.input, hybridActivationHeight: null }),
+    /is hybrid but the checkpoint is below/u,
+  );
+});
+
+test("forged or stripped hybrid witnesses are refused", { skip: skipHybrid }, () => {
+  const fixture = hybridFixture(10);
+  const flip = (hex) => `${hex.slice(0, -2)}${hex.slice(-2) === "00" ? "01" : "00"}`;
+
+  const forgedPq = structuredClone(fixture.checkpoint);
+  forgedPq.transition_signatures[0].pq_signature = flip(
+    forgedPq.transition_signatures[0].pq_signature,
+  );
+  assert.throws(
+    () => validateCheckpointQuorum(forgedPq, fixture.previous.set, 10),
+    /invalid hybrid Ed25519 \+ ML-DSA-44 signature/u,
+  );
+
+  // The Ed25519 half alone is not a classical witness either.
+  const stripped = structuredClone(fixture.checkpoint);
+  stripped.transition_signatures.forEach((witness) => {
+    delete witness.pq_signature;
+  });
+  assert.throws(
+    () => validateCheckpointQuorum(stripped, fixture.previous.set, 20),
+    /invalid Ed25519 signature/u,
+  );
+
+  // A prior set that lacks the signer's ML-DSA-44 key cannot verify it.
+  const keyless = structuredClone(fixture.previous.set);
+  delete keyless.validators[0].pq_pubkey;
+  const rehashed = structuredClone(fixture.checkpoint);
+  rehashed.previous_validator_set_hash = validatorSetHash(keyless);
+  assert.throws(
+    () => validateCheckpointQuorum(rehashed, keyless, 10),
+    /has no ML-DSA-44 key|invalid hybrid/u,
+  );
+
+  // A mixed witness is refused before any signature is checked.
+  const mixed = structuredClone(fixture.checkpoint);
+  delete mixed.transition_signatures[1].pq_signature;
+  assert.throws(
+    () => validateCheckpointQuorum(mixed, fixture.previous.set, 10),
+    /mixes Ed25519 and hybrid signatures/u,
+  );
 });

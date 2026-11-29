@@ -162,6 +162,18 @@ impl SignatureScheme {
             Self::HybridEd25519MlDsa44V1 => HYBRID_SEED_LEN,
         }
     }
+
+    /// The scheme whose encoded public key is `len` bytes: 32 for Ed25519,
+    /// 1,344 (concatenated) for hybrid. Only for keys that are trust roots
+    /// chosen by configuration, such as a pinned log or witness key: the
+    /// configured key, never the signed data, decides the scheme.
+    pub const fn for_public_key_len(len: usize) -> Option<Self> {
+        match len {
+            ED25519_PUBLIC_KEY_LEN => Some(Self::Ed25519),
+            HYBRID_PUBLIC_KEY_LEN => Some(Self::HybridEd25519MlDsa44V1),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for SignatureScheme {
