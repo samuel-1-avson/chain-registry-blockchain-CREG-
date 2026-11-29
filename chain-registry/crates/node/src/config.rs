@@ -29,6 +29,18 @@ fn address_is_unset(raw: &str) -> bool {
     matches!(parse_staking_contract_address(raw), Ok(None))
 }
 
+/// Which ML-DSA-44 seed a validator signs with after
+/// [`NodeConfig::select_validator_pq_seed`] (ADR-017 key rotation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqSeedSelection {
+    /// The current seed derives the certified key, or none is certified.
+    Current,
+    /// The next seed derives the certified key and is now the current one.
+    SwitchedToNext,
+    /// Neither seed derives the certified key.
+    NoMatch,
+}
+
 /// The validator's signing keys: the Ed25519 key used before hybrid
 /// activation, and the hybrid Ed25519 + ML-DSA-44 key (`ADR-017`) when the
 /// ML-DSA-44 seed is configured.
@@ -357,6 +369,12 @@ pub struct NodeConfig {
     /// (`ADR-017`, `CREG_VALIDATOR_PQ_KEY`). Required for a validator once
     /// `hybrid_signature_activation_height` is scheduled.
     pub validator_pq_seed: Option<chain_registry_secrets::SecretString>,
+    /// ADR-017 key rotation: the next ML-DSA-44 seed
+    /// (`CREG_VALIDATOR_PQ_KEY_NEXT`). The node signs with whichever of the
+    /// two seeds derives the key the certified validator set names for it,
+    /// and swaps them when a certified rotation takes effect
+    /// ([`NodeConfig::select_validator_pq_seed`]).
+    pub validator_pq_seed_next: Option<chain_registry_secrets::SecretString>,
     /// Separate secp256k1 private key for Ethereum bridge operations, zeroizing & redacted (`VNA-25`).
     pub bridge_privkey: Option<chain_registry_secrets::SecretString>,
     /// Whether this node is a validator (votes on packages).
@@ -424,6 +442,7 @@ impl Default for NodeConfig {
             validator_privkey: None,
             consensus_params: None,
             validator_pq_seed: None,
+            validator_pq_seed_next: None,
             bridge_privkey: None,
             is_validator: false,
             peers: Vec::new(),
@@ -510,6 +529,7 @@ impl NodeConfig {
             validator_privkey: None,
             consensus_params: None,
             validator_pq_seed: None,
+            validator_pq_seed_next: None,
             bridge_privkey: None,
             is_validator: common::parse_env_bool("CREG_IS_VALIDATOR"),
             peers: std::env::var("CREG_PEERS")
@@ -651,6 +671,45 @@ impl NodeConfig {
                         }
                     }
                 }
+                // ADR-017 key rotation: the next ML-DSA-44 seed, loaded the
+                // same way (`validator.pq.next.key`).
+                match secrets
+                    .try_signing_key_secret(
+                        chain_registry_secrets::HotKeyRole::ValidatorMlDsa44Next,
+                    )
+                    .await
+                {
+                    Ok(Some(seed)) => config.validator_pq_seed_next = Some(seed),
+                    Ok(None) => {}
+                    Err(err) => config.secrets_config_errors.push(format!(
+                        "failed to load the next validator ML-DSA-44 seed from secrets backend: {err}"
+                    )),
+                }
+                if let Some(next_file) = nonempty_env("CREG_VALIDATOR_PQ_KEY_NEXT_FILE") {
+                    if matches!(
+                        secrets.backend(),
+                        chain_registry_secrets::SecretsBackend::Vault
+                    ) {
+                        config.secrets_config_errors.push(
+                            "CREG_VALIDATOR_PQ_KEY_NEXT_FILE must not be set when CREG_SECRETS_BACKEND=vault"
+                                .to_string(),
+                        );
+                    } else if config.validator_pq_seed_next.is_none() {
+                        match std::fs::read_to_string(&next_file) {
+                            Ok(raw) if raw.trim().is_empty() => {
+                                config.secrets_config_errors.push(format!(
+                                    "CREG_VALIDATOR_PQ_KEY_NEXT_FILE ({next_file}) is empty"
+                                ))
+                            }
+                            Ok(raw) => {
+                                config.validator_pq_seed_next = Some(raw.trim().to_string().into())
+                            }
+                            Err(err) => config.secrets_config_errors.push(format!(
+                                "failed to read CREG_VALIDATOR_PQ_KEY_NEXT_FILE ({next_file}): {err}"
+                            )),
+                        }
+                    }
+                }
             }
             Err(err) => {
                 config
@@ -682,6 +741,62 @@ impl NodeConfig {
             ed25519: common::crypto::SigningKey::from_ed25519_seed(&ed_seed),
             hybrid,
         }))
+    }
+
+    /// The ML-DSA-44 public keys (lowercase hex) that the current and the
+    /// next seed derive; `(None, None)` for a node without a validator key.
+    pub fn validator_mldsa44_pubkeys(&self) -> Result<(Option<String>, Option<String>), String> {
+        let Some(ed_secret) = &self.validator_privkey else {
+            return Ok((None, None));
+        };
+        let ed_seed = decode_seed(ed_secret, "CREG_VALIDATOR_KEY")?;
+        let derive = |secret: Option<&chain_registry_secrets::SecretString>, name: &str| {
+            secret
+                .map(|secret| {
+                    decode_seed(secret, name).map(|pq_seed| {
+                        let key = common::crypto::SigningKey::hybrid_from_seeds(&ed_seed, &pq_seed);
+                        common::validator_signature::validator_mldsa44_pubkey_hex(&key)
+                            .unwrap_or_default()
+                    })
+                })
+                .transpose()
+        };
+        Ok((
+            derive(self.validator_pq_seed.as_ref(), "CREG_VALIDATOR_PQ_KEY")?,
+            derive(
+                self.validator_pq_seed_next.as_ref(),
+                "CREG_VALIDATOR_PQ_KEY_NEXT",
+            )?,
+        ))
+    }
+
+    /// ADR-017 key rotation: make the seed that derives
+    /// `certified_pq_pubkey`, the key the certified validator set names for
+    /// this validator, the one it signs with. The two seeds swap, so the
+    /// previous key stays available until the operator removes it.
+    pub fn select_validator_pq_seed(
+        &mut self,
+        certified_pq_pubkey: Option<&str>,
+    ) -> Result<PqSeedSelection, String> {
+        let Some(certified) = certified_pq_pubkey else {
+            return Ok(PqSeedSelection::Current);
+        };
+        let (current, next) = self.validator_mldsa44_pubkeys()?;
+        let matches = |key: &Option<String>| {
+            key.as_deref()
+                .is_some_and(|key| key.eq_ignore_ascii_case(certified))
+        };
+        if matches(&current) {
+            Ok(PqSeedSelection::Current)
+        } else if matches(&next) {
+            std::mem::swap(
+                &mut self.validator_pq_seed,
+                &mut self.validator_pq_seed_next,
+            );
+            Ok(PqSeedSelection::SwitchedToNext)
+        } else {
+            Ok(PqSeedSelection::NoMatch)
+        }
     }
 
     /// Validate the configuration and return a list of human-readable errors.
@@ -769,44 +884,31 @@ impl NodeConfig {
         }
 
         // ADR-017 hybrid key: a validator must hold its ML-DSA-44 seed once
-        // hybrid activation is scheduled, and it must match the registered
-        // ML-DSA-44 public key when this validator is in the set.
+        // hybrid activation is scheduled. Which key the seed must derive is
+        // decided by the certified validator-set history, not the bootstrap
+        // spec: keys are enrolled and rotated on chain, so the node checks
+        // its seeds against that record once the chain store is open.
         if let Some(seed) = &self.validator_pq_seed {
             if let Err(error) = decode_seed(seed, "CREG_VALIDATOR_PQ_KEY") {
                 errors.push(error);
             }
         }
+        if let Some(seed) = &self.validator_pq_seed_next {
+            if let Err(error) = decode_seed(seed, "CREG_VALIDATOR_PQ_KEY_NEXT") {
+                errors.push(error);
+            }
+            if self.validator_pq_seed.is_none() {
+                errors.push(
+                    "CREG_VALIDATOR_PQ_KEY_NEXT is set without CREG_VALIDATOR_PQ_KEY; a rotation needs the current seed too"
+                        .into(),
+                );
+            }
+        }
         if self.is_validator && self.vote_v4_activation_height.is_some() {
             match self.validator_signing_keys() {
                 Ok(Some(ValidatorSigningKeys {
-                    ed25519,
-                    hybrid: Some(hybrid),
-                })) => {
-                    let ed_pubkey = ed25519.public_key().to_hex();
-                    let registered = self
-                        .validator_set
-                        .validators
-                        .iter()
-                        .find(|validator| validator.pubkey.eq_ignore_ascii_case(&ed_pubkey));
-                    // A bootstrap entry without a key is not a mismatch: a
-                    // validator of a running chain enrols its key on chain
-                    // (ADR-017 §4), and the node checks the seed against
-                    // that certified record once the chain store is open.
-                    if let Some(registered_pq) =
-                        registered.and_then(|validator| validator.pq_pubkey.as_deref())
-                    {
-                        let derived = hybrid
-                            .public_key()
-                            .hybrid_parts()
-                            .map(|(_, pq)| hex::encode(pq));
-                        if Some(registered_pq.to_ascii_lowercase()) != derived {
-                            errors.push(
-                                "CREG_VALIDATOR_PQ_KEY does not derive the ML-DSA-44 public key registered for this validator"
-                                    .into(),
-                            );
-                        }
-                    }
-                }
+                    hybrid: Some(_), ..
+                })) => {}
                 Ok(Some(ValidatorSigningKeys { hybrid: None, .. })) => errors.push(
                     "hybrid_signature_activation_height is scheduled but CREG_VALIDATOR_PQ_KEY is not set; a validator needs its ML-DSA-44 seed to sign after activation (ADR-017)"
                         .into(),
@@ -1349,6 +1451,7 @@ mod tests {
             validator_privkey: None,
             consensus_params: None,
             validator_pq_seed: None,
+            validator_pq_seed_next: None,
             bridge_privkey: None,
             is_validator: false,
             peers: vec![],
@@ -1547,11 +1650,11 @@ mod tests {
         };
         cfg.validator_set = common::ValidatorSet::new(vec![registered(hex::encode(&pq))]);
         assert!(!pq_error(&cfg.validate()), "matching registration");
+        // Keys are enrolled and rotated on chain, so the bootstrap entry is
+        // not authoritative: a missing or different bootstrap key is checked
+        // later, against the certified validator-set history.
         cfg.validator_set = common::ValidatorSet::new(vec![registered("ab".repeat(1312))]);
-        assert!(pq_error(&cfg.validate()), "mismatched registration");
-        // A validator of a running chain enrols its key on chain, so a
-        // bootstrap entry without one is checked later, against the
-        // certified validator-set history.
+        assert!(!pq_error(&cfg.validate()), "rotated since genesis");
         cfg.validator_set = common::ValidatorSet::new(vec![common::Validator {
             pq_pubkey: None,
             ..registered(String::new())
@@ -1570,6 +1673,60 @@ mod tests {
             keys.for_height(Some(100), 100).expect("hybrid"),
             hybrid
         ));
+    }
+
+    #[test]
+    fn the_certified_key_picks_the_ml_dsa_seed_a_validator_signs_with() {
+        let mut cfg = base_config();
+        cfg.is_validator = true;
+        cfg.validator_privkey = Some("11".repeat(32).into());
+        cfg.validator_pq_seed = Some("22".repeat(32).into());
+        cfg.validator_pq_seed_next = Some("33".repeat(32).into());
+        let (current, next) = cfg.validator_mldsa44_pubkeys().unwrap();
+        let (current, next) = (current.unwrap(), next.unwrap());
+        assert_ne!(current, next);
+
+        // Nothing certified, or the current key certified: no change.
+        assert_eq!(
+            cfg.select_validator_pq_seed(None).unwrap(),
+            PqSeedSelection::Current
+        );
+        assert_eq!(
+            cfg.select_validator_pq_seed(Some(&current)).unwrap(),
+            PqSeedSelection::Current
+        );
+        // The certified set rotated to the next key: the seeds swap.
+        assert_eq!(
+            cfg.select_validator_pq_seed(Some(&next)).unwrap(),
+            PqSeedSelection::SwitchedToNext
+        );
+        let signing = cfg.validator_signing_keys().unwrap().unwrap();
+        assert_eq!(
+            common::validator_signature::validator_mldsa44_pubkey_hex(
+                signing.hybrid.as_ref().unwrap()
+            ),
+            Some(next.clone())
+        );
+        assert_eq!(cfg.validator_mldsa44_pubkeys().unwrap().1, Some(current));
+        assert_eq!(
+            cfg.select_validator_pq_seed(Some(&"ab".repeat(1312)))
+                .unwrap(),
+            PqSeedSelection::NoMatch
+        );
+
+        // A next seed needs the current one and must be a 32-byte seed.
+        let mut lone = base_config();
+        lone.validator_privkey = Some("11".repeat(32).into());
+        lone.validator_pq_seed_next = Some("33".repeat(32).into());
+        assert!(lone
+            .validate()
+            .iter()
+            .any(|error| error.contains("CREG_VALIDATOR_PQ_KEY_NEXT is set without")));
+        cfg.validator_pq_seed_next = Some("33".repeat(31).into());
+        assert!(cfg
+            .validate()
+            .iter()
+            .any(|error| error.contains("CREG_VALIDATOR_PQ_KEY_NEXT must be 32 bytes")));
     }
 
     #[test]

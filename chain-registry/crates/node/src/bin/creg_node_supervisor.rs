@@ -190,6 +190,7 @@ pub fn build_zone_child_envs(
             // The names the node reads (`HotKeyRole::env_var`).
             "CREG_VALIDATOR_KEY",
             "CREG_VALIDATOR_PQ_KEY",
+            "CREG_VALIDATOR_PQ_KEY_NEXT",
             "CREG_VALIDATOR_PRIVKEY_X25519",
             "CREG_BRIDGE_KEY",
             "CREG_GOVERNANCE_KEY",
@@ -197,6 +198,7 @@ pub fn build_zone_child_envs(
             "CREG_SECRETS_BACKEND",
             "CREG_VAULT_SECRET_PATH_VALIDATOR",
             "CREG_VAULT_SECRET_PATH_VALIDATOR_PQ",
+            "CREG_VAULT_SECRET_PATH_VALIDATOR_PQ_NEXT",
             "CREG_VAULT_SECRET_FIELD",
             "VAULT_ADDR",
             "VAULT_TOKEN",

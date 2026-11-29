@@ -99,6 +99,16 @@ if [ -n "$CREG_ONBOARDING_KEY_FILE" ]; then
                 --mount "type=bind,source=$PQ_KEY_FILE,target=/keys/validator.pq.key,readonly"
             )
         fi
+        # ADR-017 key rotation: `creg validator onboard --rotate-pq-key`
+        # creates validator.pq.next.key; the node switches to it once the
+        # rotation is certified.
+        PQ_NEXT_KEY_FILE="${CREG_ONBOARDING_KEY_FILE%.key}.pq.next.key"
+        if [ -f "$PQ_NEXT_KEY_FILE" ]; then
+            EXTRA_AUTO_ARGS+=(
+                --env "CREG_VALIDATOR_PQ_KEY_NEXT_FILE=/keys/validator.pq.next.key"
+                --mount "type=bind,source=$PQ_NEXT_KEY_FILE,target=/keys/validator.pq.next.key,readonly"
+            )
+        fi
     fi
     docker run -d --name "$CONTAINER_NAME" --restart unless-stopped \
         --label "dev.creg.validator=$EXPECTED_LABEL" --env-file "$PROFILE" \
@@ -158,6 +168,17 @@ if ! printf '%s' "$VALIDATOR_PQ_KEY" | grep -Eq '^(0x)?[0-9a-fA-F]{64}$'; then
     echo -e "${RED}The ML-DSA-44 seed at ${PQ_KEY_PATH} must contain 32 bytes of hex.${NC}" >&2
     exit 1
 fi
+# ADR-017 key rotation: during a rotation the new seed sits next to it.
+PQ_NEXT_KEY_PATH="$DATA_DIR/validator.pq.next.key"
+VALIDATOR_PQ_KEY_NEXT=""
+if [ -f "$PQ_NEXT_KEY_PATH" ]; then
+    VALIDATOR_PQ_KEY_NEXT=$(tr -d '\r\n ' < "$PQ_NEXT_KEY_PATH")
+    if ! printf '%s' "$VALIDATOR_PQ_KEY_NEXT" | grep -Eq '^(0x)?[0-9a-fA-F]{64}$'; then
+        echo -e "${RED}The next ML-DSA-44 seed at ${PQ_NEXT_KEY_PATH} must contain 32 bytes of hex.${NC}" >&2
+        exit 1
+    fi
+    echo -e "${GREEN}[OK] Loaded the next ML-DSA-44 seed for a key rotation from ${PQ_NEXT_KEY_PATH}${NC}"
+fi
 
 # Operator API Key
 if [ ! -f "${DATA_DIR}/operator_api.key" ]; then
@@ -190,6 +211,9 @@ CREG_LISTEN=0.0.0.0:8080
 CREG_PBFT_ALLOW_SMALL_CLUSTER_QUORUM=false
 RUST_LOG=info,chain_registry_node=debug,consensus=info
 EOF
+if [ -n "${VALIDATOR_PQ_KEY_NEXT}" ]; then
+    printf 'CREG_VALIDATOR_PQ_KEY_NEXT=%s\n' "${VALIDATOR_PQ_KEY_NEXT}" >> "${ENV_FILE}"
+fi
 if [ -n "${BOOTNODE:-}" ]; then
     printf 'CREG_P2P_SEEDS=%s\n' "${BOOTNODE}" >> "${ENV_FILE}"
 fi

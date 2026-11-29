@@ -119,6 +119,16 @@ if ($env:CREG_ONBOARDING_KEY_FILE) {
                 "--mount", "type=bind,source=$pqKey,target=/keys/validator.pq.key,readonly"
             )
         }
+        # ADR-017 key rotation: `creg validator onboard --rotate-pq-key`
+        # creates validator.pq.next.key; the node switches to it once the
+        # rotation is certified.
+        $pqNextKey = [System.IO.Path]::ChangeExtension($resolvedKey, "pq.next.key")
+        if (Test-Path -LiteralPath $pqNextKey -PathType Leaf) {
+            $observerArgs += @(
+                "--env", "CREG_VALIDATOR_PQ_KEY_NEXT_FILE=/keys/validator.pq.next.key",
+                "--mount", "type=bind,source=$pqNextKey,target=/keys/validator.pq.next.key,readonly"
+            )
+        }
     }
     $observerArgs += $image
     & docker @observerArgs | Out-Null
@@ -165,6 +175,16 @@ if (-not (Test-Path $pqKeyFile)) {
 }
 if ($pqKey -notmatch '^(0x)?[0-9a-fA-F]{64}$') {
     throw "The ML-DSA-44 seed at $pqKeyFile must contain 32 bytes of hex."
+}
+# ADR-017 key rotation: during a rotation the new seed sits next to it.
+$pqNextKeyFile = Join-Path $dataDir "validator.pq.next.key"
+$pqNextKey = $null
+if (Test-Path $pqNextKeyFile) {
+    $pqNextKey = (Get-Content $pqNextKeyFile -Raw).Trim()
+    if ($pqNextKey -notmatch '^(0x)?[0-9a-fA-F]{64}$') {
+        throw "The next ML-DSA-44 seed at $pqNextKeyFile must contain 32 bytes of hex."
+    }
+    Write-Host "[OK] Loaded the next ML-DSA-44 seed for a key rotation from $pqNextKeyFile" -ForegroundColor Green
 }
 
 $operatorKeyFile = Join-Path $dataDir "operator_api.key"
@@ -224,6 +244,9 @@ $envLines = @(
     "CREG_SCANNER_PROFILE_DIGEST=7e1d95f9c8423778211944a1dea46674d8cbd3f0aee3b0eea6b5250f11d009cd",
     "RUST_LOG=info,chain_registry_node=debug,consensus=info"
 )
+if ($pqNextKey) {
+    $envLines += "CREG_VALIDATOR_PQ_KEY_NEXT=$pqNextKey"
+}
 $envContent = $envLines -join [Environment]::NewLine
 [System.IO.File]::WriteAllText($envFile, $envContent)
 

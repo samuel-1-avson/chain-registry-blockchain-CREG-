@@ -1253,6 +1253,8 @@ impl P2PNode {
                                     ed25519_signature,
                                     pq_pubkey,
                                     pq_binding_signature,
+                                    pq_previous_pubkey,
+                                    pq_rotation_signature,
                                 }) => {
                                     let proof = crate::validator_registry_gossip::RegistrationProof {
                                         evm_address,
@@ -1264,6 +1266,8 @@ impl P2PNode {
                                         ed25519_signature,
                                         pq_pubkey,
                                         pq_binding_signature,
+                                        pq_previous_pubkey,
+                                        pq_rotation_signature,
                                     };
                                     match crate::api::apply_validator_registration(&state, &proof).await {
                                         Ok(status) => {

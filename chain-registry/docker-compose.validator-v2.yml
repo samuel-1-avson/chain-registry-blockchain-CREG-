@@ -65,6 +65,9 @@ services:
       # name in this file and is accepted as a fallback.
       CREG_VALIDATOR_KEY: ${CREG_VALIDATOR_KEY:-${CREG_VALIDATOR_PRIVKEY:-}}
       CREG_VALIDATOR_PQ_KEY: ${CREG_VALIDATOR_PQ_KEY}
+      # ADR-017 key rotation: the next ML-DSA-44 seed, set only while a
+      # rotation is pending or until the operator promotes it.
+      CREG_VALIDATOR_PQ_KEY_NEXT: ${CREG_VALIDATOR_PQ_KEY_NEXT:-}
       VAULT_ADDR: ${VAULT_ADDR:-}
       VAULT_TOKEN: ${VAULT_TOKEN:-}
     volumes:

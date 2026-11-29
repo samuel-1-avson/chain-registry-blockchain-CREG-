@@ -439,6 +439,124 @@ pub fn verify_pq_key_binding(
     .verify()
 }
 
+/// Domain of the ML-DSA-44 key rotation statement (`ADR-017` §10.7).
+pub const PQ_ROTATION_DOMAIN: &str = "creg-pq-rotation-v1";
+
+/// `creg-pq-rotation-v1|<validator_id>|<ed25519_pk>|<previous_mldsa44_pk>|<new_mldsa44_pk>|<chain_id>`.
+pub fn pq_key_rotation_message(
+    validator_id: &str,
+    ed25519_pubkey: &str,
+    previous_pq_pubkey: &str,
+    new_pq_pubkey: &str,
+    chain_id: &str,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        PQ_ROTATION_DOMAIN,
+        validator_id.trim(),
+        ed25519_pubkey.trim().to_ascii_lowercase(),
+        previous_pq_pubkey.trim().to_ascii_lowercase(),
+        new_pq_pubkey.trim().to_ascii_lowercase(),
+        chain_id.trim(),
+    )
+}
+
+/// Authorise replacing this validator's ML-DSA-44 key with `new_pq_pubkey`.
+///
+/// `current_hybrid_key` is the validator's Ed25519 key with its CURRENT
+/// ML-DSA-44 key, so a holder of the Ed25519 key alone (for example a
+/// quantum attacker who recovered it from the public key) cannot rotate the
+/// ML-DSA-44 key away. The new key proves possession separately with its own
+/// `creg-pq-binding-v1` binding. Returns the compact hybrid signature
+/// (`ed25519_sig || mldsa44_sig`, 4,968 lowercase hex chars).
+pub fn sign_pq_key_rotation(
+    validator_id: &str,
+    chain_id: &str,
+    current_hybrid_key: &SigningKey,
+    new_pq_pubkey: &str,
+) -> Result<String> {
+    if current_hybrid_key.scheme() != SignatureScheme::HybridEd25519MlDsa44V1 {
+        bail!("a key rotation must be signed with the current hybrid key");
+    }
+    if validator_id.trim().is_empty() || chain_id.trim().is_empty() {
+        bail!("a key rotation needs a validator id and a chain id");
+    }
+    if !is_lower_hex_exact(new_pq_pubkey, MLDSA44_PUBLIC_KEY_HEX_LEN) {
+        bail!(
+            "the new ML-DSA-44 public key must be {MLDSA44_PUBLIC_KEY_HEX_LEN} lowercase hex chars"
+        );
+    }
+    let public_key = current_hybrid_key.public_key();
+    let (ed_pk, pq_pk) = public_key
+        .hybrid_parts()
+        .context("missing hybrid public key components")?;
+    let previous = hex::encode(pq_pk);
+    if previous == new_pq_pubkey {
+        bail!("a key rotation must change the ML-DSA-44 key");
+    }
+    let message = pq_key_rotation_message(
+        validator_id,
+        &hex::encode(ed_pk),
+        &previous,
+        new_pq_pubkey,
+        chain_id,
+    );
+    let signature = current_hybrid_key.sign(message.as_bytes());
+    let (ed_sig, pq_sig) = signature
+        .hybrid_parts()
+        .context("missing hybrid signature components")?;
+    Ok(format!("{}{}", hex::encode(ed_sig), hex::encode(pq_sig)))
+}
+
+/// Verify a `creg-pq-rotation-v1` statement: both halves of
+/// `rotation_signature` must verify under the validator's Ed25519 key and
+/// its PREVIOUS ML-DSA-44 key (`ADR-017` §10.7).
+pub fn verify_pq_key_rotation(
+    validator_id: &str,
+    ed25519_pubkey: &str,
+    previous_pq_pubkey: &str,
+    new_pq_pubkey: &str,
+    chain_id: &str,
+    rotation_signature: &str,
+) -> Result<()> {
+    if validator_id.trim().is_empty() || chain_id.trim().is_empty() {
+        bail!("a key rotation needs a validator id and a chain id");
+    }
+    for (label, key) in [("previous", previous_pq_pubkey), ("new", new_pq_pubkey)] {
+        if !is_lower_hex_exact(key, MLDSA44_PUBLIC_KEY_HEX_LEN) {
+            bail!("the {label} ML-DSA-44 public key must be {MLDSA44_PUBLIC_KEY_HEX_LEN} lowercase hex chars");
+        }
+    }
+    if previous_pq_pubkey == new_pq_pubkey {
+        bail!("a key rotation must change the ML-DSA-44 key");
+    }
+    if !is_lower_hex_exact(rotation_signature, HYBRID_SIGNATURE_HEX_LEN) {
+        bail!("pq_rotation_signature must be {HYBRID_SIGNATURE_HEX_LEN} lowercase hex chars");
+    }
+    let ed_pk = decode_exact_lower_or_mixed_hex(
+        ed25519_pubkey,
+        ED25519_PUBLIC_KEY_LEN,
+        "Ed25519 public key",
+    )?;
+    let previous = hex::decode(previous_pq_pubkey).context("invalid ML-DSA-44 public key hex")?;
+    let public_key = PublicKey::hybrid_from_parts(&ed_pk, &previous)?;
+    let (ed_sig, pq_sig) = rotation_signature.split_at(ED25519_SIGNATURE_LEN * 2);
+    let signature = Signature::hybrid_from_parts(
+        &hex::decode(ed_sig).context("invalid Ed25519 signature hex")?,
+        &hex::decode(pq_sig).context("invalid ML-DSA-44 signature hex")?,
+    )?;
+    let message = pq_key_rotation_message(
+        validator_id,
+        ed25519_pubkey,
+        previous_pq_pubkey,
+        new_pq_pubkey,
+        chain_id,
+    );
+    public_key
+        .verify(message.as_bytes(), &signature, VerifyMode::Strict)
+        .context("creg-pq-rotation-v1 signature by the current keys failed")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticDispositionV4 {
@@ -846,6 +964,73 @@ mod tests {
             &pq,
             "creg-testnet-1",
             &compact[..compact.len() - 2]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn only_the_current_ml_dsa_key_can_authorise_a_rotation() {
+        let (val, current) = hybrid_validator("v-rot", 31);
+        let previous = val.pq_pubkey.clone().unwrap();
+        // Same Ed25519 key, a new independent ML-DSA-44 seed.
+        let next = SigningKey::hybrid_from_seeds(&[31u8; 32], &[201u8; 32]);
+        let new_pq = hex::encode(next.public_key().hybrid_parts().unwrap().1);
+        let chain = "creg-testnet-1";
+        let verify = |previous: &str, new: &str, signature: &str| {
+            verify_pq_key_rotation("v-rot", &val.pubkey, previous, new, chain, signature)
+        };
+
+        let signature = sign_pq_key_rotation("v-rot", chain, &current, &new_pq).unwrap();
+        assert_eq!(signature.len(), HYBRID_SIGNATURE_HEX_LEN);
+        verify(&previous, &new_pq, &signature).unwrap();
+
+        // The new key cannot authorise its own rotation, and the old proof
+        // does not authorise a different new key, validator or chain.
+        let by_new = sign_pq_key_rotation("v-rot", chain, &next, &previous).unwrap();
+        assert!(verify(&previous, &new_pq, &by_new).is_err());
+        let (_, other) = hybrid_validator("v-other", 32);
+        let other_pq = hex::encode(other.public_key().hybrid_parts().unwrap().1);
+        assert!(verify(&previous, &other_pq, &signature).is_err());
+        assert!(verify_pq_key_rotation(
+            "v-else",
+            &val.pubkey,
+            &previous,
+            &new_pq,
+            chain,
+            &signature
+        )
+        .is_err());
+        assert!(verify_pq_key_rotation(
+            "v-rot",
+            &val.pubkey,
+            &previous,
+            &new_pq,
+            "creg-mainnet-1",
+            &signature
+        )
+        .is_err());
+
+        // An Ed25519-only signature, or the new key's binding, is no rotation.
+        let message = pq_key_rotation_message("v-rot", &val.pubkey, &previous, &new_pq, chain);
+        let ed_only = SigningKey::from_ed25519_seed(&[31u8; 32])
+            .sign(message.as_bytes())
+            .to_hex();
+        assert!(verify(&previous, &new_pq, &ed_only).is_err());
+        let binding = PqKeyBindingV1::sign_with("v-rot", chain, &next)
+            .unwrap()
+            .compact_signature();
+        assert!(verify(&previous, &new_pq, &binding).is_err());
+
+        // A rotation must change the key, and only canonical hex is accepted.
+        assert!(sign_pq_key_rotation("v-rot", chain, &current, &previous).is_err());
+        assert!(verify(&previous, &previous, &signature).is_err());
+        assert!(verify(&previous, &new_pq, &signature.to_ascii_uppercase()).is_err());
+        assert!(verify(&previous.to_ascii_uppercase(), &new_pq, &signature).is_err());
+        assert!(sign_pq_key_rotation(
+            "v-rot",
+            chain,
+            &SigningKey::from_ed25519_seed(&[31u8; 32]),
+            &new_pq
         )
         .is_err());
     }

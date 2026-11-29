@@ -75,6 +75,9 @@ pub enum HotKeyRole {
     /// 32-byte ML-DSA-44 seed of the validator's hybrid key (`ADR-017`),
     /// stored as hex in Vault or env (node only).
     ValidatorMlDsa44,
+    /// The validator's next ML-DSA-44 seed during a key rotation (`ADR-017`
+    /// §10.7), stored like [`HotKeyRole::ValidatorMlDsa44`].
+    ValidatorMlDsa44Next,
     /// Governance.sol execution signer key (node only, `VNA-32`).
     Governance,
     /// The active staking wallet used for validator admission attestations.
@@ -89,6 +92,7 @@ impl HotKeyRole {
             Self::Relayer => "RELAYER_PRIVATE_KEY",
             Self::ValidatorEd25519 => "CREG_VALIDATOR_KEY",
             Self::ValidatorMlDsa44 => "CREG_VALIDATOR_PQ_KEY",
+            Self::ValidatorMlDsa44Next => "CREG_VALIDATOR_PQ_KEY_NEXT",
             Self::Governance => "CREG_GOVERNANCE_KEY",
             Self::ValidatorAdmission => "CREG_VALIDATOR_ADMISSION_KEY",
         }
@@ -101,6 +105,7 @@ impl HotKeyRole {
             Self::Relayer => "secret/data/creg/relayer",
             Self::ValidatorEd25519 => "secret/data/creg/validator",
             Self::ValidatorMlDsa44 => "secret/data/creg/validator-pq",
+            Self::ValidatorMlDsa44Next => "secret/data/creg/validator-pq-next",
             Self::Governance => "secret/data/creg/governance",
             Self::ValidatorAdmission => "secret/data/creg/validator-admission",
         }
@@ -113,6 +118,7 @@ impl HotKeyRole {
             Self::Relayer => "CREG_VAULT_SECRET_PATH_RELAYER",
             Self::ValidatorEd25519 => "CREG_VAULT_SECRET_PATH_VALIDATOR",
             Self::ValidatorMlDsa44 => "CREG_VAULT_SECRET_PATH_VALIDATOR_PQ",
+            Self::ValidatorMlDsa44Next => "CREG_VAULT_SECRET_PATH_VALIDATOR_PQ_NEXT",
             Self::Governance => "CREG_VAULT_SECRET_PATH_GOVERNANCE",
             Self::ValidatorAdmission => "CREG_VAULT_SECRET_PATH_VALIDATOR_ADMISSION",
         }
@@ -125,6 +131,7 @@ impl HotKeyRole {
             Self::Relayer => &["private_key", "relayer_key", "key"],
             Self::ValidatorEd25519 => &["validator_key", "private_key", "key"],
             Self::ValidatorMlDsa44 => &["validator_pq_key", "pq_seed", "key"],
+            Self::ValidatorMlDsa44Next => &["validator_pq_key_next", "pq_seed_next", "key"],
             Self::Governance => &["governance_key", "private_key", "key"],
             Self::ValidatorAdmission => &["validator_admission_key", "private_key", "key"],
         }
@@ -136,7 +143,10 @@ impl HotKeyRole {
 
     /// Seeds kept as bare lowercase hex (no `0x`), unlike EVM keys.
     pub fn is_bare_hex_seed(self) -> bool {
-        matches!(self, Self::ValidatorEd25519 | Self::ValidatorMlDsa44)
+        matches!(
+            self,
+            Self::ValidatorEd25519 | Self::ValidatorMlDsa44 | Self::ValidatorMlDsa44Next
+        )
     }
 }
 
@@ -270,6 +280,7 @@ pub fn validate_vault_exclusivity(backend: SecretsBackend) -> Vec<String> {
     for role in [
         HotKeyRole::ValidatorEd25519,
         HotKeyRole::ValidatorMlDsa44,
+        HotKeyRole::ValidatorMlDsa44Next,
         HotKeyRole::Bridge,
         HotKeyRole::Governance,
         HotKeyRole::ValidatorAdmission,

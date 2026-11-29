@@ -21,7 +21,10 @@
 // sign_validator_identity -- ... --validator-pq-key-hex <seed>` (for the same
 // node ID, Ed25519 key and chain ID), holding pq_pubkey and
 // pq_binding_signature. A validator already in the set re-registers with it
-// to have the network enrol the key.
+// to have the network enrol the key. To rotate a certified key, sign with the
+// NEW seed as --validator-pq-key-hex and the CURRENT one as
+// --previous-validator-pq-key-hex: the file then also holds
+// pq_previous_pubkey and pq_rotation_signature (creg-pq-rotation-v1).
 //
 // Usage:
 //   node register-validator.js --node-url http://127.0.0.1:8080 \
@@ -89,7 +92,17 @@ function parsePqBinding(value, edPubkey, label) {
   if (value.ed25519_pubkey && value.ed25519_pubkey.toLowerCase() !== edPubkey.toLowerCase()) {
     throw new Error(`${label} was signed for a different Ed25519 key`);
   }
-  return { pq_pubkey: pqPubkey, pq_binding_signature: signature };
+  const binding = { pq_pubkey: pqPubkey, pq_binding_signature: signature };
+  // ADR-017 key rotation: both fields or neither, and a different key.
+  const previous = value.pq_previous_pubkey;
+  const rotation = value.pq_rotation_signature;
+  if (previous === undefined && rotation === undefined) return binding;
+  if (typeof previous !== 'string' || !/^[0-9a-f]{2624}$/.test(previous)
+    || typeof rotation !== 'string' || !/^[0-9a-f]{4968}$/.test(rotation)) {
+    throw new Error(`${label} must hold pq_previous_pubkey (2,624 lowercase hex chars) and pq_rotation_signature (4,968) together`);
+  }
+  if (previous === pqPubkey) throw new Error(`${label} rotates to the key it already has`);
+  return { ...binding, pq_previous_pubkey: previous, pq_rotation_signature: rotation };
 }
 
 function buildMessage({ chainId, evmAddress, nodeId, edPubkey, nonce }) {
@@ -162,7 +175,21 @@ async function selftest() {
     try { parsePqBinding(bad, pub, 'selftest'); } catch (_) { rejected = true; }
     if (!rejected) throw new Error('malformed key binding accepted');
   }
-  console.log('selftest: Ed25519 round-trip OK, message format OK, key binding input OK');
+  // 4. ADR-017 key rotation fields travel together and change the key.
+  const rotation = { ...binding, pq_previous_pubkey: 'ef'.repeat(1312), pq_rotation_signature: '12'.repeat(2484) };
+  if (Object.keys(parsePqBinding(rotation, pub, 'selftest')).length !== 4) {
+    throw new Error('key rotation parse dropped fields');
+  }
+  for (const bad of [
+    { ...binding, pq_previous_pubkey: rotation.pq_previous_pubkey },
+    { ...rotation, pq_rotation_signature: '12'.repeat(2483) },
+    { ...rotation, pq_previous_pubkey: binding.pq_pubkey },
+  ]) {
+    let rejected = false;
+    try { parsePqBinding(bad, pub, 'selftest'); } catch (_) { rejected = true; }
+    if (!rejected) throw new Error('malformed key rotation accepted');
+  }
+  console.log('selftest: Ed25519 round-trip OK, message format OK, key binding and rotation input OK');
 }
 
 async function main() {
@@ -185,7 +212,11 @@ async function main() {
   const pqBinding = pqBindingFile
     ? parsePqBinding(JSON.parse(fs.readFileSync(pqBindingFile, 'utf8')), edPubkey, pqBindingFile)
     : {};
-  if (pqBindingFile) console.log('ML-DSA-44 key binding: included');
+  if (pqBindingFile) {
+    console.log(pqBinding.pq_rotation_signature
+      ? 'ML-DSA-44 key rotation: included'
+      : 'ML-DSA-44 key binding: included');
+  }
 
   let evmAddress, evmSignature;
   const manualSig = arg('evm-signature', undefined);

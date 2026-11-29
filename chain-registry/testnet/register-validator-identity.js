@@ -65,7 +65,8 @@ function printHelp() {
   --node-id <NODE_ID>            Node ID (default: ext-val-primary)
   --alias <NAME>                 Display name (default: External Validator Primary)
   --pq-binding-file <PATH>       ADR-017 ML-DSA-44 key binding JSON (pq_pubkey, pq_binding_signature)
-                                 printed by the sign_validator_identity example with --validator-pq-key-hex
+                                 printed by the sign_validator_identity example with --validator-pq-key-hex;
+                                 with --previous-validator-pq-key-hex it also rotates the certified key
 
 \x1b[1mEXAMPLE:\x1b[0m
   node testnet/register-validator-identity.js --key 0xYOUR_SEPOLIA_PRIVATE_KEY
@@ -84,7 +85,22 @@ function readPqBinding(file, edPubkey) {
     if (value.ed25519_pubkey && value.ed25519_pubkey.toLowerCase() !== edPubkey.toLowerCase()) {
         throw new Error(`${file} was signed for a different Ed25519 key`);
     }
-    return { pq_pubkey: value.pq_pubkey, pq_binding_signature: value.pq_binding_signature };
+    const binding = { pq_pubkey: value.pq_pubkey, pq_binding_signature: value.pq_binding_signature };
+    // ADR-017 key rotation: pq_previous_pubkey and pq_rotation_signature
+    // (creg-pq-rotation-v1, signed with the current key) travel together.
+    if (value.pq_previous_pubkey === undefined && value.pq_rotation_signature === undefined) {
+        return binding;
+    }
+    if (!/^[0-9a-f]{2624}$/.test(value.pq_previous_pubkey || '')
+        || !/^[0-9a-f]{4968}$/.test(value.pq_rotation_signature || '')
+        || value.pq_previous_pubkey === value.pq_pubkey) {
+        throw new Error(`${file} must hold a different pq_previous_pubkey (2,624 lowercase hex chars) and pq_rotation_signature (4,968) together`);
+    }
+    return {
+        ...binding,
+        pq_previous_pubkey: value.pq_previous_pubkey,
+        pq_rotation_signature: value.pq_rotation_signature,
+    };
 }
 
 function getEd25519Key(valKeyInput) {

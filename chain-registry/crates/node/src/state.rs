@@ -37,6 +37,11 @@ pub struct ValidatorRegistrationStatus {
     /// set it certifies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_pubkey: Option<String>,
+    /// ADR-017 key rotation: the ML-DSA-44 key `pq_pubkey` replaces, set only
+    /// after this node verified a `creg-pq-rotation-v1` statement signed with
+    /// it. A key update rotates a member only from exactly this key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_rotation_from: Option<String>,
     pub registered_with_node: bool,
     pub applied_on_chain: bool,
     pub governance_approved: bool,
@@ -373,6 +378,23 @@ impl NodeState {
         )
         .map_err(anyhow::Error::msg)?;
         let node_id = self.config.node_id.clone();
+        // ADR-017 key rotation: sign with the ML-DSA-44 seed whose key the
+        // certified set now names for this validator.
+        if let Some(own) = authority
+            .validators
+            .iter()
+            .find(|validator| validator.id == node_id)
+        {
+            let certified = own.pq_pubkey.clone();
+            match self.config.select_validator_pq_seed(certified.as_deref()) {
+                Ok(crate::config::PqSeedSelection::SwitchedToNext) => tracing::warn!(
+                    effective_from_height = next_height,
+                    "Switched to the next ML-DSA-44 seed: the certified validator set rotated this validator's key"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "Cannot select the ML-DSA-44 seed"),
+            }
+        }
         for validator in &mut authority.validators {
             if common::validator_status_is_active(&validator.status) {
                 validator.status = if validator.id == node_id {

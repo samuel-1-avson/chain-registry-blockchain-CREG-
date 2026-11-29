@@ -39,6 +39,9 @@ struct Enrollment {
     /// ADR-017 `creg-pq-binding-v1` proof for this validator's ML-DSA-44 key,
     /// sent with the registration so the network can enrol the key.
     pq_binding: Option<Arc<common::PqKeyBindingV1>>,
+    /// ADR-017 key rotation: the `creg-pq-rotation-v1` statement, signed with
+    /// the current ML-DSA-44 key, that lets `pq_binding`'s key replace it.
+    pq_rotation: Option<Arc<PqRotation>>,
     client: Client,
     network: Url,
     local_node: Url,
@@ -49,6 +52,12 @@ struct Enrollment {
     vote_height: Arc<Mutex<Option<u64>>>,
     launcher: Option<Launcher>,
     launch_status: Arc<Mutex<&'static str>>,
+}
+
+/// A signed request to replace the certified ML-DSA-44 key.
+struct PqRotation {
+    previous_pubkey: String,
+    signature: String,
 }
 
 #[derive(Clone)]
@@ -374,6 +383,48 @@ fn pq_seed_path(key_path: &Path) -> PathBuf {
     key_path.with_extension("pq.key")
 }
 
+/// During an ML-DSA-44 key rotation the new seed sits next to the current
+/// one (`validator.pq.next.key`) until the operator promotes it.
+fn pq_next_seed_path(key_path: &Path) -> PathBuf {
+    key_path.with_extension("pq.next.key")
+}
+
+/// Build the rotation from the current seed to `next_binding`'s key, after
+/// checking that the current seed derives the key certified for the
+/// validator: only that key can authorise its replacement (ADR-017 §10.7).
+fn pq_key_rotation(
+    key: &SigningKey,
+    current_seed: &[u8; 32],
+    certified_pq_pubkey: Option<&str>,
+    next_binding: &common::PqKeyBindingV1,
+    node_id: &str,
+    chain_id: &str,
+) -> Result<PqRotation> {
+    let current = common::crypto::SigningKey::hybrid_from_seeds(&key.to_bytes(), current_seed);
+    let current_pq = common::validator_signature::validator_mldsa44_pubkey_hex(&current)
+        .context("missing ML-DSA-44 public key")?;
+    let Some(certified) = certified_pq_pubkey else {
+        bail!("{node_id} has no certified ML-DSA-44 key yet: enrol one first (run without --rotate-pq-key)");
+    };
+    anyhow::ensure!(
+        certified.eq_ignore_ascii_case(&current_pq),
+        "The current ML-DSA-44 seed does not derive the key certified for {node_id}; a rotation must be signed with the certified key"
+    );
+    anyhow::ensure!(
+        next_binding.pq_pubkey != current_pq,
+        "The next ML-DSA-44 seed derives the current key"
+    );
+    Ok(PqRotation {
+        signature: common::sign_pq_key_rotation(
+            node_id,
+            chain_id,
+            &current,
+            &next_binding.pq_pubkey,
+        )?,
+        previous_pubkey: current_pq,
+    })
+}
+
 /// Sign the `creg-pq-binding-v1` proof with both of the validator's keys.
 fn pq_key_binding(
     key: &SigningKey,
@@ -624,6 +675,26 @@ impl Enrollment {
             node_id: self.config.node_id.clone(),
             ed25519_pubkey: self.config.public_key.clone(),
         }
+    }
+
+    /// The ML-DSA-44 key certified for `lookup`, from the network's
+    /// `certified_membership` record (ADR-017 §10.4).
+    async fn certified_pq_pubkey(&self, lookup: &str) -> Result<Option<String>> {
+        let response = self
+            .client
+            .get(
+                self.network
+                    .join(&format!("/v1/public/validators/{lookup}"))?,
+            )
+            .send()
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let profile: serde_json::Value = response.error_for_status()?.json().await?;
+        Ok(profile["certified_membership"]["pq_pubkey"]
+            .as_str()
+            .map(str::to_owned))
     }
 
     async fn certified_identity(&self, lookup: &str) -> Result<Option<ValidatorIdentity>> {
@@ -1106,6 +1177,11 @@ async fn register(
         request["pq_pubkey"] = serde_json::json!(binding.pq_pubkey);
         request["pq_binding_signature"] = serde_json::json!(binding.compact_signature());
     }
+    if let Some(rotation) = &state.pq_rotation {
+        // Nodes before ADR-017 Increment 4c ignore these fields.
+        request["pq_previous_pubkey"] = serde_json::json!(rotation.previous_pubkey);
+        request["pq_rotation_signature"] = serde_json::json!(rotation.signature);
+    }
     let response = state
         .client
         .post(
@@ -1232,8 +1308,12 @@ pub async fn run(
     node_url: Option<String>,
     local_node_url: Option<String>,
     manage_existing: bool,
+    rotate_pq_key: bool,
     no_browser: bool,
 ) -> Result<()> {
+    if rotate_pq_key && !manage_existing {
+        bail!("Rotating the ML-DSA-44 key requires --manage-existing");
+    }
     let storage_id = node_id.as_deref().unwrap_or(DEFAULT_NODE_ID);
     validate_node_id(storage_id)?;
     let network = node_origin(node_url.as_deref().unwrap_or(R7_API), false)?;
@@ -1256,8 +1336,14 @@ pub async fn run(
     let mut config = browser_config(node_id, &key)?;
     config.manage_existing = manage_existing;
     // ADR-017: a new or existing validator gets an independent ML-DSA-44 seed
-    // and proves possession of it with its registration.
-    let pq_path = pq_seed_path(&key_path);
+    // and proves possession of it with its registration. A rotation keeps the
+    // current seed and registers a new one next to it.
+    let current_pq_path = pq_seed_path(&key_path);
+    let pq_path = if rotate_pq_key {
+        pq_next_seed_path(&key_path)
+    } else {
+        current_pq_path.clone()
+    };
     let pq_seed = runtime_seed(&pq_path, true, "ML-DSA-44 seed")?;
     let pq_binding = pq_key_binding(&key, &pq_seed, &config.node_id, &config.chain_id)?;
     config.pq_key_fingerprint = Some(pq_key_fingerprint(&pq_binding)?);
@@ -1273,9 +1359,10 @@ pub async fn run(
         .as_ref()
         .map(|launcher| launcher.log_file.display().to_string());
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let state = Enrollment {
+    let mut state = Enrollment {
         signing_key: Arc::new(key),
         pq_binding: Some(Arc::new(pq_binding)),
+        pq_rotation: None,
         client: Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
@@ -1308,6 +1395,23 @@ pub async fn run(
                 state.config.node_id
             );
         }
+        if rotate_pq_key {
+            let current_seed = runtime_seed(&current_pq_path, false, "current ML-DSA-44 seed")?;
+            let certified = state.certified_pq_pubkey(&state.config.node_id).await?;
+            let binding = state
+                .pq_binding
+                .as_deref()
+                .context("missing ML-DSA-44 key binding")?;
+            let rotation = pq_key_rotation(
+                &state.signing_key,
+                &current_seed,
+                certified.as_deref(),
+                binding,
+                &state.config.node_id,
+                &state.config.chain_id,
+            )?;
+            state.pq_rotation = Some(Arc::new(rotation));
+        }
     }
     let url = format!("{}/#{}", state.origin, state.session);
     if !no_browser {
@@ -1318,7 +1422,8 @@ pub async fn run(
     println!("Validator onboarding: {url}");
     println!("Local validator key: {}", key_path.display());
     println!(
-        "Local ML-DSA-44 seed: {} (public key SHA-256 {})",
+        "{} ML-DSA-44 seed: {} (public key SHA-256 {})",
+        if rotate_pq_key { "Next" } else { "Local" },
         pq_path.display(),
         state
             .config
@@ -1326,6 +1431,12 @@ pub async fn run(
             .as_deref()
             .unwrap_or_default()
     );
+    if rotate_pq_key {
+        println!(
+            "Before registering, restart the node with this seed as CREG_VALIDATOR_PQ_KEY_NEXT_FILE (keep {} as CREG_VALIDATOR_PQ_KEY_FILE). The node switches to it when the rotation is certified; afterwards make it validator.pq.key.",
+            current_pq_path.display()
+        );
+    }
     println!("Keep this process open while using the onboarding page. The session expires in 60 minutes.");
     axum::serve(listener, app(state))
         .with_graceful_shutdown(async {
@@ -1667,6 +1778,7 @@ mod tests {
         let state = Enrollment {
             signing_key: Arc::new(key.clone()),
             pq_binding: Some(Arc::new(pq_binding.clone())),
+            pq_rotation: None,
             client: Client::new(),
             network: url.clone(),
             local_node: url,
@@ -1793,6 +1905,50 @@ mod tests {
         assert!(runtime_seed(&dir.path().join("missing.pq.key"), false, "seed").is_err());
     }
 
+    #[test]
+    fn a_rotation_is_signed_with_the_certified_key_for_a_new_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("validator.key");
+        let key = runtime_key(&key_path, true).unwrap();
+        let current = runtime_seed(&pq_seed_path(&key_path), true, "seed").unwrap();
+        let next_path = pq_next_seed_path(&key_path);
+        assert_eq!(next_path, dir.path().join("validator.pq.next.key"));
+        let next = runtime_seed(&next_path, true, "seed").unwrap();
+        assert_ne!(current, next, "a fresh, independent seed");
+        let chain = "creg-testnet-1";
+        let certified = pq_key_binding(&key, &current, "node-1", chain).unwrap();
+        let next_binding = pq_key_binding(&key, &next, "node-1", chain).unwrap();
+
+        let rotation = pq_key_rotation(
+            &key,
+            &current,
+            Some(&certified.pq_pubkey),
+            &next_binding,
+            "node-1",
+            chain,
+        )
+        .unwrap();
+        assert_eq!(rotation.previous_pubkey, certified.pq_pubkey);
+        common::verify_pq_key_rotation(
+            "node-1",
+            &hex::encode(key.verifying_key().as_bytes()),
+            &rotation.previous_pubkey,
+            &next_binding.pq_pubkey,
+            chain,
+            &rotation.signature,
+        )
+        .unwrap();
+
+        // No certified key, a current seed that is not the certified one, or
+        // a "new" seed equal to the current one is refused.
+        let refuse = |certified: Option<&str>, next: &common::PqKeyBindingV1| {
+            pq_key_rotation(&key, &current, certified, next, "node-1", chain).is_err()
+        };
+        assert!(refuse(None, &next_binding));
+        assert!(refuse(Some(&next_binding.pq_pubkey), &next_binding));
+        assert!(refuse(Some(&certified.pq_pubkey), &certified));
+    }
+
     #[tokio::test]
     async fn status_surfaces_admission_progress_approvals_tx_activation_and_first_vote() {
         let key = SigningKey::from_bytes(&[22; 32]);
@@ -1903,6 +2059,7 @@ mod tests {
         let state = Enrollment {
             signing_key: Arc::new(key),
             pq_binding: None,
+            pq_rotation: None,
             client: Client::new(),
             network: url.clone(),
             local_node: url,
@@ -1970,6 +2127,7 @@ mod tests {
         let state = Enrollment {
             signing_key: Arc::new(key),
             pq_binding: None,
+            pq_rotation: None,
             client: Client::new(),
             network: Url::parse(&origin).unwrap(),
             local_node: Url::parse(&origin).unwrap(),
@@ -2001,6 +2159,7 @@ mod tests {
         let state = Enrollment {
             signing_key: Arc::new(key),
             pq_binding: None,
+            pq_rotation: None,
             client: Client::new(),
             network: Url::parse("http://127.0.0.1:1").unwrap(),
             local_node: Url::parse("http://127.0.0.1:1").unwrap(),
