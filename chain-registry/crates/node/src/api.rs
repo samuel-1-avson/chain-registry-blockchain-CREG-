@@ -4871,7 +4871,15 @@ async fn attest_namespace_authority(
         return bad_request("Authority ecosystem does not match the challenge namespace");
     }
 
-    let (policy, validators, validator_id, validator_pubkey, validator_private_key, data_dir) = {
+    let (
+        policy,
+        validators,
+        validator_id,
+        validator_pubkey,
+        signing_keys,
+        hybrid_activation_height,
+        data_dir,
+    ) = {
         let node = state.read().await;
         if !node.config.is_validator {
             return (
@@ -4954,24 +4962,17 @@ async fn attest_namespace_authority(
         if common::canonical_validator_set_hash(&validators) != request.validator_set_hash {
             return bad_request("Authority anchor validator set does not match its block header");
         }
-        let Some(private_key) = node.config.validator_privkey.clone() else {
-            return server_err("Validator authority signer key is unavailable");
+        let signing_keys = match node.config.validator_signing_keys() {
+            Ok(Some(keys)) => keys,
+            Ok(None) => return server_err("Validator authority signer key is unavailable"),
+            Err(error) => return server_err(format!("Validator authority signer key: {error}")),
         };
-        let private_bytes = match hex::decode(private_key.trim().trim_start_matches("0x")) {
-            Ok(bytes) => bytes,
-            Err(_) => return server_err("Validator authority signer key is invalid hexadecimal"),
-        };
-        let private_bytes: [u8; 32] = match private_bytes.try_into() {
-            Ok(bytes) => bytes,
-            Err(_) => return server_err("Validator authority signer key must be 32 bytes"),
-        };
-        let signing_key = common::crypto::SigningKey::from_ed25519_seed(&private_bytes);
-        let validator_pubkey = signing_key.public_key().to_hex();
-        let Some(validator_id) = validators
+        let validator_pubkey =
+            common::validator_signature::validator_ed25519_pubkey_hex(&signing_keys.ed25519);
+        let Some(validator) = validators
             .validators
             .iter()
             .find(|validator| validator.pubkey == validator_pubkey)
-            .map(|validator| validator.id.clone())
         else {
             return (
                 StatusCode::FORBIDDEN,
@@ -4981,12 +4982,44 @@ async fn attest_namespace_authority(
             )
                 .into_response();
         };
+        // ADR-017: from the hybrid activation height the anchor set must
+        // certify the ML-DSA-44 key this node signs with, or the signature
+        // would never verify. A rotation that took effect after the anchor
+        // needs a fresher anchor.
+        let hybrid_activation_height = node.config.vote_v4_activation_height;
+        if common::validator_signature::hybrid_signatures_required(
+            hybrid_activation_height,
+            request.anchor_height,
+        ) {
+            let signer_pq_pubkey = signing_keys
+                .hybrid
+                .as_ref()
+                .and_then(common::validator_signature::validator_mldsa44_pubkey_hex);
+            let certified_matches =
+                match (signer_pq_pubkey.as_deref(), validator.pq_pubkey.as_deref()) {
+                    (Some(signer), Some(certified)) => {
+                        certified.trim().eq_ignore_ascii_case(signer)
+                    }
+                    _ => false,
+                };
+            if !certified_matches {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse {
+                        error: "This node's ML-DSA-44 key is not the one the authority anchor validator set certifies".into(),
+                    }),
+                )
+                    .into_response();
+            }
+        }
+        let validator_id = validator.id.clone();
         (
             matching.into_iter().next().expect("one matching policy"),
             validators,
             validator_id,
             validator_pubkey,
-            private_bytes,
+            signing_keys,
+            hybrid_activation_height,
             node.config.data_dir.clone(),
         )
     };
@@ -5113,13 +5146,19 @@ async fn attest_namespace_authority(
         Ok(statement) => statement,
         Err(error) => return server_err(error.to_string()),
     };
-    let signing_key = common::crypto::SigningKey::from_ed25519_seed(&validator_private_key);
+    let (ed25519_signature, pq_signature) = match signing_keys.sign_at(
+        hybrid_activation_height,
+        statement.anchor_height,
+        statement.signing_message().as_bytes(),
+    ) {
+        Ok(signature) => signature,
+        Err(error) => return server_err(error.to_string()),
+    };
     let signature = common::NamespaceAuthoritySignature {
         validator_id,
         validator_pubkey,
-        signature: signing_key
-            .sign(statement.signing_message().as_bytes())
-            .to_hex(),
+        signature: ed25519_signature,
+        pq_signature,
     };
     Json(NamespaceAuthorityAttestationResponse {
         statement,

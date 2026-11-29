@@ -1092,7 +1092,10 @@ async fn main() -> Result<()> {
         rewards_pool_balance: 0,
         last_incentives_refresh: None,
         publisher_stake_cache: HashMap::new(),
-        equivocation: crate::equivocation_monitor::EquivocationMonitor::from_env(&config.data_dir),
+        equivocation: crate::equivocation_monitor::EquivocationMonitor::from_env(
+            &config.data_dir,
+            config.vote_v4_activation_height,
+        ),
     }));
 
     // Seed the validator-set history with the bootstrap set effective from

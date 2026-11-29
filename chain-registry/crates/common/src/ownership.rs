@@ -215,12 +215,19 @@ impl NamespaceAuthorityPurpose {
 }
 
 /// One validator's signature over a namespace-authority statement.
+///
+/// ADR-017: the statement's `anchor_height` decides the scheme. Below the
+/// hybrid activation height `signature` is Ed25519 over the signing message
+/// and `pq_signature` is absent; from it, both halves are present and both
+/// are over the hybrid-domain message (see `validator_signature`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamespaceAuthoritySignature {
     pub validator_id: String,
     pub validator_pubkey: String,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<String>,
 }
 
 /// Deterministic result of an npm/PyPI adapter observation. Raw registry
@@ -404,6 +411,7 @@ impl CertifiedNamespaceAuthority {
                 .cmp(&right.validator_id)
                 .then_with(|| left.validator_pubkey.cmp(&right.validator_pubkey))
                 .then_with(|| left.signature.cmp(&right.signature))
+                .then_with(|| left.pq_signature.cmp(&right.pq_signature))
         });
         let mut canonical = format!(
             "creg-namespace-authority-certificate-digest-v1\nstatement_sha256:{}\nvalidator_set_sha256:{}",
@@ -415,6 +423,11 @@ impl CertifiedNamespaceAuthority {
                 "\nsigner:{}:{}:{}",
                 signature.validator_id, signature.validator_pubkey, signature.signature
             ));
+            // A classical signer line keeps its pre-ADR-017 bytes, so the
+            // digest of every existing certificate is unchanged.
+            if let Some(pq_signature) = &signature.pq_signature {
+                canonical.push_str(&format!(":{pq_signature}"));
+            }
         }
         sha256_hex(canonical.as_bytes())
     }
@@ -422,14 +435,22 @@ impl CertifiedNamespaceAuthority {
     /// Verify the quorum against a validator-set hash authenticated by chain
     /// history. The set carried in the certificate is replay material, not a
     /// self-authenticating trust root.
+    ///
+    /// `hybrid_activation_height` is the signed spec's ADR-017 activation
+    /// height. Hybrid signatures are required exactly when the statement's
+    /// anchor height is at or above it, checked against the ML-DSA-44 key the
+    /// authenticated set holds for each signer.
     pub fn validate_quorum_against_hash(
         &self,
         expected_validator_set_hash: &str,
+        hybrid_activation_height: Option<u64>,
     ) -> Result<(), &'static str> {
-        use crate::crypto::{PublicKey, Signature, SignatureScheme, VerifyMode};
+        use crate::validator_signature::{hybrid_signatures_required, verify_validator_signature};
         use std::collections::HashSet;
 
         self.statement.validate_structure()?;
+        let require_hybrid =
+            hybrid_signatures_required(hybrid_activation_height, self.statement.anchor_height);
         if self.validators.validators.is_empty()
             || self.statement.validator_set_hash
                 != crate::canonical_validator_set_hash(&self.validators)
@@ -496,22 +517,22 @@ impl CertifiedNamespaceAuthority {
             {
                 return Err("authority certificate contains a duplicate signer");
             }
-            let Ok(pubkey) = hex::decode(&validator.pubkey) else {
-                return Err("authority certificate signer public key is invalid");
-            };
-            let Ok(signature_bytes) = hex::decode(&signature.signature) else {
-                return Err("authority certificate signature encoding is invalid");
-            };
-            let Ok(pubkey) = PublicKey::from_bytes(SignatureScheme::Ed25519, &pubkey) else {
-                return Err("authority certificate signer public key is invalid");
-            };
-            let Ok(signature) = Signature::from_bytes(SignatureScheme::Ed25519, &signature_bytes)
-            else {
-                return Err("authority certificate signature is invalid");
-            };
-            if pubkey
-                .verify(message.as_bytes(), &signature, VerifyMode::Strict)
-                .is_err()
+            if signature.pq_signature.is_some() != require_hybrid {
+                return Err(if require_hybrid {
+                    "authority certificate signature lacks its ML-DSA-44 half from hybrid activation on"
+                } else {
+                    "authority certificate signature carries an ML-DSA-44 half before hybrid activation"
+                });
+            }
+            if verify_validator_signature(
+                &validator.pubkey,
+                validator.pq_pubkey.as_deref(),
+                message.as_bytes(),
+                &signature.signature,
+                signature.pq_signature.as_deref(),
+                require_hybrid,
+            )
+            .is_err()
             {
                 return Err("authority certificate signature verification failed");
             }
@@ -526,8 +547,12 @@ impl CertifiedNamespaceAuthority {
     pub fn validate_quorum_against(
         &self,
         expected_validators: &crate::ValidatorSet,
+        hybrid_activation_height: Option<u64>,
     ) -> Result<(), &'static str> {
-        self.validate_quorum_against_hash(&crate::canonical_validator_set_hash(expected_validators))
+        self.validate_quorum_against_hash(
+            &crate::canonical_validator_set_hash(expected_validators),
+            hybrid_activation_height,
+        )
     }
 }
 
@@ -1117,6 +1142,7 @@ mod tests {
                 validator_id: validator.id.clone(),
                 validator_pubkey: validator.pubkey.clone(),
                 signature: hex::encode(key.sign(message.as_bytes()).to_bytes()),
+                pq_signature: None,
             })
             .collect();
         CertifiedNamespaceAuthority {
@@ -1217,9 +1243,9 @@ mod tests {
         );
         let trusted_hash = crate::canonical_validator_set_hash(&validators);
         let certified = certificate(statement.clone(), &keys, &validators, 3);
-        assert!(certified.validate_quorum_against(&validators).is_ok());
+        assert!(certified.validate_quorum_against(&validators, None).is_ok());
         assert!(certified
-            .validate_quorum_against_hash(&trusted_hash)
+            .validate_quorum_against_hash(&trusted_hash, None)
             .is_ok());
 
         let mut unknown_certificate = serde_json::to_value(&certified).unwrap();
@@ -1239,7 +1265,7 @@ mod tests {
 
         let under_quorum = certificate(statement, &keys, &validators, 2);
         assert_eq!(
-            under_quorum.validate_quorum_against_hash(&trusted_hash),
+            under_quorum.validate_quorum_against_hash(&trusted_hash, None),
             Err("namespace authority certificate lacks validator quorum")
         );
 
@@ -1254,9 +1280,139 @@ mod tests {
         );
         let rogue = certificate(rogue_statement, &rogue_keys, &rogue_validators, 3);
         assert_eq!(
-            rogue.validate_quorum_against_hash(&trusted_hash),
+            rogue.validate_quorum_against_hash(&trusted_hash, None),
             Err("authority certificate validator-set hash is invalid")
         );
+    }
+
+    /// Four validators with hybrid keys, each enrolled with its ML-DSA-44 key.
+    fn hybrid_validator_fixture() -> (Vec<crate::crypto::SigningKey>, crate::ValidatorSet) {
+        use crate::validator_signature::{
+            validator_ed25519_pubkey_hex, validator_mldsa44_pubkey_hex,
+        };
+        let keys = (0..4u8)
+            .map(|seed| {
+                crate::crypto::SigningKey::hybrid_from_seeds(&[seed + 1; 32], &[seed + 101; 32])
+            })
+            .collect::<Vec<_>>();
+        let validators = crate::ValidatorSet::new(
+            keys.iter()
+                .enumerate()
+                .map(|(index, key)| crate::Validator {
+                    id: format!("validator-{index}"),
+                    pubkey: validator_ed25519_pubkey_hex(key),
+                    pq_pubkey: validator_mldsa44_pubkey_hex(key),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        (keys, validators)
+    }
+
+    fn hybrid_certificate(
+        statement: NamespaceAuthorityStatement,
+        keys: &[crate::crypto::SigningKey],
+        validators: &crate::ValidatorSet,
+        signer_count: usize,
+    ) -> CertifiedNamespaceAuthority {
+        let message = statement.signing_message();
+        let signatures = keys
+            .iter()
+            .zip(&validators.validators)
+            .take(signer_count)
+            .map(|(key, validator)| {
+                let (signature, pq_signature) =
+                    crate::validator_signature::sign_validator_message(key, message.as_bytes());
+                NamespaceAuthoritySignature {
+                    validator_id: validator.id.clone(),
+                    validator_pubkey: validator.pubkey.clone(),
+                    signature,
+                    pq_signature,
+                }
+            })
+            .collect();
+        CertifiedNamespaceAuthority {
+            statement,
+            validators: validators.clone(),
+            signatures,
+        }
+    }
+
+    #[test]
+    fn authority_certificate_scheme_follows_the_anchor_height() {
+        let (keys, validators) = hybrid_validator_fixture();
+        let statement = authority_statement(
+            NamespaceAuthorityPurpose::Claim,
+            proof(),
+            &validators,
+            "",
+            "",
+            7,
+        );
+        let anchor = statement.anchor_height;
+        let trusted_hash = crate::canonical_validator_set_hash(&validators);
+
+        // From H a quorum of hybrid signatures certifies the statement.
+        let hybrid = hybrid_certificate(statement.clone(), &keys, &validators, 3);
+        assert!(hybrid
+            .validate_quorum_against_hash(&trusted_hash, Some(anchor))
+            .is_ok());
+        let round_trip: CertifiedNamespaceAuthority =
+            serde_json::from_value(serde_json::to_value(&hybrid).unwrap()).unwrap();
+        assert!(round_trip
+            .validate_quorum_against_hash(&trusted_hash, Some(anchor))
+            .is_ok());
+        assert_eq!(round_trip.digest(), hybrid.digest());
+
+        // Below H the same hybrid certificate is refused, and from H a
+        // classical one is refused: the anchor height decides, not the fields.
+        assert_eq!(
+            hybrid.validate_quorum_against_hash(&trusted_hash, Some(anchor + 1)),
+            Err("authority certificate signature carries an ML-DSA-44 half before hybrid activation")
+        );
+        assert_eq!(
+            hybrid.validate_quorum_against_hash(&trusted_hash, None),
+            Err("authority certificate signature carries an ML-DSA-44 half before hybrid activation")
+        );
+        let message = statement.signing_message();
+        let mut classical = hybrid.clone();
+        for (index, signature) in classical.signatures.iter_mut().enumerate() {
+            // The Ed25519 key `hybrid_validator_fixture` gave validator `index`.
+            let ed25519 = crate::crypto::SigningKey::from_ed25519_seed(&[index as u8 + 1; 32]);
+            signature.signature = hex::encode(ed25519.sign(message.as_bytes()).ed25519_bytes());
+            signature.pq_signature = None;
+        }
+        assert!(classical
+            .validate_quorum_against_hash(&trusted_hash, Some(anchor + 1))
+            .is_ok());
+        assert_eq!(
+            classical.validate_quorum_against_hash(&trusted_hash, Some(anchor)),
+            Err("authority certificate signature lacks its ML-DSA-44 half from hybrid activation on")
+        );
+
+        // A stripped Ed25519 half of a hybrid signature never verifies as a
+        // classical signature, and a forged ML-DSA-44 half fails the hybrid.
+        let mut stripped = hybrid.clone();
+        for signature in &mut stripped.signatures {
+            signature.pq_signature = None;
+        }
+        assert_eq!(
+            stripped.validate_quorum_against_hash(&trusted_hash, Some(anchor + 1)),
+            Err("authority certificate signature verification failed")
+        );
+        let mut forged = hybrid.clone();
+        let (_, other_pq) = crate::validator_signature::sign_validator_message(
+            &crate::crypto::SigningKey::hybrid_from_seeds(&[1; 32], &[250; 32]),
+            message.as_bytes(),
+        );
+        forged.signatures[0].pq_signature = other_pq;
+        assert_eq!(
+            forged.validate_quorum_against_hash(&trusted_hash, Some(anchor)),
+            Err("authority certificate signature verification failed")
+        );
+
+        // The digest commits to the ML-DSA-44 halves.
+        assert_ne!(forged.digest(), hybrid.digest());
     }
 
     #[test]
@@ -1315,7 +1471,7 @@ mod tests {
             .registry_evidence_uri
             .push_str("?different=true");
         assert_eq!(
-            tampered.validate_quorum_against_hash(&trusted_hash),
+            tampered.validate_quorum_against_hash(&trusted_hash, None),
             Err("authority certificate signature verification failed")
         );
 
@@ -1324,13 +1480,13 @@ mod tests {
             .signatures
             .insert(1, duplicate.signatures[0].clone());
         assert!(duplicate
-            .validate_quorum_against_hash(&trusted_hash)
+            .validate_quorum_against_hash(&trusted_hash, None)
             .is_err());
 
         let mut reordered = certified;
         reordered.signatures.swap(0, 1);
         assert_eq!(
-            reordered.validate_quorum_against_hash(&trusted_hash),
+            reordered.validate_quorum_against_hash(&trusted_hash, None),
             Err("authority certificate signatures are not canonically ordered")
         );
     }
@@ -1441,7 +1597,7 @@ mod tests {
             .authority_certificate
             .as_ref()
             .expect("certificate")
-            .validate_quorum_against(&validators)
+            .validate_quorum_against(&validators, None)
             .is_ok());
 
         let mut missing = event.clone();

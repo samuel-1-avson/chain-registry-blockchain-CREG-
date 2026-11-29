@@ -2,20 +2,30 @@
 // `creg evidence verify-witness <digest|file>` — offline cryptographic
 // verification of `TriggerWitnessV1` against a signed chain spec (`ADR-019` §4.2,
 // `ECO-INV-03`). Performs zero sandbox replay and zero LLM calls.
+//
+// `creg evidence verify-equivocation <id|file>` — offline verification of
+// ADR-016 equivocation evidence against the signed chain spec and the
+// quorum-certified validator-set history (ADR-017 Increment 5a).
 
 use crate::evidence_panel;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use colored::Colorize;
 use common::{
     validator_status_is_active, AuthenticatedValidatorSetSnapshot, ChainSpec, Transaction,
     TriggerWitnessV1,
 };
+use consensus::slashing_relay::{EquivocationEvidence, HYBRID_EVIDENCE_VERSION};
 use registry_view::{ProofBundleV2, WitnessVerificationV1, WitnessViewV1};
 use resolver::light_client::AuthorityTimeline;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const MAX_WITNESS_FILE_BYTES: u64 = 64 * 1024;
+/// Hybrid evidence carries two ML-DSA-44 signatures and three copies of the
+/// accused's ML-DSA-44 key, about 20 KiB of JSON.
+const MAX_EVIDENCE_FILE_BYTES: u64 = 256 * 1024;
+/// Certified transition history grows with every validator-set change.
+const MAX_HISTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WitnessVerifyReportV1 {
@@ -188,14 +198,18 @@ fn is_64_hex(s: &str) -> bool {
 }
 
 fn read_bounded_json(path: &Path) -> Result<String> {
+    read_bounded_json_up_to(path, MAX_WITNESS_FILE_BYTES)
+}
+
+fn read_bounded_json_up_to(path: &Path, max_bytes: u64) -> Result<String> {
     let meta =
         std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         bail!("'{}' must be a regular non-symlink file", path.display());
     }
-    if meta.len() == 0 || meta.len() > MAX_WITNESS_FILE_BYTES {
+    if meta.len() == 0 || meta.len() > max_bytes {
         bail!(
-            "'{}' size {} bytes outside allowed 1..={MAX_WITNESS_FILE_BYTES} range",
+            "'{}' size {} bytes outside allowed 1..={max_bytes} range",
             path.display(),
             meta.len()
         );
@@ -329,6 +343,219 @@ pub async fn run_verify_witness(args: VerifyWitnessArgs<'_>) -> Result<()> {
         for line in evidence_panel::format_witness_lines(&report.witness) {
             println!("{line}");
         }
+        println!();
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EquivocationVerifyReportV1 {
+    pub schema_version: u16,
+    pub ok: bool,
+    pub evidence_id: String,
+    pub evidence_version: u8,
+    pub validator_id: String,
+    pub phase: String,
+    pub height: u64,
+    pub require_hybrid: bool,
+    pub validator_active_at_height: bool,
+    pub keys_certified_at_height: bool,
+    pub signatures_ok: bool,
+    /// The `Staking.slash` reason a Governance proposal cites for this offense.
+    pub slash_reason: String,
+}
+
+fn same_hex_key(a: &str, b: &str) -> bool {
+    a.trim_start_matches("0x")
+        .eq_ignore_ascii_case(b.trim_start_matches("0x"))
+}
+
+/// Verify equivocation evidence without trusting the node that served it.
+///
+/// [`EquivocationEvidence::verify_at`] checks both signatures, the slot rules
+/// and the ADR-017 height rule under the signed spec's activation height.
+/// That proves the two votes were signed by the keys the evidence names, so
+/// this also checks that those are the keys the certified validator set
+/// held for the accused at the evidence height: the Ed25519 key always and,
+/// for version 2, the ML-DSA-44 key. Without it, anyone could frame a
+/// validator with evidence signed by a key pair of their own.
+pub fn verify_equivocation_offline(
+    evidence: &EquivocationEvidence,
+    spec: &ChainSpec,
+    authority_history: &[AuthenticatedValidatorSetSnapshot],
+) -> Result<EquivocationVerifyReportV1> {
+    let height = evidence.height;
+    let activation = spec.hybrid_signature_activation_height();
+    evidence
+        .verify_at(activation)
+        .context("equivocation evidence failed verification")?;
+
+    // Only transitions in force by the evidence height decide its set; later
+    // ones would also have to authenticate to a tip the evidence never saw.
+    let in_force: Vec<AuthenticatedValidatorSetSnapshot> = authority_history
+        .iter()
+        .filter(|transition| transition.effective_from_height <= height)
+        .cloned()
+        .collect();
+    let timeline = AuthorityTimeline::from_spec_and_history(spec, &in_force, height)
+        .context("build validator authority timeline from signed spec")?;
+    let set = timeline.set_at(height);
+    let validator = set
+        .validators
+        .iter()
+        .find(|v| v.id == evidence.validator_id)
+        .with_context(|| {
+            format!(
+                "accused validator '{}' is not in the certified validator set at height {height}",
+                evidence_panel::safe_text(&evidence.validator_id)
+            )
+        })?;
+    if !validator_status_is_active(&validator.status) {
+        bail!(
+            "accused validator '{}' is not active at height {height} (status '{}')",
+            validator.id,
+            validator.status
+        );
+    }
+    ensure!(
+        same_hex_key(&validator.pubkey, &evidence.pubkey_hex),
+        "evidence names Ed25519 key {} for '{}', but the certified set at height {height} holds {}",
+        evidence.pubkey_hex,
+        validator.id,
+        validator.pubkey
+    );
+    if evidence.version == HYBRID_EVIDENCE_VERSION {
+        let named = evidence
+            .pq_pubkey_hex
+            .as_deref()
+            .context("version 2 evidence names no ML-DSA-44 key")?;
+        let certified = validator.pq_pubkey.as_deref().with_context(|| {
+            format!(
+                "certified set at height {height} holds no ML-DSA-44 key for '{}'",
+                validator.id
+            )
+        })?;
+        ensure!(
+            same_hex_key(certified, named),
+            "evidence names an ML-DSA-44 key for '{}' that the certified set at height {height} does not hold",
+            validator.id
+        );
+    }
+
+    Ok(EquivocationVerifyReportV1 {
+        schema_version: 1,
+        ok: true,
+        evidence_id: evidence.evidence_id.clone(),
+        evidence_version: evidence.version,
+        validator_id: evidence.validator_id.clone(),
+        phase: evidence.phase.as_str().to_string(),
+        height,
+        require_hybrid: common::validator_signature::hybrid_signatures_required(activation, height),
+        validator_active_at_height: true,
+        keys_certified_at_height: true,
+        signatures_ok: true,
+        slash_reason: evidence.slash_reason(),
+    })
+}
+
+pub struct VerifyEquivocationArgs<'a> {
+    pub target: &'a str,
+    pub spec_path: Option<&'a Path>,
+    pub spec_sig_path: Option<&'a Path>,
+    pub spec_pubkey: Option<&'a str>,
+    pub history_path: Option<&'a Path>,
+    pub node_url: Option<&'a str>,
+    pub json: bool,
+}
+
+fn evidence_node_url(node_url: Option<&str>) -> String {
+    node_url
+        .map(String::from)
+        .or_else(|| std::env::var("CREG_NODE_URL").ok())
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?
+        .error_for_status()
+        .with_context(|| format!("GET {url}"))?
+        .json::<T>()
+        .await
+        .with_context(|| format!("decode the response from {url}"))
+}
+
+pub async fn run_verify_equivocation(args: VerifyEquivocationArgs<'_>) -> Result<()> {
+    let spec = load_signed_chain_spec(args.spec_path, args.spec_sig_path, args.spec_pubkey)?;
+    let node = evidence_node_url(args.node_url);
+
+    let target_path = Path::new(args.target);
+    let evidence: EquivocationEvidence = if target_path.exists() {
+        let raw = read_bounded_json_up_to(target_path, MAX_EVIDENCE_FILE_BYTES)?;
+        serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "file '{}' did not decode as equivocation evidence",
+                target_path.display()
+            )
+        })?
+    } else if is_64_hex(args.target) {
+        let id = args
+            .target
+            .trim()
+            .strip_prefix("sha256:")
+            .or_else(|| args.target.trim().strip_prefix("0x"))
+            .unwrap_or(args.target.trim())
+            .to_ascii_lowercase();
+        fetch_json(&format!("{node}/v1/public/evidence/equivocation/{id}")).await?
+    } else {
+        bail!(
+            "target '{}' is neither an existing evidence file nor a 64-char hex evidence id",
+            evidence_panel::safe_text(args.target)
+        );
+    };
+
+    // The history only has to be authentic, not trusted: the timeline
+    // re-verifies every certificate from the signed spec's genesis set.
+    let history: Vec<AuthenticatedValidatorSetSnapshot> = match args.history_path {
+        Some(path) => {
+            let raw = read_bounded_json_up_to(path, MAX_HISTORY_FILE_BYTES)?;
+            serde_json::from_str(&raw).with_context(|| {
+                format!(
+                    "file '{}' did not decode as validator-set transition history",
+                    path.display()
+                )
+            })?
+        }
+        None => fetch_json(&format!("{node}/v1/public/validator-set-transitions")).await?,
+    };
+
+    let report = verify_equivocation_offline(&evidence, &spec, &history)?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "\n  {} Equivocation evidence verified (signatures + slot rules + certified keys)",
+            "✓".green().bold()
+        );
+        println!("  evidence   {}", report.evidence_id);
+        println!(
+            "  validator  {}",
+            evidence_panel::safe_text(&report.validator_id)
+        );
+        println!(
+            "  offense    {} at height {} (version {}, hybrid={})",
+            report.phase, report.height, report.evidence_version, report.require_hybrid
+        );
+        println!("  reason     {}", report.slash_reason);
         println!();
     }
 
@@ -524,6 +751,126 @@ mod tests {
         unknown_prover.sign_with(&stranger_key).unwrap();
         let err = verify_witness_offline(&unknown_prover, &spec, &[], 3).unwrap_err();
         assert!(format!("{err:#}").contains("not in validator set"));
+    }
+
+    /// Two PREPARE-conflicting proposals at `height`: same parent and view.
+    fn conflicting_headers(height: u64) -> (common::BlockHeader, common::BlockHeader) {
+        let mut first = common::Block::genesis().header;
+        first.height = height;
+        first.prev_hash = "11".repeat(32);
+        first.view_number = 0;
+        first.proposer_id = "node-1".into();
+        first.merkle_root = common::sha256_hex(b"first");
+        let mut second = first.clone();
+        second.merkle_root = common::sha256_hex(b"second");
+        (first, second)
+    }
+
+    fn prepare_vote(
+        key: &SigningKey,
+        id: &str,
+        header: &common::BlockHeader,
+    ) -> consensus::slashing_relay::SignedVote {
+        use common::validator_signature::{
+            sign_validator_message, validator_ed25519_pubkey_hex, validator_mldsa44_pubkey_hex,
+        };
+        use consensus::slashing_relay::VotePhase;
+        let block_hash = consensus::slashing_relay::header_hash(header);
+        let message =
+            consensus::pbft::pbft_signature_message(VotePhase::Prepare.as_str(), &block_hash);
+        let (signature_hex, pq_signature_hex) = sign_validator_message(key, message.as_bytes());
+        consensus::slashing_relay::SignedVote {
+            validator_id: id.into(),
+            pubkey_hex: validator_ed25519_pubkey_hex(key),
+            pq_pubkey_hex: validator_mldsa44_pubkey_hex(key),
+            phase: VotePhase::Prepare,
+            block_hash,
+            signature_hex,
+            pq_signature_hex,
+        }
+    }
+
+    fn double_vote(key: &SigningKey, id: &str, height: u64) -> EquivocationEvidence {
+        let (first, second) = conflicting_headers(height);
+        EquivocationEvidence::new(
+            (prepare_vote(key, id, &first), first),
+            (prepare_vote(key, id, &second), second),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn verify_equivocation_offline_accepts_classical_and_hybrid_double_votes() {
+        let classical_key = SigningKey::from_ed25519_seed(&[1u8; 32]);
+        let classical_spec = build_spec_with_validator("val-1", &classical_key, None);
+        let classical = double_vote(&classical_key, "val-1", 5);
+        let report = verify_equivocation_offline(&classical, &classical_spec, &[]).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.evidence_version, 1);
+        assert!(!report.require_hybrid);
+        assert_eq!(report.slash_reason, classical.slash_reason());
+
+        let hybrid_key = SigningKey::hybrid_from_seeds(&[2u8; 32], &[3u8; 32]);
+        let hybrid_spec = build_spec_with_validator("val-h", &hybrid_key, Some(10));
+        let hybrid = double_vote(&hybrid_key, "val-h", 12);
+        let report = verify_equivocation_offline(&hybrid, &hybrid_spec, &[]).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.evidence_version, HYBRID_EVIDENCE_VERSION);
+        assert!(report.require_hybrid);
+        assert!(report.slash_reason.starts_with("equivocation:v2:prepare:"));
+    }
+
+    #[test]
+    fn verify_equivocation_offline_refuses_keys_the_certified_set_does_not_hold() {
+        // A forger of the accused's Ed25519 key, but not of its ML-DSA-44
+        // key, signs both halves with an ML-DSA-44 key of their own.
+        let accused = SigningKey::hybrid_from_seeds(&[2u8; 32], &[3u8; 32]);
+        let spec = build_spec_with_validator("val-h", &accused, Some(10));
+        let forger = SigningKey::hybrid_from_seeds(&[2u8; 32], &[9u8; 32]);
+        let framed = double_vote(&forger, "val-h", 12);
+        framed.verify_at(Some(10)).unwrap();
+        let err = verify_equivocation_offline(&framed, &spec, &[]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ML-DSA-44 key"),
+            "unexpected error: {err:#}"
+        );
+
+        // Classical evidence by a stranger's key pair under the accused's id.
+        let accused = SigningKey::from_ed25519_seed(&[1u8; 32]);
+        let spec = build_spec_with_validator("val-1", &accused, None);
+        let stranger = SigningKey::from_ed25519_seed(&[4u8; 32]);
+        let framed = double_vote(&stranger, "val-1", 5);
+        let err = verify_equivocation_offline(&framed, &spec, &[]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Ed25519 key"),
+            "unexpected error: {err:#}"
+        );
+
+        // And evidence against an id the certified set does not contain.
+        let unknown = double_vote(&stranger, "stranger", 5);
+        let err = verify_equivocation_offline(&unknown, &spec, &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("not in the certified validator set"));
+    }
+
+    #[test]
+    fn verify_equivocation_offline_applies_the_height_rule() {
+        // From H only hybrid votes count: classical evidence signed with the
+        // accused's real Ed25519 key is still refused at a hybrid height.
+        let hybrid_key = SigningKey::hybrid_from_seeds(&[2u8; 32], &[3u8; 32]);
+        let spec = build_spec_with_validator("val-h", &hybrid_key, Some(10));
+        let ed25519_only = SigningKey::from_ed25519_seed(&[2u8; 32]);
+        let classical_after_h = double_vote(&ed25519_only, "val-h", 12);
+        let err = verify_equivocation_offline(&classical_after_h, &spec, &[]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not match the signature scheme"),
+            "unexpected error: {err:#}"
+        );
+
+        // Below H the same classical evidence is version 1 and valid.
+        let classical_before_h = double_vote(&ed25519_only, "val-h", 9);
+        let report = verify_equivocation_offline(&classical_before_h, &spec, &[]).unwrap();
+        assert_eq!(report.evidence_version, 1);
+        assert!(!report.require_hybrid);
     }
 
     #[test]

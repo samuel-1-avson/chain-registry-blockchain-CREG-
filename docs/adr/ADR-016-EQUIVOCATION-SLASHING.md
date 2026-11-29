@@ -1,6 +1,6 @@
 # ADR-016: Equivocation slashing (detect, prove, penalize)
 
-- **Status:** Proposed. Increments 1 (detector and evidence) and 2 (detection wired into the node, opt-in, no penalty) are implemented. Increment 2 has run on observer-3 since 2026-11-15 (section 11, steps 1–4 passed); it has not yet seen PBFT traffic because the chain is idle. Penalties need the decisions in section 9.
+- **Status:** Proposed. Increments 1 (detector and evidence) and 2 (detection wired into the node, opt-in, no penalty) are implemented. Increment 2 has run on observer-3 since 2026-11-15 (section 11, steps 1–4 passed); it has not yet seen PBFT traffic because the chain is idle. Evidence version 2 for hybrid votes and the `creg evidence verify-equivocation` command were added with ADR-017 Increment 5a (2026-11-29, section 3.1). Penalties need the decisions in section 9.
 - **Context/problem (AUD-04):** validators bond 100 tCREG, and `Staking.sol` can slash, but nothing connects a double-sign to a slash. The node has no code path that calls a slashing function, so a validator that signs two conflicting blocks today loses nothing and leaves no record. Economic security is decorative until this exists.
 - **Options:** (a) node auto-slashes with a hot key; (b) detect and publish evidence, penalize through Governance; (c) detect and publish evidence, penalize through a validator-confirmed slasher contract; (d) prove the offense on-chain (Ed25519 verifier or ZK).
 - **Decision:** (b) now, (c) with the batched contract migration, (d) only if mainnet needs trustless proof. Detection is permissionless and runs on every node, observers included; evidence is self-contained and independently verifiable; penalties stay a governed decision until a contract can enforce them mechanically.
@@ -49,6 +49,18 @@ Real-world hazards that are slashable by this rule and should be in the operator
 
 `EquivocationDetector` verifies each vote's signature before storing it, keeps the first vote per slot, and returns evidence when a second, different vote arrives. It is bounded (`prune_below(height)` plus a capacity backstop that evicts the lowest heights); evidence is kept. `import_evidence` verifies and deduplicates evidence from peers or disk. `slash_reason()` yields `equivocation:v1:<phase>:<evidence_id>`, the string passed to `Staking` so the on-chain `Slashed` event names the evidence.
 
+### 3.1 Version 2: hybrid votes (ADR-017 Increment 5a)
+
+From the ADR-017 activation height `H`, PBFT votes are hybrid Ed25519 + ML-DSA-44 signatures over `M' = "creg-hybrid-sig-v1" || 0x00 || M`. Version 2 evidence carries them:
+
+- each `SignedVote` adds `pq_pubkey_hex` and `pq_signature_hex`, and the evidence adds the accused's `pq_pubkey_hex`, all omitted in version 1, so version 1 files keep their bytes;
+- `verify()` checks both votes under the version's scheme and requires them to name the same keys; `verify_at(H)` also requires version 1 below `H` and version 2 from it, so a classical vote at a hybrid height (one only an Ed25519 forger could make) is never evidence;
+- the id formula is unchanged and hashes the Ed25519 key, and `slash_reason()` yields `equivocation:v2:<phase>:<evidence_id>`.
+
+The detector and the node's monitor take `H` from the signed spec, check each vote under the scheme for its height, and take the signer's ML-DSA-44 key from the certified runtime set.
+
+**Before citing evidence in a slash proposal**, run `creg evidence verify-equivocation <file|evidence_id> --spec <signed spec>`. It verifies the evidence under the signed spec's `H`, authenticates the validator-set history from the spec (`--history <file>`, or the node's `/v1/public/validator-set-transitions` when omitted; the node is not trusted), and requires the accused to be active at the evidence height with exactly the certified Ed25519 key and, for version 2, the certified ML-DSA-44 key. Evidence proves only that the keys it names signed two conflicting blocks; this check ties those keys to the accused. It prints the slash reason, or a JSON report with `--json`.
+
 ## 4. Detection in the node (increment 2, implemented)
 
 Code: `node/src/equivocation_monitor.rs`, hooks in `node/src/p2p.rs`, state methods in `node/src/state.rs`.
@@ -61,7 +73,7 @@ Code: `node/src/equivocation_monitor.rs`, hooks in `node/src/p2p.rs`, state meth
 - **Persistence.** One JSON file per offense under `<data_dir>/equivocation-evidence/<evidence_id>.json`, written to a temporary file and renamed. This replaces the column family proposed earlier: a new RocksDB column family would stop the previous binary from opening the data directory, which would break a canary rollback. Files are reloaded and **re-verified** at start; a file that fails verification is skipped and logged.
 - **Pruning.** `on_block_committed` prunes headers and remembered votes more than 64 blocks below the finalized height. Evidence is kept.
 - **Surface.** `GET /v1/public/evidence/equivocation` (enabled flag, counters, all evidence) and `GET /v1/public/evidence/equivocation/{evidence_id}`, both in the OpenAPI document. Metrics: `creg_equivocation_detection_enabled`, `creg_equivocation_evidence`, `creg_equivocation_tracked_votes`, `creg_equivocation_pending_votes`, `creg_equivocation_votes_rejected_total`, `creg_equivocation_persist_failures_total`. Alerts in `testnet/monitoring/creg-alerts.yml`: `CregEquivocationDetected` (critical, any evidence) and `CregEquivocationEvidenceNotPersisted` (warning). Each offense also logs `[EQUIVOCATION] ...` at error level.
-- **Still to do (increment 3).** A `creg evidence verify <file>` CLI command, so signers can check evidence without trusting a node, and an explorer view.
+- **Still to do (increment 3).** An explorer view. The CLI check exists as `creg evidence verify-equivocation` (section 3.1).
 
 ## 5. Penalty paths
 
@@ -87,6 +99,7 @@ Code: `node/src/equivocation_monitor.rs`, hooks in `node/src/p2p.rs`, state meth
 | Concern | Position |
 |---|---|
 | Framing an honest validator | Requires its signature on two conflicting blocks. Detector and verifier both check signatures strictly, so forged votes are rejected. |
+| Framing by an Ed25519 forger (ADR-017) | From `H` a quantum attacker who recovers a validator's Ed25519 key still lacks its ML-DSA-44 key. Classical evidence at a hybrid height is refused by `verify_at`, and evidence signed with the attacker's own ML-DSA-44 key is refused by `creg evidence verify-equivocation`, which requires the key certified for the accused at that height. Below `H` such a forger can frame a validator, as it can forge its votes. |
 | Punishing a legitimate view change | Impossible by construction: the rules are the journal's own, and different-view PREPAREs are excluded. |
 | Evidence spam | Verification is two Ed25519 checks. Ids are deterministic, so duplicates collapse; storage is a few KB per distinct offense. |
 | Stolen validator key | An attacker who equivocates with a stolen key gets the victim slashed. Evidence cannot tell the two apart. Mitigation is key custody (KMS/hot-key handling) and fast rotation, not this mechanism. |
@@ -110,13 +123,13 @@ Code: `node/src/equivocation_monitor.rs`, hooks in `node/src/p2p.rs`, state meth
 | 3 | Reporter reward | None in phase 1; the 10% in the redesigned contract for phase 2. |
 | 4 | Evidence retention | Keep indefinitely (a few KB each). |
 | 5 | Include PREPARE-versus-own-COMMIT evidence in version 2 | Yes, after the version 1 rules have run on a canary without false positives. |
-| 6 | Who verifies in the alpha | The maintainer, using `creg evidence verify`, until independent operators exist. |
+| 6 | Who verifies in the alpha | The maintainer, using `creg evidence verify-equivocation`, until independent operators exist. |
 
 ## 10. Increments
 
 1. **Done:** detector and evidence in `consensus`, with tests.
 2. **Done, canary running:** detection wired into the node (proposal cache, hooks, file persistence, metrics, API, alerts), opt-in and detection only. Running on observer-3 since 2026-11-15 (section 11). Next: PBFT traffic and a day of watching on observer-3, then the other observers, then validators.
-3. `creg evidence verify` CLI, explorer view, operator runbook.
+3. `creg evidence verify-equivocation` CLI (done with ADR-017 Increment 5a), explorer view, operator runbook.
 4. Governed-slash drill on a Sepolia fork; publish the operator guidance in section 2.
 5. With the batched contract migration: redesign `SlashingEvidence`, authorize it as a slasher, and run the confirmation flow.
 

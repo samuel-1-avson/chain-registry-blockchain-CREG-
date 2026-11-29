@@ -460,13 +460,19 @@ pub struct NamespaceAuthorityStatement {
     pub expires_at: i64,
 }
 
-/// One active validator's Ed25519 signature over a namespace-authority
-/// statement.
+/// One active validator's signature over a namespace-authority statement:
+/// Ed25519 below the ADR-017 hybrid activation height, Ed25519 + ML-DSA-44
+/// from it (decided by the statement's `anchor_height`).
 #[derive(serde::Serialize, ToSchema)]
 pub struct NamespaceAuthoritySignature {
     pub validator_id: String,
     pub validator_pubkey: String,
+    /// Ed25519 signature, 128 lowercase hex characters.
     pub signature: String,
+    /// ML-DSA-44 signature (4,840 lowercase hex characters), present exactly
+    /// when the anchor height is at or above the hybrid activation height.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<String>,
 }
 
 /// Request for one validator to independently fetch and verify upstream

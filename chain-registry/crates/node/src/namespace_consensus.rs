@@ -709,8 +709,12 @@ pub(crate) fn validate_authority_certificate(
     {
         anyhow::bail!("namespace authority certificate anchor is not canonical");
     }
+    // ADR-017: the anchor height decides the certificate's signature scheme.
     certificate
-        .validate_quorum_against_hash(&anchor.header.validator_set_hash)
+        .validate_quorum_against_hash(
+            &anchor.header.validator_set_hash,
+            config.vote_v4_activation_height,
+        )
         .map_err(|error| anyhow::anyhow!(error))?;
     Ok(())
 }

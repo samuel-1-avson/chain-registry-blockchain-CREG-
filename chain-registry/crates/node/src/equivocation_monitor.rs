@@ -90,9 +90,18 @@ impl EquivocationMonitor {
         }
     }
 
+    /// ADR-017: the signed hybrid activation height. Votes and saved
+    /// evidence must use the signature scheme it assigns to their height.
+    pub fn with_hybrid_activation_height(mut self, hybrid_activation_height: Option<u64>) -> Self {
+        self.detector
+            .set_hybrid_activation_height(hybrid_activation_height);
+        self
+    }
+
     /// Build from `CREG_EQUIVOCATION_DETECTION` (enabled by default; set to
-    /// `false`/`0`/`no`/`off` to disable) and reload saved evidence.
-    pub fn from_env(data_dir: &Path) -> Self {
+    /// `false`/`0`/`no`/`off` to disable) and reload saved evidence, checked
+    /// against `hybrid_activation_height`.
+    pub fn from_env(data_dir: &Path, hybrid_activation_height: Option<u64>) -> Self {
         let enabled = std::env::var(ENABLE_ENV)
             .map(|value| {
                 let value = value.trim();
@@ -105,7 +114,8 @@ impl EquivocationMonitor {
         if !enabled {
             return Self::disabled();
         }
-        let mut monitor = Self::new(true, Some(data_dir.join(EVIDENCE_DIR)));
+        let mut monitor = Self::new(true, Some(data_dir.join(EVIDENCE_DIR)))
+            .with_hybrid_activation_height(hybrid_activation_height);
         let loaded = monitor.load_persisted();
         tracing::info!(
             loaded,
@@ -206,14 +216,17 @@ impl EquivocationMonitor {
     }
 
     /// Record a PBFT vote that ingress has already validated against the
-    /// active validator set. The detector re-verifies the signature.
+    /// active validator set. `pq_pubkey` is the signer's certified ML-DSA-44
+    /// key, needed for a hybrid vote (ADR-017). The detector re-verifies the
+    /// signature in the scheme its height requires.
     pub fn observe_vote(
         &mut self,
         phase: VotePhase,
         block_hash: &str,
         signature: &BlockSignature,
+        pq_pubkey: Option<&str>,
     ) -> Vec<EquivocationEvidence> {
-        self.observe_vote_at(phase, block_hash, signature, Instant::now())
+        self.observe_vote_at(phase, block_hash, signature, pq_pubkey, Instant::now())
     }
 
     fn observe_vote_at(
@@ -221,6 +234,7 @@ impl EquivocationMonitor {
         phase: VotePhase,
         block_hash: &str,
         signature: &BlockSignature,
+        pq_pubkey: Option<&str>,
         now: Instant,
     ) -> Vec<EquivocationEvidence> {
         if !self.enabled {
@@ -231,9 +245,15 @@ impl EquivocationMonitor {
         let vote = SignedVote {
             validator_id: signature.validator_id.clone(),
             pubkey_hex: signature.pubkey.clone(),
+            pq_pubkey_hex: signature
+                .pq_signature
+                .as_ref()
+                .and(pq_pubkey)
+                .map(str::to_owned),
             phase,
             block_hash: block_hash.to_string(),
             signature_hex: signature.signature.clone(),
+            pq_signature_hex: signature.pq_signature.clone(),
         };
         if let Some(header) = self.headers.get(block_hash).cloned() {
             return self.record(vote, header);
@@ -429,10 +449,10 @@ mod tests {
         let (hash_a, sig_a) = signed(&key, VotePhase::Prepare, &a);
         let (hash_b, sig_b) = signed(&key, VotePhase::Prepare, &b);
         assert!(monitor
-            .observe_vote(VotePhase::Prepare, &hash_a, &sig_a)
+            .observe_vote(VotePhase::Prepare, &hash_a, &sig_a, None)
             .is_empty());
         assert!(monitor
-            .observe_vote(VotePhase::Prepare, &hash_b, &sig_b)
+            .observe_vote(VotePhase::Prepare, &hash_b, &sig_b, None)
             .is_empty());
         assert_eq!(monitor.cached_headers(), 0);
         assert_eq!(monitor.stats().votes_observed, 0);
@@ -450,9 +470,9 @@ mod tests {
         let (hash_a, sig_a) = signed(&key, VotePhase::Prepare, &a);
         let (hash_b, sig_b) = signed(&key, VotePhase::Prepare, &b);
         assert!(monitor
-            .observe_vote(VotePhase::Prepare, &hash_a, &sig_a)
+            .observe_vote(VotePhase::Prepare, &hash_a, &sig_a, None)
             .is_empty());
-        let found = monitor.observe_vote(VotePhase::Prepare, &hash_b, &sig_b);
+        let found = monitor.observe_vote(VotePhase::Prepare, &hash_b, &sig_b, None);
         assert_eq!(found.len(), 1);
         let evidence = &found[0];
         evidence.verify().unwrap();
@@ -470,6 +490,58 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_double_votes_are_detected_saved_and_reloaded_under_the_height_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = common::crypto::SigningKey::hybrid_from_seeds(&[7; 32], &[107; 32]);
+        let pq_pubkey = common::validator_signature::validator_mldsa44_pubkey_hex(&key);
+        let hybrid_signed = |header: &BlockHeader| {
+            let block_hash = header_hash(header);
+            let message = consensus::pbft::pbft_signature_message("commit", &block_hash);
+            let (signature, pq_signature) =
+                common::validator_signature::sign_validator_message(&key, message.as_bytes());
+            (
+                block_hash,
+                BlockSignature {
+                    validator_id: "validator-1".into(),
+                    pubkey: common::validator_signature::validator_ed25519_pubkey_hex(&key),
+                    signature,
+                    pq_signature,
+                },
+            )
+        };
+        let mut monitor = enabled_in(dir.path()).with_hybrid_activation_height(Some(10));
+        let (a, b) = (header(10, 0, "a"), header(10, 0, "b"));
+        monitor.observe_header(&a, 9);
+        monitor.observe_header(&b, 9);
+        let (hash_a, sig_a) = hybrid_signed(&a);
+        let (hash_b, sig_b) = hybrid_signed(&b);
+
+        // Without the certified ML-DSA-44 key a hybrid vote cannot be checked.
+        assert!(monitor
+            .observe_vote(VotePhase::Commit, &hash_a, &sig_a, None)
+            .is_empty());
+        assert_eq!(monitor.stats().votes_rejected, 1);
+
+        assert!(monitor
+            .observe_vote(VotePhase::Commit, &hash_a, &sig_a, pq_pubkey.as_deref())
+            .is_empty());
+        let found = monitor.observe_vote(VotePhase::Commit, &hash_b, &sig_b, pq_pubkey.as_deref());
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].version,
+            consensus::slashing_relay::HYBRID_EVIDENCE_VERSION
+        );
+        found[0].verify_at(Some(10)).unwrap();
+
+        // A restart with the same activation height reloads it; classical
+        // rules refuse it.
+        let mut restarted = enabled_in(dir.path()).with_hybrid_activation_height(Some(10));
+        assert_eq!(restarted.load_persisted(), 1);
+        let mut classical = enabled_in(dir.path());
+        assert_eq!(classical.load_persisted(), 0);
+    }
+
+    #[test]
     fn a_vote_that_arrives_before_its_header_is_resolved_later() {
         let mut monitor = EquivocationMonitor::new(true, None);
         let key = key(7);
@@ -477,11 +549,11 @@ mod tests {
         monitor.observe_header(&a, 9);
         let (hash_a, sig_a) = signed(&key, VotePhase::Commit, &a);
         let (hash_b, sig_b) = signed(&key, VotePhase::Commit, &b);
-        monitor.observe_vote(VotePhase::Commit, &hash_a, &sig_a);
+        monitor.observe_vote(VotePhase::Commit, &hash_a, &sig_a, None);
 
         // The conflicting header has not been seen yet: the vote waits.
         assert!(monitor
-            .observe_vote(VotePhase::Commit, &hash_b, &sig_b)
+            .observe_vote(VotePhase::Commit, &hash_b, &sig_b, None)
             .is_empty());
         assert_eq!(monitor.pending_votes(), 1);
 
@@ -497,7 +569,7 @@ mod tests {
         let a = header(10, 0, "a");
         let (hash_a, sig_a) = signed(&key, VotePhase::Prepare, &a);
         let start = Instant::now();
-        monitor.observe_vote_at(VotePhase::Prepare, &hash_a, &sig_a, start);
+        monitor.observe_vote_at(VotePhase::Prepare, &hash_a, &sig_a, None, start);
         assert_eq!(monitor.pending_votes(), 1);
 
         let later = start + PENDING_VOTE_TTL + Duration::from_secs(1);
@@ -538,7 +610,7 @@ mod tests {
         let (hash_a, mut forged) = signed(&key(9), VotePhase::Prepare, &a);
         forged.pubkey = hex::encode(key(7).verifying_key().as_bytes());
         assert!(monitor
-            .observe_vote(VotePhase::Prepare, &hash_a, &forged)
+            .observe_vote(VotePhase::Prepare, &hash_a, &forged, None)
             .is_empty());
         assert_eq!(monitor.stats().votes_rejected, 1);
         assert_eq!(monitor.tracked_votes(), 0);
@@ -553,8 +625,8 @@ mod tests {
         monitor.observe_header(&b, 9);
         let (hash_a, sig_a) = signed(&key, VotePhase::Prepare, &a);
         let (hash_b, sig_b) = signed(&key, VotePhase::Prepare, &b);
-        monitor.observe_vote(VotePhase::Prepare, &hash_a, &sig_a);
-        monitor.observe_vote(VotePhase::Prepare, &hash_b, &sig_b);
+        monitor.observe_vote(VotePhase::Prepare, &hash_a, &sig_a, None);
+        monitor.observe_vote(VotePhase::Prepare, &hash_b, &sig_b, None);
         assert_eq!(monitor.evidence_count(), 1);
 
         monitor.prune(10 + WINDOW_BEHIND + 1);
@@ -573,9 +645,9 @@ mod tests {
         monitor.observe_header(&b, 9);
         let (hash_a, sig_a) = signed(&key, VotePhase::Prepare, &a);
         let (hash_b, sig_b) = signed(&key, VotePhase::Prepare, &b);
-        monitor.observe_vote(VotePhase::Prepare, &hash_a, &sig_a);
+        monitor.observe_vote(VotePhase::Prepare, &hash_a, &sig_a, None);
         let evidence = monitor
-            .observe_vote(VotePhase::Prepare, &hash_b, &sig_b)
+            .observe_vote(VotePhase::Prepare, &hash_b, &sig_b, None)
             .pop()
             .unwrap();
 
