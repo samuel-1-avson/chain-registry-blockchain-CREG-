@@ -131,7 +131,7 @@ Hedged ML-DSA signing gives a different signature each time the same message is 
 |---|---|---|
 | 1 | ML-DSA library for Rust and JS | **Decided (2026-11-21):** **Rust:** RustCrypto `ml-dsa` pinned to `=0.1.2` (`default-features = false`, features `alloc`, `rand_core`, `zeroize`) with `zeroize = "=1.8.2"` in `common/Cargo.toml`, chosen over `aws-lc-rs` (`1.16.2` in `Cargo.lock`) because `aws-lc-rs` gates ML-DSA behind `feature = "unstable"`, hardcodes empty `ctx = ""` in its EVP path (`No_EVP_PKEY_CTX_consumer`), and exposes hedged-only signing (`PqdsaKeyPair::sign`), blocking NIST ACVP `sigGen` and non-empty-context `sigVer`, while pulling `aws-lc-sys` into `common`. **JS:** `@noble/post-quantum` pinned to `0.7.1` with `@noble/curves` `2.4.0` and `@noble/hashes` `2.4.0` under `scripts/hybrid-verifier/`, chosen over Node 24 built-in `node:crypto` (OpenSSL 3.5.7) so Node 22 CI, Node 24 local tooling, and browser code (`explorer/` in Increment 5) share one exact-pinned JS implementation per section 6, paired with explicit cofactorless `verifyEd25519Strict` checking `[S]B - [k]A == R` and rejecting small-order `A` and `R` (matching `ed25519-dalek::verify_strict`, because `@noble/curves`'s `ed25519.verify(..., { zip215: false })` uses the cofactored equation and accepts small-order `R`). |
 | 2 | Hedged or deterministic ML-DSA signing | **Decided (2026-11-21):** **Hedged (randomized)** signing by default (FIPS 204 default) in `SigningKey::sign`, retaining an internal deterministic path (`sign_deterministic`) for NIST ACVP `sigGen` and golden-vector tests, with the section 5 deduplication checks before activation. |
-| 3 | Publisher grace period after `H` | **Decided (2026-11-29): a signed field, scheduled later.** Increment 5c accepts hybrid publisher, namespace-controller, revocation and rotation signatures from `H` and adds an unset sunset height to the signed `consensus_upgrades`, with a CLI that reports readiness. The height is chosen and signed once publishers have moved; until then Ed25519-only publisher signatures stay valid. |
+| 3 | Publisher grace period after `H` | **Decided (2026-11-29): a signed field, scheduled later.** Increment 5c accepts hybrid publisher, namespace-controller, revocation and rotation signatures from `H` and adds an unset sunset height to the signed `consensus_upgrades`, with a CLI that reports readiness. The height is chosen and signed once publishers have moved; until then Ed25519-only publisher signatures stay valid. Built as described in section 10.11. |
 | 4 | Certificate-size strategy | **Decided (2026-11-28): deduplicate.** Each ML-DSA-44 signature is sent once per block or view-change gossip message (section 10.5); hex encoding stays. A 50-validator hybrid certificate of about 6 MB compacts to well under 1 MiB, inside the 4 MiB gossip limit. Binary encoding stays the fallback if that is not enough. |
 | 5 | Hybrid chain-spec signing key | **Decided (2026-11-29): a dual-signed rollout.** Increment 5b adds hybrid spec verification and a `.hybrid.sig` next to the Ed25519 `.sig`; binaries pin the hybrid spec key, and the maintainer generates it in a recorded ceremony (`docs/CHAIN_SPEC_HYBRID_KEY_CEREMONY.md`; built as described in section 10.10). During the rollout each spec carries both signatures, so older binaries keep verifying the Ed25519 one. Until then the spec that schedules `H` is signed with the current Ed25519 spec key. |
 | 6 | How a live chain adopts `H` | **Decided (2026-11-28): a signed upgrade field.** The activation height goes into a new field of the signed chain spec that is outside the genesis hash (like `pq_binding_signature`), so R7 keeps its chain identity and history. A node still on the old spec refuses hybrid signatures and stalls at `H` instead of forking, because the upgraded and the old nodes cannot both reach `2f+1`. The same mechanism is meant for CR-07. Implemented in Increment 4b. |
@@ -405,5 +405,78 @@ This fixes the transition race found while testing 5a (section 10.8), for admiss
     - a hybrid checkpoint verified and recorded from `H`;
     - a hybrid checkpoint below `H` refused;
     - forged, stripped, keyless and mixed witnesses refused.
+
+### 10.11 Increment 5c result (2026-11-29)
+
+5c lets publishers, namespace controllers and revokers sign hybrid from `H` (decision 3). Nothing changes until `H`: a hybrid signature below it is refused, and every Ed25519-only message, transaction and state record keeps its bytes.
+
+- **Height policy (`common::publisher_signature`).**
+
+  | Height | Accepted |
+  |---|---|
+  | below `H` | Ed25519 only |
+  | from `H` | Ed25519 or hybrid |
+  | from the sunset `S` | hybrid only |
+
+  Each block is checked under the policy of its own height, so historical blocks keep verifying with Ed25519.
+  - `S` is `consensus_upgrades.publisher_ed25519_sunset_height`: signed, outside the genesis hash, and unset.
+  - The spec refuses a sunset without `H`, at or below `H`, or before CR-07 activation. From the sunset only CR-07 transactions can be published, because the legacy kinds have no hybrid form.
+  - Classical verification decodes keys and signatures exactly as before (plain hex, `verify_strict`), so no historical block verifies differently.
+- **Key binding.**
+  - A hybrid signer names its ML-DSA-44 key. The signed message then ends with one `creg-pq-key-id-v1:<key id>` line per named key (key id as in section 3).
+  - The Ed25519 half therefore covers the pairing: nobody can attach their own ML-DSA-44 key to someone else's Ed25519 signature and get it bound.
+  - Once chain state binds an Ed25519 key to an ML-DSA-44 key, that key must sign hybrid with it.
+- **Where it applies.**
+  - **CR-07 publish (`PublishAuthorizedV1`).**
+    - `publisher_pq_pubkeys` and `pq_signatures` sit next to the keyset, aligned with it: `""` marks an Ed25519-only signer, and both arrays are empty when nobody is hybrid. A signer that names a key and signs must sign hybrid.
+    - One ML-DSA-44 key cannot serve two signers: after a quantum break it would count once.
+    - Every signer and the EVM signature cover the same bound message.
+    - The same fields are in `PublishRequest`, the gRPC `SubmitRequest` (fields 34 and 35) and admission. Admission checks the policy of the next block.
+  - **Lifecycle v2.**
+    - Current-controller and successor ML-DSA-44 keys and halves, both bound into the message (current first). Recovery names no current key.
+    - The recovery intent binds the successor's key too, and the authority certificate's statement carries it (`next_controller_pq_pubkey`).
+  - **First claims.** A claim must bind exactly the key that its certificate names, or none.
+  - **RevokeV2.** `revoker_pq_pubkey` and `pq_signature` (signature version 1). They are policy-checked in the revoke API and before a proof enters the gossip outbox.
+    - A validator signs its revocation of a rejected package hybrid once it holds a hybrid key, so these keep working past the sunset.
+  - **Legacy kinds** (`Publish`, lifecycle v1, `RotatePublisherKey`, `Revoke`) stay Ed25519 only. They are already refused after CR-07 activation, where key rotation is a lifecycle transfer.
+- **Chain state.**
+  - `NamespaceControllerState.root_pq_pubkey` and `NamespaceDelegationState.delegate_pq_pubkey` are optional and omitted when unset.
+  - **How a key gets bound.** A key is set:
+    - by a claim or recovery that names it;
+    - by a transfer or delegation whose successor names it;
+    - or by the controller's or delegate's first accepted hybrid signature.
+
+    A transfer to an Ed25519-only successor clears it.
+  - **Revocations.** A revocation is checked against the key bound to its revoker, as controller or delegate of the package's namespace, whichever authority it revokes under.
+  - **Not tracked.** Multisig co-signers and validator revokers have no binding.
+- **Readiness.**
+  - `GET /v1/public/consensus/publisher-sunset` (`creg-publisher-sunset-readiness-v1`) reports:
+    - the next block's policy;
+    - how many namespace controllers and live delegates have a bound key;
+    - the Ed25519-only namespaces (at most 100).
+  - `creg chain-spec publisher-sunset-readiness [--json] [--require-ready]` prints it.
+  - Choosing and signing `S` is a later spec change. A controller without a bound key can still bind one after `S` with its first hybrid signature.
+- **Clients.**
+  - `creg publish` and `creg publish --offline` accept a v2 hybrid key file (`creg keygen --scheme hybrid`) for any signer under publisher authorization v4, identify it by its Ed25519 half and sign hybrid.
+  - The explorer labels publish, lifecycle and revocation transactions `hybrid`, `mixed` or `Ed25519` (`signerSchemeLabel`).
+  - The npm sidecar accepts an optional `challenge.next_controller_pq_pubkey` and appends its key-id line to the intent it verifies. The proof of possession is the successor's first hybrid signature on chain, so the sidecar needs no ML-DSA-44 code.
+  - Changing the sidecar changes its `verifier_sha256`, so deploying it needs a new signed authority policy pin.
+- **Tests.**
+  - Common:
+    - the policy table and its boundaries;
+    - the key id matches `PublicKey::key_id()`;
+    - a bound message keeps the classical message as its prefix;
+    - a stripped half, a swapped ML-DSA-44 key, a bound key signing Ed25519 only, or a hybrid signature below `H` fails;
+    - lifecycle hybrid halves are shape-checked, one ML-DSA-44 key cannot serve both controllers, and a swapped successor key fails;
+    - the sunset field's spec rules;
+    - the readiness report's counts.
+  - Node: RevokeV2 follows the policy on both sides of `H` and `S`, and a revoker that chain state binds to a key must sign hybrid with that key, even when it revokes as the owner.
+  - CLI:
+    - a hybrid key file signs hybrid and verifies, while an Ed25519 keyset keeps its old message and fields;
+    - a hybrid key outside v4 is refused;
+    - the readiness summary.
+  - JS:
+    - sidecar intents with and without the successor key, and a swapped, dropped or malformed key;
+    - explorer labels for every transaction kind.
 
 Test requirements across increments: ACVP vectors; the malformed corpus; stripped-component and swapped-component rejection; an Ed25519 component over `M'` must fail as a legacy signature over `M`; height-boundary tests on both sides of `H`; certificate-size tests at the largest supported validator count; and replay of the full pre-`H` chain on the new binary.

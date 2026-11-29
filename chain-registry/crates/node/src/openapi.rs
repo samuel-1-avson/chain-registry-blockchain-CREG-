@@ -399,6 +399,11 @@ pub struct NamespaceAuthorityChallenge {
     pub expires_at: i64,
     /// Lowercase hex Ed25519 signature by the proposed controller.
     pub next_controller_signature: String,
+    /// ADR-017 §10.11: optional ML-DSA-44 public key of the proposed
+    /// controller (2,624 lowercase hex characters). When present, the signed
+    /// intent ends with a `creg-pq-key-id-v1:<key id>` line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_controller_pq_pubkey: Option<String>,
 }
 
 /// Exact upstream proof independently verified by a validator.
@@ -442,6 +447,9 @@ pub struct NamespaceAuthorityStatement {
     pub current_controller_evm_address: String,
     pub next_controller_ed25519_pubkey: String,
     pub next_controller_evm_address: String,
+    /// ADR-017 §10.11: the successor's ML-DSA-44 key, when its intent names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_controller_pq_pubkey: Option<String>,
     pub authority_nonce: u64,
     pub authority_intent_digest: String,
     pub authority_proof: NamespaceAuthorityProof,
@@ -590,6 +598,19 @@ pub struct NamespaceLifecycleEventV2 {
     /// Empty only for recovery.
     pub current_controller_signature: String,
     pub next_controller_signature: String,
+    /// ADR-017 §10.11: a controller that names its ML-DSA-44 key (2,624
+    /// lowercase hex characters) signs hybrid; its ML-DSA-44 half is 4,840
+    /// lowercase hex characters. Each named key adds a
+    /// `creg-pq-key-id-v1:<key id>` line to the signed message (current
+    /// first). From hybrid activation only; recovery names no current key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_controller_pq_pubkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_controller_pq_signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_controller_pq_pubkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_controller_pq_signature: Option<String>,
     /// Required for recovery and equal to the included proof's digest; empty
     /// for delegate/transfer.
     #[serde(default)]

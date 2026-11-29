@@ -83,6 +83,11 @@ pub async fn admit(state: &crate::SharedState, request: &SignedRevocationRequest
         request.genesis_hash == genesis.hash(),
         "revocation genesis mismatch"
     );
+    // ADR-017 §10.11: keep proofs the next block could not accept out of the
+    // outbox (hybrid before activation, Ed25519-only from the sunset).
+    let next_height = s.chain.tip_height().unwrap_or(0).saturating_add(1);
+    request
+        .verify_signature_with_policy(s.config.publisher_signature_policy_at(next_height), None)?;
     let record = s
         .chain
         .get_package(&request.package_canonical)?
@@ -202,6 +207,8 @@ mod tests {
             revoker_pubkey: hex::encode(id_pk),
             signature: "00".repeat(64),
             signature_version: 1,
+            revoker_pq_pubkey: None,
+            pq_signature: None,
         };
         assert!(verify_signature(&req).is_err());
     }

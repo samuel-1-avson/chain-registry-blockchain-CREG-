@@ -8,7 +8,7 @@ import { SkeletonCard } from '../components/Skeleton.jsx'
 import { ErrorState, EmptyState } from '../components/ErrorState.jsx'
 import { StatusBadge } from '../components/StatusBadge.jsx'
 import { ShareButton } from '../components/ShareButton.jsx'
-import { txDisplayStatus } from '../api/normalize.js'
+import { signerSchemeLabel, txDisplayStatus } from '../api/normalize.js'
 
 /* ── Status timeline steps ─────────────────────────────────────────────────── */
 const TIMELINE_STEPS = ['pending', 'included', 'finalized']
@@ -114,6 +114,7 @@ export default function TxDetail() {
   const blockHash = data.block_hash ?? t.block_hash
   const display = txDisplayStatus(t, { finalized: blockHeight != null })
   const status = display.label
+  const scheme = signerSchemeLabel(t)
 
   return (
     <div style={{ display: 'grid', gap: 'var(--space-6)' }}>
@@ -152,6 +153,9 @@ export default function TxDetail() {
             </span>
           ) : 'pending'
         } />
+        {scheme && (
+          <Row k="Signatures" v={<StatusBadge variant={scheme.variant}>{scheme.label}</StatusBadge>} />
+        )}
         <Row k="Included at" v={t.included_at ? <TimeAgo timestamp={t.included_at} /> : '—'} />
         <Row k="IPFS cid"   v={t.ipfs_cid ? <Hash value={t.ipfs_cid} full showCopy /> : '—'} />
         <Row k="Payload hash" v={t.payload_hash ? <Hash value={t.payload_hash} full showCopy /> : '—'} />

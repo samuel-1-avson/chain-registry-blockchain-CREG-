@@ -309,6 +309,8 @@ fn parse_submit_request_to_publish_request(
         publisher_authorization_version: req.publisher_authorization_version as u16,
         ownership_proof,
         namespace_authority_certificate,
+        publisher_pq_pubkeys: req.publisher_pq_pubkeys.clone(),
+        pq_signatures: req.pq_signatures.clone(),
     })
 }
 

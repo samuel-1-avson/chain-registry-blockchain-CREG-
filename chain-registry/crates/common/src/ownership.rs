@@ -249,6 +249,11 @@ pub struct NamespaceAuthorityStatement {
     pub current_controller_evm_address: String,
     pub next_controller_ed25519_pubkey: String,
     pub next_controller_evm_address: String,
+    /// ADR-017 §10.11: the successor's ML-DSA-44 key when the upstream
+    /// intent names one. Its key id is bound into the intent and into this
+    /// statement's signed message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_controller_pq_pubkey: Option<String>,
     /// Non-zero nonce from the artifact-independent controller intent.
     pub authority_nonce: u64,
     /// SHA-256 of the exact fresh controller intent embedded in the upstream
@@ -275,6 +280,14 @@ pub struct NamespaceAuthorityStatement {
 
 impl NamespaceAuthorityStatement {
     pub fn signing_message(&self) -> String {
+        bind_next_controller_pq_key(
+            &self.base_signing_message(),
+            &self.next_controller_ed25519_pubkey,
+            self.next_controller_pq_pubkey.as_deref(),
+        )
+    }
+
+    fn base_signing_message(&self) -> String {
         format!(
             "creg-namespace-authority-certificate-v2\nservice:creg-package-ownership\nchain_id:{}\ngenesis_hash:{}\npurpose:{}\nnamespace:{}\ncurrent_ed25519_pubkey:{}\ncurrent_evm_address:{}\nnext_ed25519_pubkey:{}\nnext_evm_address:{}\nauthority_nonce:{}\nauthority_intent_sha256:{}\nauthority_proof_sha256:{}\nadapter_id:{}\nadapter_version:{}\nverifier_sha256:{}\npolicy_sha256:{}\ntrust_root_sha256:{}\nanchor_height:{}\nanchor_block_hash:{}\nvalidator_set_hash:{}\nissued_at:{}\nexpires_at:{}",
             self.chain_id.trim(),
@@ -330,6 +343,13 @@ impl NamespaceAuthorityStatement {
             || next_evm != self.authority_proof.controller_evm_address
         {
             return Err("authority certificate successor does not match its proof");
+        }
+        if self
+            .next_controller_pq_pubkey
+            .as_deref()
+            .is_some_and(|key| !crate::publisher_signature::is_mldsa44_pubkey_hex(key))
+        {
+            return Err("authority certificate successor ML-DSA-44 key is not canonical");
         }
         if matches!(self.purpose, NamespaceAuthorityPurpose::Recover)
             && (!is_hex_ed25519_key(&self.current_controller_ed25519_pubkey)
@@ -630,6 +650,18 @@ pub struct NamespaceLifecycleEventV2 {
     pub expires_at: i64,
     pub current_controller_signature: String,
     pub next_controller_signature: String,
+    /// ADR-017 §10.11: a controller that names its ML-DSA-44 key signs
+    /// hybrid, and every named key is bound into the signed message (the
+    /// current controller's first, then the successor's). Recovery has no
+    /// current-controller signature, so it names no current key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_controller_pq_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_controller_pq_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_controller_pq_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_controller_pq_signature: Option<String>,
     #[serde(default)]
     pub authority_proof_digest: String,
     /// Required only for recovery. The event signs the proof digest while the
@@ -641,6 +673,21 @@ pub struct NamespaceLifecycleEventV2 {
 
 impl NamespaceLifecycleEventV2 {
     pub fn signing_message(&self) -> String {
+        let current = self
+            .current_controller_pq_pubkey
+            .as_deref()
+            .map(|pq| (self.current_controller_ed25519_pubkey.as_str(), pq));
+        let next = self
+            .next_controller_pq_pubkey
+            .as_deref()
+            .map(|pq| (self.next_controller_ed25519_pubkey.as_str(), pq));
+        crate::publisher_signature::bind_pq_keys(
+            &self.base_signing_message(),
+            current.into_iter().chain(next),
+        )
+    }
+
+    fn base_signing_message(&self) -> String {
         namespace_lifecycle_message_v2(
             &self.chain_id,
             &self.genesis_hash,
@@ -669,19 +716,61 @@ impl NamespaceLifecycleEventV2 {
     }
 
     pub fn authority_intent_message(&self) -> String {
-        namespace_authority_intent_message_v1(
-            &self.chain_id,
-            &self.genesis_hash,
-            NamespaceAuthorityPurpose::Recover,
-            &self.namespace,
-            &self.current_controller_ed25519_pubkey,
-            &self.current_controller_evm_address,
+        bind_next_controller_pq_key(
+            &namespace_authority_intent_message_v1(
+                &self.chain_id,
+                &self.genesis_hash,
+                NamespaceAuthorityPurpose::Recover,
+                &self.namespace,
+                &self.current_controller_ed25519_pubkey,
+                &self.current_controller_evm_address,
+                &self.next_controller_ed25519_pubkey,
+                &self.next_controller_evm_address,
+                self.nonce,
+                self.issued_at,
+                self.expires_at,
+            ),
             &self.next_controller_ed25519_pubkey,
-            &self.next_controller_evm_address,
-            self.nonce,
-            self.issued_at,
-            self.expires_at,
+            self.next_controller_pq_pubkey.as_deref(),
         )
+    }
+
+    /// Whether either controller signs hybrid (for labels and reports).
+    pub fn has_hybrid_signer(&self) -> bool {
+        self.current_controller_pq_signature.is_some()
+            || self.next_controller_pq_signature.is_some()
+    }
+
+    fn validate_hybrid_halves(&self) -> Result<(), &'static str> {
+        use crate::publisher_signature::{is_mldsa44_pubkey_hex, is_mldsa44_signature_hex};
+        for (key, signature) in [
+            (
+                &self.current_controller_pq_pubkey,
+                &self.current_controller_pq_signature,
+            ),
+            (
+                &self.next_controller_pq_pubkey,
+                &self.next_controller_pq_signature,
+            ),
+        ] {
+            match (key, signature) {
+                (None, None) => {}
+                (Some(key), Some(signature))
+                    if is_mldsa44_pubkey_hex(key) && is_mldsa44_signature_hex(signature) => {}
+                _ => return Err("namespace lifecycle v2 ML-DSA-44 half is malformed"),
+            }
+        }
+        if matches!(self.action, NamespaceLifecycleAction::Recover)
+            && self.current_controller_pq_pubkey.is_some()
+        {
+            return Err("namespace recovery v2 has no current-controller signature to bind");
+        }
+        if self.current_controller_pq_pubkey.is_some()
+            && self.current_controller_pq_pubkey == self.next_controller_pq_pubkey
+        {
+            return Err("namespace lifecycle v2 must change the ML-DSA-44 controller key");
+        }
+        Ok(())
     }
 
     pub fn authority_intent_digest(&self) -> String {
@@ -724,6 +813,7 @@ impl NamespaceLifecycleEventV2 {
         {
             return Err("namespace lifecycle v2 successor EVM address is invalid");
         }
+        self.validate_hybrid_halves()?;
         if self.issued_at < 0
             || self.expires_at <= self.issued_at
             || self.expires_at.saturating_sub(self.issued_at)
@@ -772,6 +862,8 @@ impl NamespaceLifecycleEventV2 {
                     || certificate.statement.authority_intent_digest
                         != self.authority_intent_digest()
                     || certificate.statement.authority_proof.digest() != self.authority_proof_digest
+                    || certificate.statement.next_controller_pq_pubkey
+                        != self.next_controller_pq_pubkey
                 {
                     return Err("namespace recovery v2 certificate does not bind the event");
                 }
@@ -807,34 +899,69 @@ impl NamespaceLifecycleEventV2 {
         self.issued_at <= reference_time && reference_time < self.expires_at
     }
 
+    /// Verify both controllers' signatures, Ed25519 or hybrid, without a
+    /// height policy. Consensus uses
+    /// [`Self::verify_controller_signatures_with_policy`].
     pub fn verify_controller_signatures(&self) -> Result<(), &'static str> {
-        use crate::crypto::{PublicKey, Signature, SignatureScheme, VerifyMode};
+        self.verify_controller_signatures_with_policy(
+            crate::publisher_signature::PublisherSignaturePolicy::Ed25519OrHybrid,
+            None,
+        )
+    }
+
+    /// Verify both controllers' signatures under the ADR-017 §10.11 policy
+    /// of the block height. `current_bound_pq_key` is the ML-DSA-44 key
+    /// chain state binds to the current controller, if any.
+    pub fn verify_controller_signatures_with_policy(
+        &self,
+        policy: crate::publisher_signature::PublisherSignaturePolicy,
+        current_bound_pq_key: Option<&str>,
+    ) -> Result<(), &'static str> {
+        use crate::publisher_signature::{verify_publisher_signature, PublisherSignature};
 
         self.validate_structure()?;
         let message = self.signing_message();
-        let verify = |pubkey: &str, signature: &str| -> Result<(), &'static str> {
-            let pubkey = hex::decode(pubkey).map_err(|_| "invalid controller public key")?;
-            let signature =
-                hex::decode(signature).map_err(|_| "invalid controller signature encoding")?;
-            let key = PublicKey::from_bytes(SignatureScheme::Ed25519, &pubkey)
-                .map_err(|_| "invalid controller public key")?;
-            let signature = Signature::from_bytes(SignatureScheme::Ed25519, &signature)
-                .map_err(|_| "invalid controller signature")?;
-            key.verify(message.as_bytes(), &signature, VerifyMode::Strict)
-                .map_err(|_| "controller signature verification failed")
-        };
-
         if !matches!(self.action, NamespaceLifecycleAction::Recover) {
-            verify(
-                &self.current_controller_ed25519_pubkey,
-                &self.current_controller_signature,
-            )?;
+            verify_publisher_signature(
+                policy,
+                &PublisherSignature {
+                    ed25519_pubkey: &self.current_controller_ed25519_pubkey,
+                    ed25519_signature: &self.current_controller_signature,
+                    pq_pubkey: self.current_controller_pq_pubkey.as_deref(),
+                    pq_signature: self.current_controller_pq_signature.as_deref(),
+                },
+                &message,
+                current_bound_pq_key,
+            )
+            .map_err(|_| "current controller signature verification failed")?;
         }
-        verify(
-            &self.next_controller_ed25519_pubkey,
-            &self.next_controller_signature,
+        verify_publisher_signature(
+            policy,
+            &PublisherSignature {
+                ed25519_pubkey: &self.next_controller_ed25519_pubkey,
+                ed25519_signature: &self.next_controller_signature,
+                pq_pubkey: self.next_controller_pq_pubkey.as_deref(),
+                pq_signature: self.next_controller_pq_signature.as_deref(),
+            },
+            &message,
+            None,
         )
+        .map_err(|_| "successor controller signature verification failed")?;
+        Ok(())
     }
+}
+
+/// `message` with the successor's [`crate::publisher_signature::bind_pq_keys`]
+/// line when it names an ML-DSA-44 key; unchanged otherwise.
+fn bind_next_controller_pq_key(
+    message: &str,
+    next_ed25519_pubkey: &str,
+    next_pq_pubkey: Option<&str>,
+) -> String {
+    crate::publisher_signature::bind_pq_keys(
+        message,
+        next_pq_pubkey.map(|pq| (next_ed25519_pubkey, pq)),
+    )
 }
 
 impl NamespaceLifecycleEvent {
@@ -1111,6 +1238,7 @@ mod tests {
             current_controller_evm_address: current_evm_address.into(),
             next_controller_ed25519_pubkey: authority_proof.controller_ed25519_pubkey.clone(),
             next_controller_evm_address: authority_proof.controller_evm_address.clone(),
+            next_controller_pq_pubkey: None,
             authority_nonce,
             authority_intent_digest: authority_proof.challenge_sha256.clone(),
             authority_proof,
@@ -1512,6 +1640,10 @@ mod tests {
             expires_at: 1_700_000_600,
             current_controller_signature: String::new(),
             next_controller_signature: String::new(),
+            current_controller_pq_pubkey: None,
+            current_controller_pq_signature: None,
+            next_controller_pq_pubkey: None,
+            next_controller_pq_signature: None,
             authority_proof_digest: String::new(),
             authority_certificate: None,
         };
@@ -1549,6 +1681,107 @@ mod tests {
         );
     }
 
+    /// ADR-017 §10.11: hybrid controllers bind their ML-DSA-44 keys into the
+    /// lifecycle message, and the height policy and chain binding apply.
+    #[test]
+    fn lifecycle_v2_hybrid_signatures_bind_keys_and_follow_the_policy() {
+        use crate::crypto::SigningKey as CregKey;
+        use crate::publisher_signature::{sign_publisher_message, PublisherSignaturePolicy::*};
+        use crate::validator_signature::{
+            validator_ed25519_pubkey_hex, validator_mldsa44_pubkey_hex,
+        };
+
+        let current = CregKey::hybrid_from_seeds(&[61; 32], &[62; 32]);
+        let next = CregKey::hybrid_from_seeds(&[63; 32], &[64; 32]);
+        let current_pq = validator_mldsa44_pubkey_hex(&current).unwrap();
+        let next_pq = validator_mldsa44_pubkey_hex(&next).unwrap();
+        let mut event = NamespaceLifecycleEventV2 {
+            schema_version: 2,
+            chain_id: "creg-testnet-1".into(),
+            genesis_hash: "1".repeat(64),
+            action: NamespaceLifecycleAction::Transfer,
+            namespace: "npm:owned-package@".into(),
+            current_controller_ed25519_pubkey: validator_ed25519_pubkey_hex(&current),
+            current_controller_evm_address: "0x1111111111111111111111111111111111111111".into(),
+            next_controller_ed25519_pubkey: validator_ed25519_pubkey_hex(&next),
+            next_controller_evm_address: "0x2222222222222222222222222222222222222222".into(),
+            delegation_scopes: vec![],
+            delegation_expires_at: None,
+            nonce: 3,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_600,
+            current_controller_signature: String::new(),
+            next_controller_signature: String::new(),
+            current_controller_pq_pubkey: Some(current_pq.clone()),
+            current_controller_pq_signature: None,
+            next_controller_pq_pubkey: Some(next_pq.clone()),
+            next_controller_pq_signature: None,
+            authority_proof_digest: String::new(),
+            authority_certificate: None,
+        };
+        let classical_message = {
+            let mut classical = event.clone();
+            classical.current_controller_pq_pubkey = None;
+            classical.next_controller_pq_pubkey = None;
+            classical.signing_message()
+        };
+        let message = event.signing_message();
+        assert!(message.starts_with(&classical_message));
+        assert_eq!(
+            message.lines().count(),
+            classical_message.lines().count() + 2
+        );
+        let (sig, pq) = sign_publisher_message(&current, &message);
+        event.current_controller_signature = sig;
+        event.current_controller_pq_signature = pq;
+        let (sig, pq) = sign_publisher_message(&next, &message);
+        event.next_controller_signature = sig;
+        event.next_controller_pq_signature = pq;
+        assert!(event.has_hybrid_signer());
+
+        assert!(event
+            .verify_controller_signatures_with_policy(Ed25519OrHybrid, None)
+            .is_ok());
+        assert!(event
+            .verify_controller_signatures_with_policy(HybridOnly, Some(&current_pq))
+            .is_ok());
+        // Before activation, or against another bound key, it fails.
+        assert!(event
+            .verify_controller_signatures_with_policy(Ed25519Only, None)
+            .is_err());
+        assert!(event
+            .verify_controller_signatures_with_policy(Ed25519OrHybrid, Some(&next_pq))
+            .is_err());
+        // Swapping the successor's ML-DSA-44 key changes the bound message.
+        let mut swapped = event.clone();
+        swapped.next_controller_pq_pubkey =
+            validator_mldsa44_pubkey_hex(&CregKey::hybrid_from_seeds(&[65; 32], &[66; 32]));
+        assert!(swapped
+            .verify_controller_signatures_with_policy(Ed25519OrHybrid, None)
+            .is_err());
+        // One ML-DSA-44 key cannot serve both controllers.
+        let mut shared = event.clone();
+        shared.next_controller_pq_pubkey = Some(current_pq.clone());
+        assert_eq!(
+            shared.validate_structure(),
+            Err("namespace lifecycle v2 must change the ML-DSA-44 controller key")
+        );
+        // Half a hybrid signature is malformed.
+        let mut half = event.clone();
+        half.next_controller_pq_signature = None;
+        assert_eq!(
+            half.validate_structure(),
+            Err("namespace lifecycle v2 ML-DSA-44 half is malformed")
+        );
+        // A bound current controller cannot sign Ed25519 only.
+        let mut classical = event;
+        classical.current_controller_pq_pubkey = None;
+        classical.current_controller_pq_signature = None;
+        assert!(classical
+            .verify_controller_signatures_with_policy(Ed25519OrHybrid, Some(&current_pq))
+            .is_err());
+    }
+
     #[test]
     fn recovery_v2_requires_certificate_bound_to_exact_intent() {
         let current = SigningKey::generate(&mut OsRng);
@@ -1574,6 +1807,10 @@ mod tests {
             expires_at: 1_700_000_600,
             current_controller_signature: String::new(),
             next_controller_signature: String::new(),
+            current_controller_pq_pubkey: None,
+            current_controller_pq_signature: None,
+            next_controller_pq_pubkey: None,
+            next_controller_pq_signature: None,
             authority_proof_digest: String::new(),
             authority_certificate: None,
         };

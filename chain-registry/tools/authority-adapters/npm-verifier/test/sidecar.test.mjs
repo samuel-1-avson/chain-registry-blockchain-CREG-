@@ -47,7 +47,7 @@ function sha(algorithm, bytes) {
   return createHash(algorithm).update(bytes).digest("hex");
 }
 
-function challenge(namespace = "npm:demo@") {
+function challenge(namespace = "npm:demo@", pqPubkey = undefined) {
   const seed = Buffer.alloc(32, 7);
   const privateKey = createPrivateKey({
     key: Buffer.concat([
@@ -77,24 +77,38 @@ function challenge(namespace = "npm:demo@") {
     expires_at: NOW + 300,
     next_controller_signature: "",
   };
-  const intent = Buffer.from(
-    [
-      "creg-namespace-authority-intent-v1",
-      "service:creg-package-ownership",
-      "purpose:claim",
-      "document:creg-claim.json",
-      "chain_id:creg-testnet-1",
-      `genesis_hash:${"44".repeat(32)}`,
-      `namespace:${namespace}`,
-      "current_ed25519_pubkey:",
-      "current_evm_address:",
-      `next_ed25519_pubkey:${value.next_controller_ed25519_pubkey}`,
-      `next_evm_address:${value.next_controller_evm_address}`,
-      "nonce:7",
-      `issued_at:${NOW - 10}`,
-      `expires_at:${NOW + 300}`,
-    ].join("\n"),
-  );
+  const lines = [
+    "creg-namespace-authority-intent-v1",
+    "service:creg-package-ownership",
+    "purpose:claim",
+    "document:creg-claim.json",
+    "chain_id:creg-testnet-1",
+    `genesis_hash:${"44".repeat(32)}`,
+    `namespace:${namespace}`,
+    "current_ed25519_pubkey:",
+    "current_evm_address:",
+    `next_ed25519_pubkey:${value.next_controller_ed25519_pubkey}`,
+    `next_evm_address:${value.next_controller_evm_address}`,
+    "nonce:7",
+    `issued_at:${NOW - 10}`,
+    `expires_at:${NOW + 300}`,
+  ];
+  if (pqPubkey !== undefined) {
+    // ADR-017 section 10.11: written out independently of the sidecar.
+    value.next_controller_pq_pubkey = pqPubkey;
+    const keyId = createHash("sha256")
+      .update(
+        Buffer.concat([
+          Buffer.from("creg-key-id-v1", "utf8"),
+          Buffer.from([0]),
+          Buffer.from(value.next_controller_ed25519_pubkey, "hex"),
+          Buffer.from(pqPubkey, "hex"),
+        ]),
+      )
+      .digest("hex");
+    lines.push(`creg-pq-key-id-v1:${keyId}`);
+  }
+  const intent = Buffer.from(lines.join("\n"));
   value.next_controller_signature = sign(null, intent, privateKey).toString("hex");
   return value;
 }
@@ -274,6 +288,45 @@ test("tampering a signed challenge fails closed", () => {
   assert.throws(
     () => validateChallenge(value, NOW),
     /signature verification failed/,
+  );
+});
+
+test("a hybrid successor's ML-DSA-44 key is bound into the signed intent", () => {
+  const pq = "ab".repeat(1312);
+  const hybrid = validateChallenge(challenge("npm:demo@", pq), NOW);
+  const classical = validateChallenge(challenge(), NOW);
+  assert.equal(hybrid.challenge.next_controller_pq_pubkey, pq);
+  assert.notEqual(hybrid.authorityIntentSha256, classical.authorityIntentSha256);
+
+  // Another key under the same Ed25519 signature fails.
+  const swapped = challenge("npm:demo@", pq);
+  swapped.next_controller_pq_pubkey = "cd".repeat(1312);
+  assert.throws(
+    () => validateChallenge(swapped, NOW),
+    /signature verification failed/,
+  );
+  // Dropping the key changes the intent too.
+  const dropped = challenge("npm:demo@", pq);
+  delete dropped.next_controller_pq_pubkey;
+  assert.throws(
+    () => validateChallenge(dropped, NOW),
+    /signature verification failed/,
+  );
+  // Only canonical lowercase hex of the exact length is accepted.
+  for (const bad of ["AB".repeat(1312), "ab".repeat(1311), 7]) {
+    const value = challenge("npm:demo@", pq);
+    value.next_controller_pq_pubkey = bad;
+    assert.throws(
+      () => validateChallenge(value, NOW),
+      /ML-DSA-44 key is invalid/,
+    );
+  }
+  // Unknown members are still refused.
+  const unknown = challenge();
+  unknown.next_controller_pq_signature = "00";
+  assert.throws(
+    () => validateChallenge(unknown, NOW),
+    /missing or unknown fields/,
   );
 });
 

@@ -877,6 +877,8 @@ pub(crate) mod test_fixture {
             revoker_pubkey: key.public_key().to_hex(),
             signature: String::new(),
             signature_version: 1,
+            revoker_pq_pubkey: None,
+            pq_signature: None,
         };
         request.signature = key.sign(request.signing_message().as_bytes()).to_hex();
         request

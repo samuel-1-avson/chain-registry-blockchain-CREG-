@@ -314,6 +314,11 @@ pub struct NodeConfig {
     pub vote_v4_activation_height: Option<u64>,
     /// Where `vote_v4_activation_height` came from; `None` when unscheduled.
     pub hybrid_activation_source: Option<common::ActivationSource>,
+    /// ADR-017 §10.11: `publisher_ed25519_sunset_height` from the signed
+    /// spec's `consensus_upgrades`, the first height at which publisher,
+    /// controller and revocation signatures must be hybrid. Unset by
+    /// default; consensus data, so never taken from the env.
+    pub publisher_ed25519_sunset_height: Option<u64>,
     pub namespace_authority_policies: Vec<common::NamespaceAuthorityPolicySpec>,
     /// Startup-only provenance for consensus-critical authority policy pins.
     /// Activation is rejected unless these values came from a signature-
@@ -418,6 +423,7 @@ impl Default for NodeConfig {
             namespace_authority_activation_height: None,
             vote_v4_activation_height: None,
             hybrid_activation_source: None,
+            publisher_ed25519_sunset_height: None,
             namespace_authority_policies: Vec::new(),
             namespace_authority_policy_source_verified: false,
             namespace_authority_config_errors: Vec::new(),
@@ -461,6 +467,19 @@ impl Default for NodeConfig {
 }
 
 impl NodeConfig {
+    /// ADR-017 §10.11: which publisher, controller and revocation signatures
+    /// a block at `height` accepts.
+    pub fn publisher_signature_policy_at(
+        &self,
+        height: u64,
+    ) -> common::publisher_signature::PublisherSignaturePolicy {
+        common::publisher_signature::PublisherSignaturePolicy::at(
+            self.vote_v4_activation_height,
+            self.publisher_ed25519_sunset_height,
+            height,
+        )
+    }
+
     pub async fn load() -> Self {
         let max_peers = env("CREG_MAX_PEERS", "15").parse().unwrap_or(15);
 
@@ -515,6 +534,7 @@ impl NodeConfig {
             namespace_authority_activation_height,
             vote_v4_activation_height: None,
             hybrid_activation_source: None,
+            publisher_ed25519_sunset_height: None,
             namespace_authority_policies,
             namespace_authority_policy_source_verified: false,
             namespace_authority_config_errors,
@@ -1262,6 +1282,7 @@ impl NodeConfig {
         let activation = spec.hybrid_activation();
         self.vote_v4_activation_height = activation.map(|(height, _)| height);
         self.hybrid_activation_source = activation.map(|(_, source)| source);
+        self.publisher_ed25519_sunset_height = spec.publisher_ed25519_sunset_height();
         if let Err(error) = spec.consensus_params.vote_v4_quorum().validate() {
             errors.push(error);
         }
@@ -1427,6 +1448,7 @@ mod tests {
             namespace_authority_activation_height: None,
             vote_v4_activation_height: None,
             hybrid_activation_source: None,
+            publisher_ed25519_sunset_height: None,
             namespace_authority_policies: vec![],
             namespace_authority_policy_source_verified: false,
             namespace_authority_config_errors: vec![],

@@ -291,23 +291,9 @@ pub async fn run(
     // Optional PGP material is hashed into publisher authorization v4.
     let (pgp_signature, pgp_public_key) = sign_with_pgp_if_configured(&tarball_bytes)?;
 
-    // ── 5. Sign: sig = Ed25519(privkey, canonical || content_hash || publisher_address) ─────
-    let privkey_bytes = hex::decode(privkey_hex.trim()).context("Invalid private key hex")?;
-
-    use common::crypto::{SignatureScheme, SigningKey};
-    let signing_key = SigningKey::from_seed(SignatureScheme::Ed25519, &privkey_bytes)
-        .context("Invalid Ed25519 private key")?;
-    let primary_pubkey = signing_key.public_key().to_hex();
-    let mut signers = vec![(primary_pubkey.clone(), signing_key)];
-    for key_hex in extra_privkeys {
-        let key_bytes = hex::decode(key_hex.trim())
-            .with_context(|| format!("Invalid extra private key hex: {}", key_hex))?;
-        let sk = SigningKey::from_seed(SignatureScheme::Ed25519, &key_bytes)
-            .with_context(|| format!("Invalid Ed25519 extra private key: {}", key_hex))?;
-        signers.push((sk.public_key().to_hex(), sk));
-    }
-    signers.sort_by(|left, right| left.0.cmp(&right.0));
-    signers.dedup_by(|left, right| left.0 == right.0);
+    // ── 5. Sign with every publisher key (Ed25519, or hybrid under v4) ────────
+    let (primary_pubkey, signers) =
+        load_publisher_signers(privkey_hex, extra_privkeys, publisher_authorization_version)?;
     let publisher_pubkeys: Vec<String> = signers.iter().map(|(key, _)| key.clone()).collect();
     let threshold = if publisher_pubkeys.len() >= 2 { 2 } else { 1 };
     let key_bundle_sha256 = key_bundle
@@ -330,7 +316,7 @@ pub async fn run(
         .as_ref()
         .map(common::CertifiedNamespaceAuthority::digest)
         .unwrap_or_default();
-    let msg = if publisher_authorization_version == 4 {
+    let base_msg = if publisher_authorization_version == 4 {
         common::publish_signature_message_v4(
             &publisher_chain_id,
             &publisher_genesis_hash,
@@ -358,10 +344,12 @@ pub async fn run(
     } else {
         common::publish_signature_message(&pkg_id, &content_hash, &publisher_address)
     };
-    let signatures: Vec<String> = signers
-        .iter()
-        .map(|(_, signer)| signer.sign(msg.as_bytes()).to_hex())
-        .collect();
+    let SignedKeyset {
+        message: msg,
+        signatures,
+        publisher_pq_pubkeys,
+        pq_signatures,
+    } = sign_publisher_keyset(&base_msg, &signers);
 
     let request = PublishRequest {
         id: pkg_id.clone(),
@@ -404,6 +392,8 @@ pub async fn run(
             .transpose()?
             .or_else(|| std::env::var("CREG_PUBLISHER_EVM_SIGNATURE").ok())
             .unwrap_or_default(),
+        publisher_pq_pubkeys,
+        pq_signatures,
     };
 
     // Compute the manifest digest for transport and future evidence binding.
@@ -462,6 +452,8 @@ pub async fn run(
             key_bundle: request.key_bundle.clone().unwrap_or_default(),
             pgp_signature: request.pgp_signature.clone().unwrap_or_default(),
             pgp_public_key: request.pgp_public_key.clone().unwrap_or_default(),
+            publisher_pq_pubkeys: request.publisher_pq_pubkeys.clone(),
+            pq_signatures: request.pq_signatures.clone(),
         };
 
         let mut chunks = vec![common::proto::PublishChunk {
@@ -963,6 +955,91 @@ fn encrypt_for_validators(data: &[u8]) -> Result<(Vec<u8>, String)> {
 // Offline signing (I3 improvement)
 // ────────────────────────────────────────────────────────────────────────────
 
+/// The publisher keyset in canonical order, as `(Ed25519 public key hex,
+/// key)`, and the primary signer's Ed25519 key. Each key is a 32-byte
+/// Ed25519 seed (hex) or, under publisher authorization v4, a v2 hybrid key
+/// file from `creg keygen --scheme hybrid` (ADR-017 §10.11). A hybrid key is
+/// identified by its Ed25519 half.
+fn load_publisher_signers(
+    primary_key: &str,
+    extra_keys: &[String],
+    authorization_version: u16,
+) -> Result<(String, Vec<(String, common::crypto::SigningKey)>)> {
+    let parse = |text: &str, label: &str| -> Result<(String, common::crypto::SigningKey)> {
+        let key = common::keyfile::signing_key_from_secret_text(text)
+            .map_err(|error| anyhow::anyhow!("Invalid {label}: {error}"))?;
+        if key.scheme() != common::crypto::SignatureScheme::Ed25519 && authorization_version != 4 {
+            bail!(
+                "A hybrid {label} needs publisher authorization v4 (CR-07): set CREG_CHAIN_ID, \
+                 CREG_GENESIS_HASH and CREG_STAKING_ADDR"
+            );
+        }
+        Ok((
+            common::validator_signature::validator_ed25519_pubkey_hex(&key),
+            key,
+        ))
+    };
+    let (primary, key) = parse(primary_key, "publisher key")?;
+    let mut signers = vec![(primary.clone(), key)];
+    for extra in extra_keys {
+        signers.push(parse(extra, "extra publisher key")?);
+    }
+    signers.sort_by(|left, right| left.0.cmp(&right.0));
+    signers.dedup_by(|left, right| left.0 == right.0);
+    Ok((primary, signers))
+}
+
+/// The signed message and the aligned signature fields of a keyset.
+struct SignedKeyset {
+    message: String,
+    signatures: Vec<String>,
+    publisher_pq_pubkeys: Vec<String>,
+    pq_signatures: Vec<String>,
+}
+
+/// Sign `base` with every signer. Hybrid signers name their ML-DSA-44 key,
+/// and the message binds every named key, so all signers and the EVM
+/// signature cover them (ADR-017 §10.11). With no hybrid signer the message
+/// and fields are exactly as before.
+fn sign_publisher_keyset(
+    base: &str,
+    signers: &[(String, common::crypto::SigningKey)],
+) -> SignedKeyset {
+    let pq_pubkeys: Vec<String> = signers
+        .iter()
+        .map(|(_, key)| {
+            common::validator_signature::validator_mldsa44_pubkey_hex(key).unwrap_or_default()
+        })
+        .collect();
+    let any_hybrid = pq_pubkeys.iter().any(|key| !key.is_empty());
+    let message = common::publisher_signature::bind_pq_keys(
+        base,
+        signers
+            .iter()
+            .zip(&pq_pubkeys)
+            .filter(|(_, pq)| !pq.is_empty())
+            .map(|((ed, _), pq)| (ed.as_str(), pq.as_str())),
+    );
+    let (signatures, pq_signatures): (Vec<String>, Vec<String>) = signers
+        .iter()
+        .map(|(_, key)| {
+            let (ed25519, mldsa44) =
+                common::publisher_signature::sign_publisher_message(key, &message);
+            (ed25519, mldsa44.unwrap_or_default())
+        })
+        .unzip();
+    SignedKeyset {
+        message,
+        signatures,
+        publisher_pq_pubkeys: if any_hybrid { pq_pubkeys } else { Vec::new() },
+        pq_signatures: if any_hybrid {
+            pq_signatures
+        } else {
+            Vec::new()
+        },
+    }
+}
+
 /// Produce a signed publish request and write it to a JSON file on disk
 /// instead of submitting it to the node.  The file can later be submitted
 /// from a network-connected machine with `creg submit-signed <file>`.
@@ -977,8 +1054,6 @@ pub async fn sign_offline(
     ipfs_url: Option<&str>,
     output_path: &Path,
 ) -> Result<()> {
-    use common::crypto::{SignatureScheme, SigningKey};
-
     let publisher_address = canonicalize_publisher_address(publisher_address)?;
     let publisher_authorization_config = load_publisher_authorization_config()?;
     let namespace_authority_material = load_namespace_authority_material()?;
@@ -1036,19 +1111,9 @@ pub async fn sign_offline(
     let (ownership_proof, namespace_authority_certificate) = namespace_authority_material;
     let (pgp_signature, pgp_public_key) = sign_with_pgp_if_configured(&tarball_bytes)?;
 
-    // 5. Sign with Ed25519
-    let privkey_bytes = hex::decode(privkey_hex.trim()).context("Invalid private key hex")?;
-    let signing_key = SigningKey::from_seed(SignatureScheme::Ed25519, &privkey_bytes)
-        .context("Invalid Ed25519 private key")?;
-    let primary_pubkey = signing_key.public_key().to_hex();
-    let mut signers = vec![(primary_pubkey.clone(), signing_key)];
-    for key_hex in extra_privkeys {
-        let key_bytes = hex::decode(key_hex.trim())?;
-        let signer = SigningKey::from_seed(SignatureScheme::Ed25519, &key_bytes)?;
-        signers.push((signer.public_key().to_hex(), signer));
-    }
-    signers.sort_by(|left, right| left.0.cmp(&right.0));
-    signers.dedup_by(|left, right| left.0 == right.0);
+    // 5. Sign with every publisher key (Ed25519, or hybrid under v4)
+    let (primary_pubkey, signers) =
+        load_publisher_signers(privkey_hex, extra_privkeys, authorization_version)?;
     let publisher_pubkeys: Vec<String> = signers.iter().map(|(key, _)| key.clone()).collect();
     let threshold = if publisher_pubkeys.len() >= 2 { 2 } else { 1 };
     let key_bundle_sha256 = key_bundle
@@ -1071,7 +1136,7 @@ pub async fn sign_offline(
         .as_ref()
         .map(common::CertifiedNamespaceAuthority::digest)
         .unwrap_or_default();
-    let msg = if authorization_version == 4 {
+    let base_msg = if authorization_version == 4 {
         common::publish_signature_message_v4(
             &chain_id,
             &genesis_hash,
@@ -1099,10 +1164,12 @@ pub async fn sign_offline(
     } else {
         common::publish_signature_message(&pkg_id, &content_hash, &publisher_address)
     };
-    let signatures: Vec<String> = signers
-        .iter()
-        .map(|(_, signer)| signer.sign(msg.as_bytes()).to_hex())
-        .collect();
+    let SignedKeyset {
+        message: msg,
+        signatures,
+        publisher_pq_pubkeys,
+        pq_signatures,
+    } = sign_publisher_keyset(&base_msg, &signers);
 
     let request = PublishRequest {
         id: pkg_id.clone(),
@@ -1145,6 +1212,8 @@ pub async fn sign_offline(
             .transpose()?
             .or_else(|| std::env::var("CREG_PUBLISHER_EVM_SIGNATURE").ok())
             .unwrap_or_default(),
+        publisher_pq_pubkeys,
+        pq_signatures,
     };
 
     // 6. Write to file
@@ -1254,9 +1323,63 @@ fn resolve_grpc_url(node_url: Option<&str>, grpc_url: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_package_id, package_id_from_pyproject, publisher_authorization_config,
-        publisher_packages_url, resolve_grpc_url, retired_publisher_zk_attestation,
+        detect_package_id, load_publisher_signers, package_id_from_pyproject,
+        publisher_authorization_config, publisher_packages_url, resolve_grpc_url,
+        retired_publisher_zk_attestation, sign_publisher_keyset,
     };
+
+    /// ADR-017 §10.11: a v2 hybrid key file signs hybrid, binds its key id
+    /// into the message and is identified by its Ed25519 half; an
+    /// Ed25519-only keyset keeps the old message and fields.
+    #[test]
+    fn publisher_keysets_sign_hybrid_only_with_a_hybrid_key() {
+        use common::publisher_signature::{
+            verify_publisher_signature, PublisherSignature, PublisherSignaturePolicy,
+        };
+        let classical_seed = hex::encode([3u8; 32]);
+        let hybrid = common::crypto::SigningKey::hybrid_from_seeds(&[4; 32], &[5; 32]);
+        let hybrid_file = common::keyfile::KeyFileV2::from_signing_key(&hybrid)
+            .expect("hybrid key file")
+            .to_json()
+            .expect("serialize key file");
+
+        let (_, classical) = load_publisher_signers(&classical_seed, &[], 4).unwrap();
+        let signed = sign_publisher_keyset("base", &classical);
+        assert_eq!(signed.message, "base");
+        assert!(signed.publisher_pq_pubkeys.is_empty() && signed.pq_signatures.is_empty());
+
+        // A hybrid key file is refused outside publisher authorization v4.
+        assert!(load_publisher_signers(&hybrid_file, &[], 0).is_err());
+        let (primary, signers) =
+            load_publisher_signers(&hybrid_file, std::slice::from_ref(&classical_seed), 4).unwrap();
+        assert_eq!(
+            primary,
+            common::validator_signature::validator_ed25519_pubkey_hex(&hybrid)
+        );
+        let signed = sign_publisher_keyset("base", &signers);
+        assert_ne!(signed.message, "base");
+        assert_eq!(signed.publisher_pq_pubkeys.len(), 2);
+        assert_eq!(signed.pq_signatures.len(), 2);
+        for (index, (ed25519, _)) in signers.iter().enumerate() {
+            let pq_pubkey =
+                Some(signed.publisher_pq_pubkeys[index].as_str()).filter(|k| !k.is_empty());
+            let pq_signature = Some(signed.pq_signatures[index].as_str()).filter(|s| !s.is_empty());
+            assert_eq!(pq_pubkey.is_some(), ed25519 == &primary);
+            let hybrid_signed = verify_publisher_signature(
+                PublisherSignaturePolicy::Ed25519OrHybrid,
+                &PublisherSignature {
+                    ed25519_pubkey: ed25519,
+                    ed25519_signature: &signed.signatures[index],
+                    pq_pubkey,
+                    pq_signature,
+                },
+                &signed.message,
+                None,
+            )
+            .unwrap();
+            assert_eq!(hybrid_signed, ed25519 == &primary);
+        }
+    }
 
     fn source_archive(entries: &[(&str, &str)]) -> Vec<u8> {
         let mut bytes = Vec::new();

@@ -16,6 +16,7 @@ pub mod keyfile;
 pub mod l1_rpc;
 pub mod ownership;
 pub mod package;
+pub mod publisher_signature;
 pub mod shielded_wire;
 pub mod status_tree;
 pub mod test_support;
@@ -252,21 +253,53 @@ pub struct SignedRevocationRequest {
     pub signature: String,
     #[serde(default)]
     pub signature_version: u8,
+    /// ADR-017 §10.11: a revoker that names its ML-DSA-44 key signs hybrid
+    /// (signature version 1 only); the key id is bound into the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoker_pq_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<String>,
 }
 
 impl SignedRevocationRequest {
     pub fn signing_message(&self) -> String {
         if self.signature_version == 1 {
-            format!(
-                "creg-revoke-v1:{}:{}:{}:revoke:{}",
-                self.chain_id, self.genesis_hash, self.package_canonical, self.reason
+            publisher_signature::bind_pq_keys(
+                &format!(
+                    "creg-revoke-v1:{}:{}:{}:revoke:{}",
+                    self.chain_id, self.genesis_hash, self.package_canonical, self.reason
+                ),
+                self.revoker_pq_pubkey
+                    .as_deref()
+                    .map(|pq| (self.revoker_pubkey.as_str(), pq)),
             )
         } else {
             format!("{}:revoke:{}", self.package_canonical, self.reason)
         }
     }
 
+    /// Whether the revoker signed hybrid.
+    pub fn is_hybrid(&self) -> bool {
+        self.pq_signature.is_some()
+    }
+
+    /// Verify the revoker's signature, Ed25519 or hybrid, without a height
+    /// policy (gossip and light clients). Consensus uses
+    /// [`Self::verify_signature_with_policy`].
     pub fn verify_signature(&self) -> anyhow::Result<()> {
+        self.verify_signature_with_policy(
+            publisher_signature::PublisherSignaturePolicy::Ed25519OrHybrid,
+            None,
+        )
+    }
+
+    /// Verify under the ADR-017 §10.11 policy of the block height;
+    /// `bound_pq_key` is the ML-DSA-44 key chain state binds to the revoker.
+    pub fn verify_signature_with_policy(
+        &self,
+        policy: publisher_signature::PublisherSignaturePolicy,
+        bound_pq_key: Option<&str>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.signature_version <= 1,
             "unsupported revocation signature version"
@@ -280,17 +313,20 @@ impl SignedRevocationRequest {
                 && self.signature.len() == 128,
             "invalid revocation proof bounds"
         );
-        let key = hex::decode(&self.revoker_pubkey)?;
-        let key =
-            crate::crypto::PublicKey::from_bytes(crate::crypto::SignatureScheme::Ed25519, &key)?;
-        let signature = hex::decode(&self.signature)?;
-        key.verify(
-            self.signing_message().as_bytes(),
-            &crate::crypto::Signature::from_bytes(
-                crate::crypto::SignatureScheme::Ed25519,
-                &signature,
-            )?,
-            crate::crypto::VerifyMode::Strict,
+        anyhow::ensure!(
+            self.revoker_pq_pubkey.is_none() || self.signature_version == 1,
+            "a hybrid revocation needs signature version 1"
+        );
+        publisher_signature::verify_publisher_signature(
+            policy,
+            &publisher_signature::PublisherSignature {
+                ed25519_pubkey: &self.revoker_pubkey,
+                ed25519_signature: &self.signature,
+                pq_pubkey: self.revoker_pq_pubkey.as_deref(),
+                pq_signature: self.pq_signature.as_deref(),
+            },
+            &self.signing_message(),
+            bound_pq_key,
         )?;
         Ok(())
     }

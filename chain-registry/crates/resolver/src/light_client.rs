@@ -1988,6 +1988,8 @@ mod tests {
                 threshold: 0,
                 publisher_pubkeys: vec![],
                 signatures: vec![],
+                publisher_pq_pubkeys: vec![],
+                pq_signatures: vec![],
                 ownership_proof: None,
                 authority_certificate: None,
             }
@@ -2068,6 +2070,8 @@ mod tests {
                 revoker_pubkey: signer_key.public_key().to_hex(),
                 signature: String::new(),
                 signature_version: 1,
+                revoker_pq_pubkey: None,
+                pq_signature: None,
             };
             request.signature = hex::encode(
                 signer_key

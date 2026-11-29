@@ -297,6 +297,60 @@ pub async fn readiness_handler(State(state): State<crate::SharedState>) -> Respo
     }
 }
 
+/// How far namespace controllers and delegates have moved to hybrid keys
+/// (ADR-017 §10.11), counted from this node's chain state at its tip.
+pub fn publisher_sunset_readiness(
+    config: &crate::config::NodeConfig,
+    chain: &crate::chain_store::ChainStore,
+) -> anyhow::Result<common::publisher_signature::PublisherSunsetReadinessV1> {
+    let tip = chain.tip_height()?;
+    let tip_time = chain
+        .get_block_by_height(tip)?
+        .context("tip block is missing")?
+        .header
+        .timestamp
+        .timestamp();
+    let (controllers, delegations) = chain.namespace_signer_states()?;
+    Ok(
+        common::publisher_signature::PublisherSunsetReadinessV1::evaluate(
+            &config.chain_id,
+            &config.network_genesis_hash,
+            tip,
+            config.vote_v4_activation_height,
+            config.publisher_ed25519_sunset_height,
+            controllers
+                .iter()
+                .map(|state| (state.namespace.as_str(), state.root_pq_pubkey.is_some())),
+            delegations
+                .iter()
+                .filter(|delegation| delegation.expires_at > tip_time)
+                .map(|delegation| delegation.delegate_pq_pubkey.is_some()),
+        ),
+    )
+}
+
+/// GET /v1/public/consensus/publisher-sunset
+///
+/// Readiness for a `publisher_ed25519_sunset_height` (ADR-017 §10.11):
+/// how many namespace controllers and live delegates already have a bound
+/// ML-DSA-44 key. `creg chain-spec publisher-sunset-readiness` prints it.
+pub async fn publisher_sunset_handler(State(state): State<crate::SharedState>) -> Response {
+    let report = {
+        let s = state.read().await;
+        publisher_sunset_readiness(&s.config, &s.chain)
+    };
+    match report {
+        Ok(report) => Json(report).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!("publisher sunset readiness unavailable: {error}")
+            })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

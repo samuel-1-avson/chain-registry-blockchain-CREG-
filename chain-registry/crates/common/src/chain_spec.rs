@@ -73,11 +73,19 @@ pub struct ConsensusUpgrades {
     /// schedule it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hybrid_signature_activation_height: Option<u64>,
+    /// ADR-017 decision 3 (section 10.11): first height at which publisher,
+    /// namespace-controller and revocation signatures must be hybrid. From
+    /// the hybrid activation height until this one, both Ed25519-only and
+    /// hybrid signatures are accepted. Unset by default; it must be above the
+    /// hybrid activation height. Historical verification keeps Ed25519.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_ed25519_sunset_height: Option<u64>,
 }
 
 impl ConsensusUpgrades {
     pub fn is_empty(&self) -> bool {
         self.hybrid_signature_activation_height.is_none()
+            && self.publisher_ed25519_sunset_height.is_none()
     }
 }
 
@@ -390,8 +398,37 @@ impl ChainSpec {
             (_, Some(0)) => anyhow::bail!(
                 "consensus_upgrades.hybrid_signature_activation_height must be above genesis"
             ),
-            _ => Ok(()),
+            _ => {}
         }
+        if let Some(sunset) = self.consensus_upgrades.publisher_ed25519_sunset_height {
+            match self.hybrid_signature_activation_height() {
+                None => anyhow::bail!(
+                    "consensus_upgrades.publisher_ed25519_sunset_height needs a hybrid activation height"
+                ),
+                Some(activation) if sunset <= activation => anyhow::bail!(
+                    "consensus_upgrades.publisher_ed25519_sunset_height must be above the hybrid activation height"
+                ),
+                Some(_) => {}
+            }
+            // From the sunset the legacy Ed25519-only transaction kinds are
+            // refused; only CR-07 transactions carry hybrid signatures.
+            if self
+                .consensus_params
+                .namespace_authority_activation_height
+                .is_none_or(|cr07| cr07 > sunset)
+            {
+                anyhow::bail!(
+                    "consensus_upgrades.publisher_ed25519_sunset_height needs namespace authority (CR-07) activation at or below it"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// ADR-017 section 10.11: the height from which publisher-side
+    /// signatures must be hybrid, if scheduled.
+    pub fn publisher_ed25519_sunset_height(&self) -> Option<u64> {
+        self.consensus_upgrades.publisher_ed25519_sunset_height
     }
 
     /// The scheduled hybrid signature activation height and where it comes
@@ -968,6 +1005,69 @@ mod tests {
         unknown["consensus_upgrades"]["namespace_authority_activation_height"] =
             serde_json::json!(9);
         assert!(serde_json::from_value::<ChainSpec>(unknown).is_err());
+    }
+
+    /// ADR-017 section 10.11: the publisher sunset is a signed upgrade field,
+    /// unset by default, and only valid above the hybrid activation height.
+    #[test]
+    fn the_publisher_sunset_needs_a_hybrid_activation_below_it() {
+        let spec = four_validator_spec();
+        assert_eq!(spec.publisher_ed25519_sunset_height(), None);
+        assert!(serde_json::to_value(&spec)
+            .unwrap()
+            .get("consensus_upgrades")
+            .is_none());
+
+        let mut without_activation = spec.clone();
+        without_activation
+            .consensus_upgrades
+            .publisher_ed25519_sunset_height = Some(900);
+        assert!(without_activation
+            .validate_consensus_identity_for_client()
+            .unwrap_err()
+            .to_string()
+            .contains("needs a hybrid activation height"));
+
+        let mut scheduled = spec.clone();
+        scheduled
+            .consensus_upgrades
+            .hybrid_signature_activation_height = Some(500);
+        for sunset in [400, 500] {
+            let mut early = scheduled.clone();
+            early.consensus_upgrades.publisher_ed25519_sunset_height = Some(sunset);
+            assert!(early.validate_consensus_identity_for_client().is_err());
+        }
+        scheduled.consensus_upgrades.publisher_ed25519_sunset_height = Some(900);
+        // CR-07 must be active by the sunset: legacy kinds are Ed25519-only.
+        assert!(scheduled
+            .validate_consensus_identity_for_client()
+            .unwrap_err()
+            .to_string()
+            .contains("CR-07"));
+        let with_cr07 = |mut spec: ChainSpec, height: u64| {
+            spec.consensus_params.namespace_authority_activation_height = Some(height);
+            spec.genesis_hash = spec.compute_genesis_hash().unwrap();
+            spec
+        };
+        assert!(with_cr07(scheduled.clone(), 901)
+            .validate_consensus_identity_for_client()
+            .unwrap_err()
+            .to_string()
+            .contains("CR-07"));
+        // The genesis-hash comparison below needs the same consensus params.
+        let spec = with_cr07(spec, 100);
+        let scheduled = with_cr07(scheduled, 100);
+        scheduled.validate_consensus_identity_for_client().unwrap();
+        assert_eq!(scheduled.publisher_ed25519_sunset_height(), Some(900));
+        // Outside the genesis hash, and covered by the spec signature.
+        assert_eq!(
+            scheduled.compute_genesis_hash().unwrap(),
+            spec.compute_genesis_hash().unwrap()
+        );
+        assert_ne!(
+            scheduled.signing_message().unwrap(),
+            spec.signing_message().unwrap()
+        );
     }
 
     #[test]

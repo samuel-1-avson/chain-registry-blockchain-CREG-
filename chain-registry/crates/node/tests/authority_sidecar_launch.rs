@@ -94,6 +94,7 @@ fn live_request() -> AuthorityAdapterRequestV2 {
         issued_at: now - 10,
         expires_at: now + 300,
         next_controller_signature: String::new(),
+        next_controller_pq_pubkey: None,
     };
     challenge.next_controller_signature = hex::encode(
         next_controller

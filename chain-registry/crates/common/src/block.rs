@@ -573,6 +573,8 @@ mod view_hash_tests {
                 revoker_pubkey: "p".into(),
                 signature: "s".into(),
                 signature_version: 1,
+                revoker_pq_pubkey: None,
+                pq_signature: None,
             },
             evidence_hash: "e".into(),
             witness: None,

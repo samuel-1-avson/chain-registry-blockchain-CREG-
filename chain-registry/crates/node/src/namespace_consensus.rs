@@ -5,7 +5,10 @@
 //! reorg, and rebuild paths verify only chain-pinned data and signatures.
 
 use anyhow::{Context, Result};
-use common::crypto::{PublicKey, Signature, SignatureScheme, VerifyMode};
+use common::publisher_signature::{
+    check_publisher_signature_policy, verify_publisher_signature, PublisherSignature,
+    PublisherSignaturePolicy,
+};
 use common::{
     CertifiedNamespaceAuthority, NamespaceAuthorityPolicySpec, NamespaceAuthorityPurpose,
     NamespaceLifecycleAction, PublisherAuthorizationV1, Transaction,
@@ -26,6 +29,8 @@ pub struct NamespaceConsensusConfig {
     pub validator_set_bootstrap: Option<common::ValidatorSet>,
     /// `hybrid_signature_activation_height` from the signed spec.
     pub vote_v4_activation_height: Option<u64>,
+    /// ADR-017 §10.11 `publisher_ed25519_sunset_height` from the signed spec.
+    pub publisher_ed25519_sunset_height: Option<u64>,
 }
 
 impl NamespaceConsensusConfig {
@@ -39,12 +44,23 @@ impl NamespaceConsensusConfig {
             policy_source_verified: config.namespace_authority_policy_source_verified,
             validator_set_bootstrap: Some(config.validator_set.clone()),
             vote_v4_activation_height: config.vote_v4_activation_height,
+            publisher_ed25519_sunset_height: config.publisher_ed25519_sunset_height,
         }
     }
 
     pub fn vote_v4_active_at(&self, height: u64) -> bool {
         self.vote_v4_activation_height
             .is_some_and(|activation| height >= activation)
+    }
+
+    /// ADR-017 §10.11: which publisher, controller and revocation signatures
+    /// a block at `height` accepts.
+    pub fn publisher_signature_policy_at(&self, height: u64) -> PublisherSignaturePolicy {
+        PublisherSignaturePolicy::at(
+            self.vote_v4_activation_height,
+            self.publisher_ed25519_sunset_height,
+            height,
+        )
     }
 
     pub fn is_active_at(&self, height: u64) -> bool {
@@ -98,6 +114,12 @@ pub struct NamespaceControllerState {
     #[serde(default)]
     pub authority_certificate_digest: String,
     pub updated_at_height: u64,
+    /// ADR-017 §10.11: the ML-DSA-44 key bound to `root_ed25519_pubkey`.
+    /// Set by the controller's first accepted hybrid signature (or the key
+    /// its authority certificate names); once set, the controller must sign
+    /// hybrid with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_pq_pubkey: Option<String>,
 }
 
 impl NamespaceControllerState {
@@ -113,6 +135,7 @@ impl NamespaceControllerState {
             previous_event_hash: String::new(),
             authority_certificate_digest: String::new(),
             updated_at_height: 0,
+            root_pq_pubkey: None,
         }
     }
 }
@@ -128,6 +151,10 @@ pub struct NamespaceDelegationState {
     pub expires_at: i64,
     pub lifecycle_event_hash: String,
     pub updated_at_height: u64,
+    /// ADR-017 §10.11: the ML-DSA-44 key bound to the delegate, from the
+    /// delegation event or the delegate's first accepted hybrid publish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_pq_pubkey: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -344,7 +371,13 @@ fn validate_revoke_v2(
     effects: &NamespaceBlockEffects,
 ) -> Result<crate::package_status::RevocationAuthority> {
     use crate::package_status::RevocationAuthority;
-    request.verify_signature()?;
+    // ADR-017 §10.11: the height policy, and the ML-DSA-44 key chain state
+    // binds to the revoker whichever authority it revokes under.
+    let bound = revoker_bound_pq_key(chain, request, loaded_controllers, effects)?;
+    request.verify_signature_with_policy(
+        config.publisher_signature_policy_at(block.header.height),
+        bound.as_deref(),
+    )?;
     if active && request.signature_version != 1 {
         anyhow::bail!("legacy revocation signature version is retired after activation");
     }
@@ -441,6 +474,67 @@ fn validate_revoke_v2(
     anyhow::bail!("revocation signer is not an authorized owner, controller, or active validator")
 }
 
+/// The namespaces a package's revocation is authorized through: its
+/// authoritative namespace and, when different, its legacy prefix.
+fn revocation_namespaces(package_canonical: &str) -> Vec<String> {
+    let Some((prefix, version)) = package_canonical.rsplit_once('@') else {
+        return Vec::new();
+    };
+    let legacy = format!("{prefix}@");
+    let authoritative = prefix
+        .split_once(':')
+        .and_then(|(ecosystem, name)| {
+            common::authoritative_package_namespace(&common::PackageId::new(
+                ecosystem, name, version,
+            ))
+            .ok()
+        })
+        .unwrap_or_else(|| legacy.clone());
+    if authoritative == legacy {
+        vec![legacy]
+    } else {
+        vec![authoritative, legacy]
+    }
+}
+
+/// The ML-DSA-44 key chain state binds to a revoker: as the controller or
+/// a delegate of the package's namespace (ADR-017 §10.11).
+fn revoker_bound_pq_key(
+    chain: &ChainStore,
+    request: &common::SignedRevocationRequest,
+    loaded_controllers: &BTreeMap<String, Option<NamespaceControllerState>>,
+    effects: &NamespaceBlockEffects,
+) -> Result<Option<String>> {
+    for namespace in revocation_namespaces(&request.package_canonical) {
+        let controller = match effects.controllers.get(&namespace) {
+            Some(state) => Some(state.clone()),
+            None => match loaded_controllers.get(&namespace) {
+                Some(state) => state.clone(),
+                None => chain.namespace_controller_state(&namespace)?,
+            },
+        };
+        if let Some(pq) = controller
+            .filter(|state| {
+                state
+                    .root_ed25519_pubkey
+                    .eq_ignore_ascii_case(&request.revoker_pubkey)
+            })
+            .and_then(|state| state.root_pq_pubkey)
+        {
+            return Ok(Some(pq));
+        }
+        let key = delegation_key(&namespace, &request.revoker_pubkey);
+        let delegation = match effects.delegations.get(&key) {
+            Some(delegation) => Some(delegation.clone()),
+            None => chain.namespace_delegation(&key)?,
+        };
+        if let Some(pq) = delegation.and_then(|delegation| delegation.delegate_pq_pubkey) {
+            return Ok(Some(pq));
+        }
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_authorized_publish(
     chain: &ChainStore,
@@ -466,7 +560,11 @@ fn validate_authorized_publish(
     {
         anyhow::bail!("publisher authorization is not live at block time");
     }
-    verify_publisher_signatures(record, authorization)?;
+    let policy = config.publisher_signature_policy_at(block.header.height);
+    verify_publisher_signatures(record, authorization, policy)?;
+    // The key the primary signer named; its signature verified hybrid with
+    // it. Chain state binding is checked against it below.
+    let primary_pq_pubkey = authorization.primary_pq_pubkey();
 
     let nonce_key =
         publisher_authorization_nonce_key(&authorization.publisher_address, &authorization.nonce);
@@ -519,16 +617,32 @@ fn validate_authorized_publish(
                 previous_event_hash: String::new(),
                 authority_certificate_digest: certificate_digest,
                 updated_at_height: block.header.height,
+                root_pq_pubkey: primary_pq_pubkey.map(str::to_owned),
             };
             controllers.insert(namespace.clone(), Some(state.clone()));
             effects.controllers.insert(namespace, state);
         }
-        Some(state) if state.root_ed25519_pubkey == authorization.publisher_ed25519_pubkey => {
+        Some(mut state) if state.root_ed25519_pubkey == authorization.publisher_ed25519_pubkey => {
             if config.is_active_at(block.header.height) && !state.authoritative {
                 anyhow::bail!("pre-activation controller needs certified authority migration");
             }
             if authorization.authority_certificate.is_some() {
                 anyhow::bail!("established controller publish must not replay a claim certificate");
+            }
+            check_publisher_signature_policy(
+                policy,
+                primary_pq_pubkey,
+                state.root_pq_pubkey.as_deref(),
+            )
+            .context("namespace controller signature")?;
+            // A controller's first accepted hybrid signature binds its key.
+            if state.root_pq_pubkey.is_none() {
+                if let Some(pq) = primary_pq_pubkey {
+                    state.root_pq_pubkey = Some(pq.to_owned());
+                    state.updated_at_height = block.header.height;
+                    controllers.insert(namespace.clone(), Some(state.clone()));
+                    effects.controllers.insert(namespace.clone(), state);
+                }
             }
         }
         Some(state) => {
@@ -541,7 +655,7 @@ fn validate_authorized_publish(
                 .get(&key)
                 .cloned()
                 .or(chain.namespace_delegation(&key)?);
-            let Some(delegation) = delegation else {
+            let Some(mut delegation) = delegation else {
                 anyhow::bail!("publisher is not the namespace controller or an active delegate");
             };
             if delegation.root_ed25519_pubkey != state.root_ed25519_pubkey
@@ -552,6 +666,20 @@ fn validate_authorized_publish(
                 anyhow::bail!(
                     "namespace delegation is expired or no longer rooted in the controller"
                 );
+            }
+            check_publisher_signature_policy(
+                policy,
+                primary_pq_pubkey,
+                delegation.delegate_pq_pubkey.as_deref(),
+            )
+            .context("namespace delegate signature")?;
+            // A delegate's first accepted hybrid signature binds its key.
+            if delegation.delegate_pq_pubkey.is_none() {
+                if let Some(pq) = primary_pq_pubkey {
+                    delegation.delegate_pq_pubkey = Some(pq.to_owned());
+                    delegation.updated_at_height = block.header.height;
+                    effects.delegations.insert(key, delegation);
+                }
             }
         }
     }
@@ -572,7 +700,7 @@ fn validate_lifecycle_v2(
     effects: &mut NamespaceBlockEffects,
 ) -> Result<()> {
     event
-        .verify_controller_signatures()
+        .validate_structure()
         .map_err(|error| anyhow::anyhow!(error))?;
     if event.chain_id != config.chain_id || event.genesis_hash != config.genesis_hash {
         anyhow::bail!("namespace lifecycle event targets another network");
@@ -588,6 +716,19 @@ fn validate_lifecycle_v2(
     {
         anyhow::bail!("namespace lifecycle current controller conflicts with chain state");
     }
+    // ADR-017 §10.11: the height policy, and the current controller's bound
+    // ML-DSA-44 key (recovery replaces it without its signature).
+    let current_bound = if matches!(event.action, NamespaceLifecycleAction::Recover) {
+        None
+    } else {
+        state.root_pq_pubkey.as_deref()
+    };
+    event
+        .verify_controller_signatures_with_policy(
+            config.publisher_signature_policy_at(block.header.height),
+            current_bound,
+        )
+        .map_err(|error| anyhow::anyhow!(error))?;
     if event.nonce <= state.last_lifecycle_nonce {
         anyhow::bail!("namespace lifecycle nonce is stale");
     }
@@ -621,6 +762,7 @@ fn validate_lifecycle_v2(
                     .expect("validated delegation expiry"),
                 lifecycle_event_hash: event_hash,
                 updated_at_height: block.header.height,
+                delegate_pq_pubkey: event.next_controller_pq_pubkey.clone(),
             };
             effects.delegations.insert(
                 delegation_key(&event.namespace, &event.next_controller_ed25519_pubkey),
@@ -630,6 +772,7 @@ fn validate_lifecycle_v2(
         NamespaceLifecycleAction::Transfer => {
             state.root_ed25519_pubkey = event.next_controller_ed25519_pubkey.clone();
             state.root_evm_address = event.next_controller_evm_address.clone();
+            state.root_pq_pubkey = event.next_controller_pq_pubkey.clone();
         }
         NamespaceLifecycleAction::Recover => {
             let certificate = event
@@ -646,6 +789,7 @@ fn validate_lifecycle_v2(
             )?;
             state.root_ed25519_pubkey = event.next_controller_ed25519_pubkey.clone();
             state.root_evm_address = event.next_controller_evm_address.clone();
+            state.root_pq_pubkey = event.next_controller_pq_pubkey.clone();
             state.authoritative = true;
             state.authority_certificate_digest = certificate.digest();
         }
@@ -719,49 +863,29 @@ pub(crate) fn validate_authority_certificate(
     Ok(())
 }
 
+/// Verify the keyset signatures (Ed25519 or hybrid, as `policy` allows) and
+/// the EVM signature over the same bound message.
 fn verify_publisher_signatures(
     record: &common::ChainRecord,
     authorization: &PublisherAuthorizationV1,
+    policy: PublisherSignaturePolicy,
 ) -> Result<()> {
     let message = authorization.signing_message(&record.id, &record.content_hash);
-    let verify = |pubkey: &str, signature: &str| -> bool {
-        let Ok(pubkey) = hex::decode(pubkey) else {
-            return false;
-        };
-        let Ok(signature) = hex::decode(signature) else {
-            return false;
-        };
-        let Ok(pubkey) = PublicKey::from_bytes(SignatureScheme::Ed25519, &pubkey) else {
-            return false;
-        };
-        let Ok(signature) = Signature::from_bytes(SignatureScheme::Ed25519, &signature) else {
-            return false;
-        };
-        pubkey
-            .verify(message.as_bytes(), &signature, VerifyMode::Strict)
-            .is_ok()
-    };
-
     if authorization.publisher_pubkeys.is_empty() {
-        if !verify(
-            &authorization.publisher_ed25519_pubkey,
-            &authorization.publisher_ed25519_signature,
-        ) {
-            anyhow::bail!("publisher Ed25519 signature verification failed");
-        }
+        verify_publisher_signature(
+            policy,
+            &PublisherSignature {
+                ed25519_pubkey: &authorization.publisher_ed25519_pubkey,
+                ed25519_signature: &authorization.publisher_ed25519_signature,
+                pq_pubkey: None,
+                pq_signature: None,
+            },
+            &message,
+            None,
+        )
+        .context("publisher Ed25519 signature verification failed")?;
     } else {
-        let mut valid = 0usize;
-        let mut primary_signed = false;
-        for (pubkey, signature) in authorization
-            .publisher_pubkeys
-            .iter()
-            .zip(&authorization.signatures)
-        {
-            if !signature.is_empty() && verify(pubkey, signature) {
-                valid += 1;
-                primary_signed |= pubkey == &authorization.publisher_ed25519_pubkey;
-            }
-        }
+        let (valid, primary_signed) = authorization.count_valid_signatures(&message, policy);
         if valid < authorization.threshold || !primary_signed {
             anyhow::bail!("publisher multisig threshold or controller signature is missing");
         }
@@ -797,6 +921,8 @@ mod tests {
                 revoker_pubkey: "p".into(),
                 signature: "s".into(),
                 signature_version: 1,
+                revoker_pq_pubkey: None,
+                pq_signature: None,
             },
             evidence_hash: "e".into(),
             witness: None,
@@ -858,6 +984,7 @@ mod tests {
                 current_controller_evm_address: String::new(),
                 next_controller_ed25519_pubkey: "a".repeat(64),
                 next_controller_evm_address: "0x1111111111111111111111111111111111111111".into(),
+                next_controller_pq_pubkey: None,
                 authority_nonce: 1,
                 authority_intent_digest: "b".repeat(64),
                 authority_proof: common::NamespaceAuthorityProof {
@@ -1000,6 +1127,7 @@ mod tests {
                 ..Default::default()
             }])),
             vote_v4_activation_height: None,
+            publisher_ed25519_sunset_height: None,
         };
 
         let make_block2 = |tx: Transaction| -> common::Block {
@@ -1032,6 +1160,8 @@ mod tests {
                 revoker_pubkey: pubkey.to_string(),
                 signature: String::new(),
                 signature_version: 1,
+                revoker_pq_pubkey: None,
+                pq_signature: None,
             };
             req.signature = key.sign(req.signing_message().as_bytes()).to_hex();
             req
@@ -1109,5 +1239,105 @@ mod tests {
         assert!(
             format!("{legacy_err:#}").contains("legacy revocation transaction after activation")
         );
+    }
+
+    /// ADR-017 §10.11: RevokeV2 signatures follow the height policy, and a
+    /// revoker that chain state binds to an ML-DSA-44 key must sign hybrid
+    /// with that key.
+    #[test]
+    fn revoke_v2_signatures_follow_the_hybrid_policy_and_binding() {
+        use common::publisher_signature::sign_publisher_message;
+        use common::validator_signature::{
+            validator_ed25519_pubkey_hex, validator_mldsa44_pubkey_hex,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chain = ChainStore::open(dir.path()).expect("open chain");
+        let genesis = chain
+            .get_block_by_height(0)
+            .expect("get genesis")
+            .expect("genesis");
+        // The same Ed25519 seed, with and without an ML-DSA-44 half.
+        let hybrid_owner = common::crypto::SigningKey::hybrid_from_seeds(&[41; 32], &[42; 32]);
+        let classical_owner = common::crypto::SigningKey::from_ed25519_seed(&[41; 32]);
+        let owner_ed = validator_ed25519_pubkey_hex(&hybrid_owner);
+        assert_eq!(owner_ed, validator_ed25519_pubkey_hex(&classical_owner));
+        let owner_pq = validator_mldsa44_pubkey_hex(&hybrid_owner).unwrap();
+        let package = common::PackageId::new("npm", "hybrid-revoke", "1.0.0");
+        let canonical = package.canonical();
+        let namespace = common::authoritative_package_namespace(&package).unwrap();
+
+        let request = |hybrid: bool| {
+            let mut request = common::SignedRevocationRequest {
+                chain_id: "creg-testnet-1".into(),
+                genesis_hash: genesis.hash(),
+                package_canonical: canonical.clone(),
+                reason: "owner yanked release".into(),
+                revoker_pubkey: owner_ed.clone(),
+                signature: String::new(),
+                signature_version: 1,
+                revoker_pq_pubkey: hybrid.then(|| owner_pq.clone()),
+                pq_signature: None,
+            };
+            let key = if hybrid {
+                &hybrid_owner
+            } else {
+                &classical_owner
+            };
+            let (ed25519, mldsa44) = sign_publisher_message(key, &request.signing_message());
+            request.signature = ed25519;
+            request.pq_signature = mldsa44;
+            request
+        };
+        let (classical, hybrid) = (request(false), request(true));
+        assert!(classical.pq_signature.is_none() && hybrid.pq_signature.is_some());
+
+        let config = NamespaceConsensusConfig {
+            chain_id: "creg-testnet-1".into(),
+            genesis_hash: genesis.hash(),
+            vote_v4_activation_height: Some(10),
+            publisher_ed25519_sunset_height: Some(20),
+            ..NamespaceConsensusConfig::default()
+        };
+        let published = HashMap::from([(canonical.clone(), owner_ed.clone())]);
+        let loaded = BTreeMap::new();
+        let check = |request: &common::SignedRevocationRequest,
+                     height: u64,
+                     effects: &NamespaceBlockEffects| {
+            let mut block = common::Block::genesis();
+            block.header.height = height;
+            validate_revoke_v2(
+                &chain, &block, &config, true, request, false, &published, &loaded, effects,
+            )
+        };
+        let unbound = NamespaceBlockEffects::default();
+
+        // Below H: Ed25519 only.
+        assert!(check(&classical, 9, &unbound).is_ok());
+        assert!(check(&hybrid, 9, &unbound).is_err());
+        // From H: either.
+        assert!(check(&classical, 10, &unbound).is_ok());
+        assert!(check(&hybrid, 10, &unbound).is_ok());
+        // From the sunset: hybrid only.
+        assert!(check(&classical, 20, &unbound).is_err());
+        assert!(check(&hybrid, 20, &unbound).is_ok());
+
+        // A controller bound to its ML-DSA-44 key must sign hybrid with it,
+        // even when it revokes as the package owner.
+        let bound_to = |pq: &str| {
+            let mut state = NamespaceControllerState::legacy(&namespace, &owner_ed);
+            state.root_pq_pubkey = Some(pq.to_owned());
+            let mut effects = NamespaceBlockEffects::default();
+            effects.controllers.insert(namespace.clone(), state);
+            effects
+        };
+        let bound = bound_to(&owner_pq);
+        assert!(check(&classical, 10, &bound).is_err());
+        assert!(check(&hybrid, 10, &bound).is_ok());
+        let other_pq = validator_mldsa44_pubkey_hex(
+            &common::crypto::SigningKey::hybrid_from_seeds(&[43; 32], &[44; 32]),
+        )
+        .unwrap();
+        assert!(check(&hybrid, 10, &bound_to(&other_pq)).is_err());
     }
 }
