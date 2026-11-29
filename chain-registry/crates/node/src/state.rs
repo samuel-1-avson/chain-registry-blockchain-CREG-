@@ -730,13 +730,21 @@ impl NodeState {
         block_hash: &str,
         signature: &common::BlockSignature,
     ) {
-        // ADR-016 evidence is Ed25519-only (EVIDENCE_VERSION 1). A hybrid
-        // vote (ADR-017) cannot be expressed in it yet, so detection skips
-        // it rather than failing verification on every post-activation vote.
-        if !self.equivocation.is_enabled() || signature.pq_signature.is_some() {
+        if !self.equivocation.is_enabled() {
             return;
         }
-        let evidence = self.equivocation.observe_vote(phase, block_hash, signature);
+        // ADR-017: a hybrid vote is checked against the signer's certified
+        // ML-DSA-44 key, taken from the runtime set that ingress validated it
+        // against, and becomes version 2 evidence.
+        let pq_pubkey = self
+            .validator_set
+            .validators
+            .iter()
+            .find(|validator| validator.id == signature.validator_id)
+            .and_then(|validator| validator.pq_pubkey.clone());
+        let evidence =
+            self.equivocation
+                .observe_vote(phase, block_hash, signature, pq_pubkey.as_deref());
         report_equivocation(&evidence);
     }
 }

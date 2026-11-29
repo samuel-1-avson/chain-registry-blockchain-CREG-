@@ -744,6 +744,28 @@ enum EvidenceCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Verify ADR-016 equivocation evidence against the signed chain spec and
+    /// the certified validator-set history before a slashing proposal cites it.
+    VerifyEquivocation {
+        /// Evidence JSON file path, or a 64-char hex evidence id to fetch from the node.
+        target: String,
+        /// Signed chain spec path (or CREG_CHAIN_SPEC_PATH).
+        #[arg(long, value_name = "PATH", env = "CREG_CHAIN_SPEC_PATH")]
+        spec: Option<std::path::PathBuf>,
+        /// Chain spec signature file path (defaults to `<spec>.sig`).
+        #[arg(long, value_name = "PATH", env = "CREG_CHAIN_SPEC_SIG_PATH")]
+        spec_sig: Option<std::path::PathBuf>,
+        /// Expected chain-spec signer Ed25519 public key (hex).
+        #[arg(long, value_name = "HEX", env = "CREG_SPEC_SIGNING_PUBKEY")]
+        spec_pubkey: Option<String>,
+        /// Certified validator-set transition history JSON; fetched from
+        /// `/v1/public/validator-set-transitions` when omitted.
+        #[arg(long, value_name = "PATH")]
+        history: Option<std::path::PathBuf>,
+        /// Emit machine-readable EquivocationVerifyReportV1 JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1559,6 +1581,25 @@ async fn run(cli: Cli) -> Result<()> {
                 })
                 .await?;
             }
+            EvidenceCommands::VerifyEquivocation {
+                target,
+                spec,
+                spec_sig,
+                spec_pubkey,
+                history,
+                json,
+            } => {
+                evidence::run_verify_equivocation(evidence::VerifyEquivocationArgs {
+                    target: &target,
+                    spec_path: spec.as_deref(),
+                    spec_sig_path: spec_sig.as_deref(),
+                    spec_pubkey: spec_pubkey.as_deref(),
+                    history_path: history.as_deref(),
+                    node_url: cli.node_url.as_deref(),
+                    json: json || json_out,
+                })
+                .await?;
+            }
         },
         Commands::Watch {
             filter,
@@ -1989,6 +2030,29 @@ mod tests {
             Commands::Evidence {
                 command: EvidenceCommands::VerifyWitness {
                     height: Some(10),
+                    json: true,
+                    ..
+                }
+            }
+        ));
+
+        let ev_equivocation = Cli::try_parse_from([
+            "creg",
+            "evidence",
+            "verify-equivocation",
+            "/tmp/evidence.json",
+            "--spec",
+            "/tmp/chain-spec.json",
+            "--history",
+            "/tmp/history.json",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ev_equivocation.command,
+            Commands::Evidence {
+                command: EvidenceCommands::VerifyEquivocation {
+                    history: Some(_),
                     json: true,
                     ..
                 }

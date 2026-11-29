@@ -23,17 +23,31 @@
 //!
 //! See `docs/adr/ADR-016-EQUIVOCATION-SLASHING.md` for the full design,
 //! including how evidence reaches `Staking.slashSeverity`.
+//!
+//! ADR-017: from the hybrid activation height `H` every vote is a hybrid
+//! Ed25519 + ML-DSA-44 signature over `M'`, and evidence about such votes is
+//! version 2 ([`HYBRID_EVIDENCE_VERSION`]). It carries the accused's
+//! ML-DSA-44 key, which the signatures alone cannot authenticate: whoever acts
+//! on the evidence must check that key against certified validator-set
+//! history at the evidence height (`creg evidence verify-equivocation`).
+//! Otherwise a forger of the Ed25519 key could pair it with a key of its own.
+//! [`EquivocationEvidence::verify_at`] also applies the height rule, so a
+//! classical "vote" at a hybrid height, which no honest validator signs, is
+//! never evidence.
 
-#[cfg(test)]
 use crate::pbft::pbft_signature_message;
-use crate::pbft::verify_pbft_phase_signature;
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
+use common::validator_signature::{hybrid_signatures_required, verify_validator_signature};
 use common::{sha256_hex, Block, BlockHeader};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-/// Bumped only with a change to what evidence means or how its id is derived.
+/// Evidence about two classical Ed25519 votes. Bumped only with a change to
+/// what evidence means or how its id is derived.
 pub const EVIDENCE_VERSION: u8 = 1;
+/// ADR-017: evidence about two hybrid Ed25519 + ML-DSA-44 votes. The meaning
+/// and the evidence id are unchanged; only the signature scheme differs.
+pub const HYBRID_EVIDENCE_VERSION: u8 = 2;
 const EVIDENCE_DOMAIN: &str = "creg-equivocation-v1";
 /// Upper bound on remembered first-votes before the lowest heights are evicted.
 pub const DEFAULT_MAX_SLOTS: usize = 50_000;
@@ -62,9 +76,41 @@ impl VotePhase {
 pub struct SignedVote {
     pub validator_id: String,
     pub pubkey_hex: String,
+    /// ADR-017: the voter's certified ML-DSA-44 key, for a hybrid vote.
+    /// Omitted for a classical vote, so version 1 evidence keeps its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_pubkey_hex: Option<String>,
     pub phase: VotePhase,
     pub block_hash: String,
     pub signature_hex: String,
+    /// ADR-017: the ML-DSA-44 half of a hybrid vote (4,840 hex chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature_hex: Option<String>,
+}
+
+impl SignedVote {
+    fn is_hybrid(&self) -> bool {
+        self.pq_signature_hex.is_some()
+    }
+
+    /// Verify the vote in the scheme `hybrid` names, strictly.
+    fn verify_signature(&self, hybrid: bool) -> Result<()> {
+        let message = pbft_signature_message(self.phase.as_str(), &self.block_hash);
+        verify_validator_signature(
+            &self.pubkey_hex,
+            self.pq_pubkey_hex.as_deref(),
+            message.as_bytes(),
+            &self.signature_hex,
+            self.pq_signature_hex.as_deref(),
+            hybrid,
+        )
+        .context("PBFT vote signature does not verify")
+    }
+
+    fn normalize(&mut self) {
+        self.pubkey_hex = normalize_pubkey(&self.pubkey_hex);
+        self.pq_pubkey_hex = self.pq_pubkey_hex.as_deref().map(normalize_pubkey);
+    }
 }
 
 /// Hash a block header exactly as `Block::hash` does. The view-change
@@ -103,6 +149,10 @@ pub struct EquivocationEvidence {
     pub evidence_id: String,
     pub validator_id: String,
     pub pubkey_hex: String,
+    /// ADR-017: the accused's ML-DSA-44 key, set exactly for version 2. Check
+    /// it against certified history before acting on the evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_pubkey_hex: Option<String>,
     pub phase: VotePhase,
     pub height: u64,
     /// The vote on the block with the lexicographically smaller hash.
@@ -124,11 +174,30 @@ impl EquivocationEvidence {
         } else {
             (second, first)
         };
+        let hybrid = a.0.is_hybrid();
+        ensure!(
+            b.0.is_hybrid() == hybrid,
+            "one vote is hybrid and the other is classical"
+        );
+        let pq_pubkey_hex = if hybrid {
+            Some(normalize_pubkey(
+                a.0.pq_pubkey_hex
+                    .as_deref()
+                    .context("a hybrid vote names no ML-DSA-44 key")?,
+            ))
+        } else {
+            None
+        };
         let mut evidence = Self {
-            version: EVIDENCE_VERSION,
+            version: if hybrid {
+                HYBRID_EVIDENCE_VERSION
+            } else {
+                EVIDENCE_VERSION
+            },
             evidence_id: String::new(),
             validator_id: a.0.validator_id.clone(),
             pubkey_hex: normalize_pubkey(&a.0.pubkey_hex),
+            pq_pubkey_hex,
             phase: a.0.phase,
             height: a.1.height,
             vote_a: a.0,
@@ -172,10 +241,16 @@ impl EquivocationEvidence {
     /// signatures (strictly) under the accused key, each header against the
     /// block hash that was signed, and the slot rules.
     pub fn verify(&self) -> Result<()> {
+        let hybrid = match self.version {
+            EVIDENCE_VERSION => false,
+            HYBRID_EVIDENCE_VERSION => true,
+            other => bail!("unsupported evidence version {other}"),
+        };
         ensure!(
-            self.version == EVIDENCE_VERSION,
-            "unsupported evidence version {}",
-            self.version
+            self.pq_pubkey_hex.is_some() == hybrid,
+            "version {} evidence {} an ML-DSA-44 key",
+            self.version,
+            if hybrid { "needs" } else { "must not carry" }
         );
         ensure!(
             self.vote_a.validator_id == self.vote_b.validator_id
@@ -192,15 +267,14 @@ impl EquivocationEvidence {
                 "vote key differs from the accused key"
             );
             ensure!(
+                vote.pq_pubkey_hex.as_deref().map(normalize_pubkey) == self.pq_pubkey_hex,
+                "vote ML-DSA-44 key differs from the accused key"
+            );
+            ensure!(
                 header_hash(header) == vote.block_hash,
                 "header does not hash to the signed block hash"
             );
-            verify_pbft_phase_signature(
-                self.phase.as_str(),
-                &vote.block_hash,
-                &vote.pubkey_hex,
-                &vote.signature_hex,
-            )?;
+            vote.verify_signature(hybrid)?;
         }
         ensure!(
             self.vote_a.block_hash < self.vote_b.block_hash,
@@ -218,6 +292,23 @@ impl EquivocationEvidence {
         ensure!(
             self.evidence_id == self.compute_id(),
             "evidence id does not match its contents"
+        );
+        Ok(())
+    }
+
+    /// [`Self::verify`] plus the ADR-017 height rule for the signed
+    /// activation height: version 1 below `H`, version 2 from it. A
+    /// classical vote at a hybrid height is one no honest validator signs,
+    /// so only a forger of the Ed25519 key could produce such evidence.
+    pub fn verify_at(&self, hybrid_activation_height: Option<u64>) -> Result<()> {
+        self.verify()?;
+        let required = hybrid_signatures_required(hybrid_activation_height, self.height);
+        ensure!(
+            (self.version == HYBRID_EVIDENCE_VERSION) == required,
+            "version {} evidence does not match the signature scheme at height {} (hybrid from {:?})",
+            self.version,
+            self.height,
+            hybrid_activation_height
         );
         Ok(())
     }
@@ -273,6 +364,9 @@ pub struct EquivocationDetector {
     evidence: BTreeMap<String, EquivocationEvidence>,
     max_slots: usize,
     max_evidence: usize,
+    /// ADR-017: the signed activation height; votes and imported evidence
+    /// must use the scheme it assigns to their height.
+    hybrid_activation_height: Option<u64>,
 }
 
 impl Default for EquivocationDetector {
@@ -296,15 +390,23 @@ impl EquivocationDetector {
             evidence: BTreeMap::new(),
             max_slots: max_slots.max(1),
             max_evidence: max_evidence.max(1),
+            hybrid_activation_height: None,
         }
+    }
+
+    /// ADR-017: set the signed hybrid activation height. Set it before
+    /// importing saved evidence, which is checked against it.
+    pub fn set_hybrid_activation_height(&mut self, hybrid_activation_height: Option<u64>) {
+        self.hybrid_activation_height = hybrid_activation_height;
     }
 
     /// Record a vote together with the header of the block it names.
     ///
-    /// The signature is verified here, before anything is stored, so a forged
-    /// vote can neither frame a validator nor occupy a slot that a genuine
-    /// vote would later conflict with. Returns new evidence when this vote
-    /// conflicts with the first one remembered for its slot.
+    /// The signature is verified here, before anything is stored, in the
+    /// scheme the activation height assigns to the header's height, so a
+    /// forged vote can neither frame a validator nor occupy a slot that a
+    /// genuine vote would later conflict with. Returns new evidence when this
+    /// vote conflicts with the first one remembered for its slot.
     pub fn record_vote(
         &mut self,
         mut vote: SignedVote,
@@ -313,13 +415,11 @@ impl EquivocationDetector {
         if header_hash(&header) != vote.block_hash {
             bail!("header does not hash to the voted block hash");
         }
-        verify_pbft_phase_signature(
-            vote.phase.as_str(),
-            &vote.block_hash,
-            &vote.pubkey_hex,
-            &vote.signature_hex,
-        )?;
-        vote.pubkey_hex = normalize_pubkey(&vote.pubkey_hex);
+        vote.verify_signature(hybrid_signatures_required(
+            self.hybrid_activation_height,
+            header.height,
+        ))?;
+        vote.normalize();
 
         let slot = Slot::of(&vote, &header);
         let Some((first_vote, first_header)) = self.seen.get(&slot) else {
@@ -352,7 +452,7 @@ impl EquivocationDetector {
     /// Accept evidence produced elsewhere (a peer or a persisted copy). It is
     /// fully verified first. Returns whether it was new.
     pub fn import_evidence(&mut self, evidence: EquivocationEvidence) -> Result<bool> {
-        evidence.verify()?;
+        evidence.verify_at(self.hybrid_activation_height)?;
         if self.evidence.contains_key(&evidence.evidence_id) {
             return Ok(false);
         }
@@ -441,10 +541,156 @@ mod tests {
         SignedVote {
             validator_id: id.into(),
             pubkey_hex: hex::encode(key.verifying_key().as_bytes()),
+            pq_pubkey_hex: None,
             phase,
             block_hash,
             signature_hex: hex::encode(key.sign(message.as_bytes()).to_bytes()),
+            pq_signature_hex: None,
         }
+    }
+
+    fn hybrid_key(seed: u8) -> common::crypto::SigningKey {
+        common::crypto::SigningKey::hybrid_from_seeds(&[seed; 32], &[seed.wrapping_add(100); 32])
+    }
+
+    /// A hybrid vote over `M'` by `key`, naming its ML-DSA-44 key.
+    fn hybrid_vote(
+        key: &common::crypto::SigningKey,
+        id: &str,
+        phase: VotePhase,
+        header: &BlockHeader,
+    ) -> SignedVote {
+        let block_hash = header_hash(header);
+        let message = pbft_signature_message(phase.as_str(), &block_hash);
+        let (signature_hex, pq_signature_hex) =
+            common::validator_signature::sign_validator_message(key, message.as_bytes());
+        SignedVote {
+            validator_id: id.into(),
+            pubkey_hex: common::validator_signature::validator_ed25519_pubkey_hex(key),
+            pq_pubkey_hex: common::validator_signature::validator_mldsa44_pubkey_hex(key),
+            phase,
+            block_hash,
+            signature_hex,
+            pq_signature_hex,
+        }
+    }
+
+    #[test]
+    fn hybrid_double_votes_become_version_2_evidence_under_the_height_rule() {
+        let key = hybrid_key(7);
+        let mut detector = EquivocationDetector::new();
+        detector.set_hybrid_activation_height(Some(10));
+        let (a, b) = (header(10, 1, 0, "block-a"), header(10, 1, 0, "block-b"));
+        let first = hybrid_vote(&key, "node-1", VotePhase::Commit, &a);
+        assert!(detector.record_vote(first, a.clone()).unwrap().is_none());
+        let evidence = detector
+            .record_vote(
+                hybrid_vote(&key, "node-1", VotePhase::Commit, &b),
+                b.clone(),
+            )
+            .unwrap()
+            .expect("conflicting hybrid COMMITs are evidence");
+        assert_eq!(evidence.version, HYBRID_EVIDENCE_VERSION);
+        assert_eq!(
+            evidence.pq_pubkey_hex,
+            common::validator_signature::validator_mldsa44_pubkey_hex(&key)
+        );
+        assert!(evidence
+            .slash_reason()
+            .starts_with("equivocation:v2:commit:"));
+        evidence.verify().unwrap();
+        evidence.verify_at(Some(10)).unwrap();
+        evidence.verify_at(Some(5)).unwrap();
+        // Hybrid evidence below the activation height is refused.
+        assert!(evidence.verify_at(Some(11)).is_err());
+        assert!(evidence.verify_at(None).is_err());
+
+        // Portable: a JSON round trip still verifies and imports.
+        let decoded: EquivocationEvidence =
+            serde_json::from_str(&serde_json::to_string(&evidence).unwrap()).unwrap();
+        decoded.verify_at(Some(10)).unwrap();
+        let mut other = EquivocationDetector::new();
+        other.set_hybrid_activation_height(Some(10));
+        assert!(other.import_evidence(decoded).unwrap());
+        let mut classical_rules = EquivocationDetector::new();
+        assert!(classical_rules.import_evidence(evidence.clone()).is_err());
+
+        // Every hybrid field is bound.
+        type Mutation = fn(&mut EquivocationEvidence);
+        let mutations: [(&str, Mutation); 4] = [
+            ("the accused ML-DSA-44 key", |e| {
+                e.pq_pubkey_hex =
+                    common::validator_signature::validator_mldsa44_pubkey_hex(&hybrid_key(8));
+            }),
+            ("a stripped ML-DSA-44 half", |e| {
+                e.vote_a.pq_signature_hex = None
+            }),
+            ("the version", |e| e.version = EVIDENCE_VERSION),
+            ("a missing accused key", |e| e.pq_pubkey_hex = None),
+        ];
+        for (name, mutate) in mutations {
+            let mut broken = evidence.clone();
+            mutate(&mut broken);
+            assert!(broken.verify().is_err(), "tampering with {name} must fail");
+        }
+    }
+
+    #[test]
+    fn a_vote_in_the_wrong_scheme_for_its_height_is_refused() {
+        let classical = key(7);
+        let hybrid = hybrid_key(7);
+        let mut detector = EquivocationDetector::new();
+        detector.set_hybrid_activation_height(Some(10));
+
+        // A classical vote at a hybrid height, or a hybrid vote below it.
+        let at_h = header(10, 1, 0, "at-h");
+        assert!(detector
+            .record_vote(vote(&classical, "node-1", VotePhase::Commit, &at_h), at_h)
+            .is_err());
+        let below = header(9, 1, 0, "below");
+        assert!(detector
+            .record_vote(
+                hybrid_vote(&hybrid, "node-1", VotePhase::Commit, &below),
+                below
+            )
+            .is_err());
+        assert_eq!(detector.tracked_votes(), 0);
+
+        // Classical evidence about a hybrid height is never accepted.
+        let mut classical_rules = EquivocationDetector::new();
+        let (a, b) = (header(12, 1, 0, "a"), header(12, 1, 0, "b"));
+        detect(&mut classical_rules, &classical, VotePhase::Commit, &a);
+        let forged = detect(&mut classical_rules, &classical, VotePhase::Commit, &b)
+            .expect("classical evidence under classical rules");
+        forged.verify().unwrap();
+        assert!(forged.verify_at(Some(10)).is_err());
+        assert!(detector.import_evidence(forged).is_err());
+
+        // A hybrid and a classical vote cannot form evidence.
+        let mixed = EquivocationEvidence::new(
+            (vote(&classical, "node-1", VotePhase::Commit, &a), a.clone()),
+            (
+                hybrid_vote(&hybrid, "node-1", VotePhase::Commit, &b),
+                b.clone(),
+            ),
+        );
+        assert!(mixed.is_err());
+    }
+
+    #[test]
+    fn classical_evidence_keeps_its_version_1_bytes() {
+        let key = key(7);
+        let mut detector = EquivocationDetector::new();
+        let (a, b) = (header(10, 1, 0, "block-a"), header(10, 1, 0, "block-b"));
+        detect(&mut detector, &key, VotePhase::Prepare, &a);
+        let evidence = detect(&mut detector, &key, VotePhase::Prepare, &b).unwrap();
+        assert_eq!(evidence.version, EVIDENCE_VERSION);
+        let value = serde_json::to_value(&evidence).unwrap();
+        assert!(value.get("pq_pubkey_hex").is_none());
+        assert!(value["vote_a"].get("pq_signature_hex").is_none());
+        assert!(value["vote_a"].get("pq_pubkey_hex").is_none());
+        evidence.verify_at(None).unwrap();
+        evidence.verify_at(Some(11)).unwrap();
     }
 
     fn detect(
