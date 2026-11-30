@@ -80,9 +80,17 @@ function run(cmd, args, { cwd = desktopDir, env = {}, capture = false, shell = f
   return capture ? res.stdout.trim() : "";
 }
 
+function cmdQuote(arg) {
+  if (/^[\w.:\\\/=@+-]+$/.test(arg)) return arg;
+  if (arg.includes('"')) throw new Error(`refusing to pass an argument containing a quote: ${arg}`);
+  return `"${arg}"`;
+}
+
 function npm(args, env = {}) {
+  if (process.platform !== "win32") return run("npm", args, { env });
   // npm is a .cmd shim on Windows, which Node only starts through a shell.
-  return run("npm", args, { shell: process.platform === "win32", env });
+  // Pass one quoted command line rather than an argument list with shell: true.
+  return run(["npm", ...args.map(cmdQuote)].join(" "), [], { shell: true, env });
 }
 
 function sha256(path) {
