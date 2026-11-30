@@ -40,6 +40,7 @@ mod stake;
 mod supply_chain;
 mod testnet;
 mod update;
+mod validator_concentration;
 mod validator_onboarding;
 mod validator_ops;
 mod verify;
@@ -658,6 +659,23 @@ enum ValidatorCommands {
         config: Option<std::path::PathBuf>,
 
         /// Emit machine-readable ValidatorDoctorReportV1 JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure validator concentration against a placement file (R-01).
+    ///
+    /// Exit codes: 0 = no host reaches ceil(n/3); 1 = a host or operator can
+    /// halt the chain; 2 = a host or operator can finalize alone.
+    Concentration {
+        /// Public or validator node HTTP URL (defaults to CREG_NODE_URL or the public API).
+        #[arg(long, value_name = "URL")]
+        node_url: Option<String>,
+
+        /// Placement JSON: {"validator-1": {"host": "operator-pc", "operator": "maintainer"}, ...}
+        #[arg(long, value_name = "PATH")]
+        placement: std::path::PathBuf,
+
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -1411,6 +1429,22 @@ async fn run(cli: Cli) -> Result<()> {
                         json || global_json,
                     )
                     .await?;
+                }
+                ValidatorCommands::Concentration {
+                    node_url,
+                    placement,
+                    json,
+                } => {
+                    let effective_url = node_url.or(cli.node_url);
+                    let exit_code = validator_concentration::run(
+                        effective_url.as_deref(),
+                        &placement,
+                        json || global_json,
+                    )
+                    .await?;
+                    if exit_code != 0 {
+                        std::process::exit(exit_code);
+                    }
                 }
             }
         }
