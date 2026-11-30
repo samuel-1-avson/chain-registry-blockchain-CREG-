@@ -112,6 +112,19 @@ fn find_anvil_binary() -> PathBuf {
     PathBuf::from("anvil")
 }
 
+/// True when a runnable `anvil` exists: either the bundled Windows build or one on `PATH`.
+/// The gate container ships neither, so the rehearsal skips there instead of panicking.
+fn anvil_available() -> bool {
+    let bin = find_anvil_binary();
+    if bin.is_absolute() {
+        return bin.is_file();
+    }
+    let exe_name = if cfg!(windows) { "anvil.exe" } else { "anvil" };
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(exe_name).is_file()))
+        .unwrap_or(false)
+}
+
 async fn spawn_anvil() -> AnvilGuard {
     let bin = find_anvil_binary();
     let port = free_loopback_port();
@@ -468,6 +481,13 @@ async fn query_admission_status(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn end_to_end_automatic_validator_admission_rehearsal() {
+    if !anvil_available() {
+        eprintln!(
+            "skipping admission rehearsal: anvil not found (install Foundry or add \
+             testnet/.tools/foundry/anvil)"
+        );
+        return;
+    }
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info,node::consensus_admission=info,consensus::pbft=info")
         .try_init();

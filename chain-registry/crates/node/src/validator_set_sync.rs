@@ -1805,6 +1805,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        feature = "phase-c-real-fleet",
+        ignore = "production builds refresh the runtime set from certified history after reconciliation; this test asserts the legacy reconciliation path (AUD-03)"
+    )]
     async fn reconcile_authoritative_view_replaces_bootstrap_membership() {
         let bootstrap = common::ValidatorSet::new(vec![validator(
             "node-1",
