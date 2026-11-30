@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
-use futures_util::future::join_all;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::admission::{fetch_admission_view, AdmissionTarget, R7AdmissionView};
@@ -39,8 +41,6 @@ pub struct R7RuntimeStatus {
     pub observed_at_unix_ms: i64,
     pub health: Option<R7NodeHealth>,
     pub health_error: Option<String>,
-    pub certified_identity: Option<R7CertifiedIdentity>,
-    pub admission: Option<R7AdmissionView>,
 }
 
 /// One R7 container from the Docker inventory.
@@ -136,11 +136,40 @@ pub async fn r7_container_names() -> Result<Vec<String>> {
         .collect())
 }
 
+/// Loopback port mappings are stable while a container runs, so they are
+/// cached instead of launching `docker port` for every node on every tick
+/// (audit finding 10). A failed health check evicts the entry.
+fn port_cache() -> &'static std::sync::Mutex<HashMap<String, (Instant, u16)>> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, (Instant, u16)>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+const PORT_CACHE_TTL: Duration = Duration::from_secs(300);
+/// At most this many validators are probed at once.
+const R7_PROBE_CONCURRENCY: usize = 4;
+
+fn forget_port(name: &str) {
+    if let Ok(mut cache) = port_cache().lock() {
+        cache.remove(name);
+    }
+}
+
 async fn r7_http_port(name: &str) -> Option<u16> {
+    if let Ok(cache) = port_cache().lock() {
+        if let Some((at, port)) = cache.get(name) {
+            if at.elapsed() < PORT_CACHE_TTL {
+                return Some(*port);
+            }
+        }
+    }
     let output = docker_status_output(&["port", name, "8080/tcp"])
         .await
         .ok()?;
-    r7_loopback_port(&output.stdout)
+    let port = r7_loopback_port(&output.stdout)?;
+    if let Ok(mut cache) = port_cache().lock() {
+        cache.insert(name.to_string(), (Instant::now(), port));
+    }
+    Some(port)
 }
 
 /// The admission target for one validator, plus any disagreement between the
@@ -170,61 +199,133 @@ fn admission_target(
     (target, conflicts)
 }
 
-pub async fn get_r7_runtime_status() -> Result<Vec<R7RuntimeStatus>> {
+/// Owned copy of an inventory row, so probes can run as independent futures.
+#[derive(Clone)]
+struct OwnedContainer {
+    name: String,
+    node_id: String,
+    state: String,
+    label_pubkey: Option<String>,
+}
+
+async fn r7_inventory_owned() -> Result<Vec<OwnedContainer>> {
     let stdout = r7_container_inventory().await?;
-    let mut runtimes = join_all(stdout.lines().filter_map(parse_r7_container).map(
-        |container| async move {
-            let R7Container {
-                name,
-                node_id,
-                state,
-                label_pubkey,
-            } = container;
-            let mut local_port = None;
-            let mut health = None;
-            let mut health_error = None;
-            if state == "running" {
-                local_port = r7_http_port(name).await;
-                match local_port {
-                    Some(port) => match fetch_r7_health(port, &node_id, R7_CHAIN_ID).await {
-                        Ok(ok) => health = Some(ok),
-                        Err(err) => health_error = Some(format!("{err:#}")),
-                    },
-                    None => {
-                        health_error = Some("no loopback port is published for 8080/tcp".into())
-                    }
-                }
-            }
-            let observed_at_unix_ms = now_unix_ms();
-            let http_url = local_port.map(|port| format!("http://127.0.0.1:{port}"));
-            let (admission, certified_identity) =
-                match (local_port, health.is_some(), http_url.as_deref()) {
-                    (Some(port), true, Some(base)) => {
-                        let certified = fetch_r7_certified_identity(port, &node_id).await;
-                        let (target, conflicts) =
-                            admission_target(&node_id, label_pubkey.as_deref(), certified.as_ref());
-                        let view = fetch_admission_view(target, Some(base), conflicts).await;
-                        (Some(view), certified)
-                    }
-                    _ => (None, None),
-                };
+    Ok(stdout
+        .lines()
+        .filter_map(parse_r7_container)
+        .map(|c| OwnedContainer {
+            name: c.name.to_string(),
+            node_id: c.node_id,
+            state: c.state.to_string(),
+            label_pubkey: c.label_pubkey,
+        })
+        .collect())
+}
+
+/// Port plus verified health for one running container.
+async fn probe_health(container: &OwnedContainer) -> (Option<u16>, Result<R7NodeHealth, String>) {
+    let Some(port) = r7_http_port(&container.name).await else {
+        return (
+            None,
+            Err("no loopback port is published for 8080/tcp".to_string()),
+        );
+    };
+    match fetch_r7_health(port, &container.node_id, R7_CHAIN_ID).await {
+        Ok(health) => (Some(port), Ok(health)),
+        Err(err) => {
+            forget_port(&container.name);
+            (Some(port), Err(format!("{err:#}")))
+        }
+    }
+}
+
+/// Fast local health for every R7 container. Admission is fetched separately
+/// (see [`get_r7_admission`]) so slow remote queries never delay this view.
+pub async fn get_r7_runtime_status() -> Result<Vec<R7RuntimeStatus>> {
+    let containers = r7_inventory_owned().await?;
+    let mut runtimes: Vec<R7RuntimeStatus> = futures_util::stream::iter(containers)
+        .map(|container| async move {
+            let (port, health) = if container.state == "running" {
+                let (port, health) = probe_health(&container).await;
+                (port, Some(health))
+            } else {
+                (None, None)
+            };
+            let (health, health_error) = match health {
+                Some(Ok(h)) => (Some(h), None),
+                Some(Err(e)) => (None, Some(e)),
+                None => (None, None),
+            };
             R7RuntimeStatus {
-                container_name: name.to_owned(),
-                node_id,
-                container_state: state.to_owned(),
-                label_pubkey,
-                http_url,
-                observed_at_unix_ms,
+                container_name: container.name,
+                node_id: container.node_id,
+                container_state: container.state,
+                label_pubkey: container.label_pubkey,
+                http_url: port.map(|p| format!("http://127.0.0.1:{p}")),
+                observed_at_unix_ms: now_unix_ms(),
                 health,
                 health_error,
-                certified_identity,
-                admission,
             }
-        },
-    ))
-    .await;
+        })
+        .buffer_unordered(R7_PROBE_CONCURRENCY)
+        .collect()
+        .await;
     runtimes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
     Ok(runtimes)
+}
+
+/// Admission and certified identity for one running, verified validator.
+#[derive(Debug, Serialize)]
+pub struct R7AdmissionRow {
+    pub container_name: String,
+    pub node_id: String,
+    pub certified_identity: Option<R7CertifiedIdentity>,
+    pub admission: Option<R7AdmissionView>,
+    pub error: Option<String>,
+    pub observed_at_unix_ms: i64,
+}
+
+/// Admission for every running R7 validator, on its own (slower) cadence.
+/// Each node's identity is verified again before it is queried, so a row is
+/// always about the validator it names.
+pub async fn get_r7_admission() -> Result<Vec<R7AdmissionRow>> {
+    let containers = r7_inventory_owned().await?;
+    let mut rows: Vec<R7AdmissionRow> =
+        futures_util::stream::iter(containers.into_iter().filter(|c| c.state == "running"))
+            .map(|container| async move {
+                let (port, health) = probe_health(&container).await;
+                let mut row = R7AdmissionRow {
+                    container_name: container.name.clone(),
+                    node_id: container.node_id.clone(),
+                    certified_identity: None,
+                    admission: None,
+                    error: None,
+                    observed_at_unix_ms: now_unix_ms(),
+                };
+                match (port, health) {
+                    (Some(port), Ok(_)) => {
+                        let certified = fetch_r7_certified_identity(port, &container.node_id).await;
+                        let (target, conflicts) = admission_target(
+                            &container.node_id,
+                            container.label_pubkey.as_deref(),
+                            certified.as_ref(),
+                        );
+                        let base = format!("http://127.0.0.1:{port}");
+                        row.admission =
+                            Some(fetch_admission_view(target, Some(&base), conflicts).await);
+                        row.certified_identity = certified;
+                    }
+                    (_, Err(err)) => row.error = Some(format!("validator not verified: {err}")),
+                    (None, Ok(_)) => row.error = Some("no loopback port".to_string()),
+                }
+                row.observed_at_unix_ms = now_unix_ms();
+                row
+            })
+            .buffer_unordered(R7_PROBE_CONCURRENCY)
+            .collect()
+            .await;
+    rows.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+    Ok(rows)
 }
 
 pub fn find_repo_root() -> Option<PathBuf> {

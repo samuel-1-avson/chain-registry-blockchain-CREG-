@@ -4,11 +4,12 @@ import {
   isTauriRuntime,
   type DesktopDoctorReport,
   type EnvironmentInfo,
+  type R7AdmissionRow,
   type R7RuntimeStatus,
   type RuntimeMode,
   type RuntimeStatus,
-  type SseEnvelopeV2,
 } from "./api/tauri";
+import { applyEvent, applyStatus, initialSseView, stateLabel, type SseView } from "./model/sseModel.ts";
 import { ZonesView } from "./views/ZonesView";
 import { AiConfigView } from "./views/AiConfigView";
 import { LogsStreamView, type LogTarget } from "./views/LogsStreamView";
@@ -21,6 +22,8 @@ import { initialAiEditor, isDirty, type AiEditorState } from "./model/aiEditor.t
 type TabId = "zones" | "ai" | "logs" | "evidence" | "settings";
 
 const PUBLIC_R7_URL = "https://api.testnet.cregnet.dev";
+const HEALTH_POLL_MS = 15_000;
+const ADMISSION_POLL_MS = 60_000;
 const NODE_URL_SETTING = "creg.node-http-url";
 
 function savedNodeUrl(): string {
@@ -75,8 +78,10 @@ export function App() {
   const r7CheckInFlight = useRef(false);
   const [doctor, setDoctor] = useState<DesktopDoctorReport | null>(null);
   const [overview, setOverview] = useState<string | null>(null);
-  const [events, setEvents] = useState<SseEnvelopeV2[]>([]);
-  const [sseState, setSseState] = useState("idle");
+  const [sseView, setSseView] = useState<SseView>(initialSseView);
+  const [admissionRows, setAdmissionRows] = useState<Record<string, R7AdmissionRow>>({});
+  const [admissionError, setAdmissionError] = useState<string | null>(null);
+  const admissionInFlight = useRef(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [onboardingStatus, setOnboardingStatus] = useState<string | null>(null);
   const [envError, setEnvError] = useState<string | null>(null);
@@ -102,9 +107,36 @@ export function App() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void refreshR7();
-    const timer = window.setInterval(refreshR7, 15000);
+    const timer = window.setInterval(refreshR7, HEALTH_POLL_MS);
     return () => window.clearInterval(timer);
   }, [refreshR7]);
+
+  // Admission queries the public observer too, so it runs on a slower cadence
+  // and never delays the local health view (audit finding 10).
+  const refreshAdmission = useCallback(async () => {
+    if (!isTauriRuntime() || admissionInFlight.current) return;
+    admissionInFlight.current = true;
+    try {
+      const rows = await desktopApi.getR7Admission();
+      setAdmissionRows((prev) => {
+        const next = { ...prev };
+        for (const row of rows) next[row.container_name] = row;
+        return next;
+      });
+      setAdmissionError(null);
+    } catch (error) {
+      setAdmissionError(String(error));
+    } finally {
+      admissionInFlight.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void refreshAdmission();
+    const timer = window.setInterval(refreshAdmission, ADMISSION_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [refreshAdmission]);
 
   // Advance displayed ages without refetching.
   useEffect(() => {
@@ -127,11 +159,14 @@ export function App() {
       .catch((err) => setEnvError(String(err)));
 
     const unlistenPromises = [
-      desktopApi.onSseEvent((ev) => {
-        setEvents((prev) => [ev, ...prev].slice(0, 250));
-      }),
-      desktopApi.onSseState(setSseState),
+      desktopApi.onSseEvent((payload) => setSseView((v) => applyEvent(v, payload))),
+      desktopApi.onSseState((status) => setSseView((v) => applyStatus(v, status))),
     ];
+    // Pick up a connection that outlived a WebView reload.
+    desktopApi
+      .getSseStatus()
+      .then((status) => setSseView((v) => applyStatus(v, status)))
+      .catch(() => {});
     return () => {
       Promise.all(unlistenPromises).then((fns) => fns.forEach((fn) => fn()));
     };
@@ -235,13 +270,18 @@ export function App() {
               R7 nodes <strong className={runningR7.length > 0 ? "text-ok" : "text-warn"}>{r7Label}</strong>
             </span>
             <span>
-              SSE: <strong>{sseState}</strong>
+              SSE: <strong>{stateLabel(sseView.status)}</strong>
             </span>
             {busy && <span className="pill">{busy}</span>}
           </div>
-          <button type="button" className="btn" disabled={!isTauriRuntime()} onClick={refreshR7}>
-            Refresh R7 status
-          </button>
+          <div className="toolbar">
+            <button type="button" className="btn" disabled={!isTauriRuntime()} onClick={refreshR7}>
+              Refresh health
+            </button>
+            <button type="button" className="btn" disabled={!isTauriRuntime()} onClick={refreshAdmission}>
+              Refresh admission
+            </button>
+          </div>
         </header>
 
         <main className="main">
@@ -264,7 +304,9 @@ export function App() {
                   </div>
                 )}
                 {onboardingStatus && <p role="status">{onboardingStatus}</p>}
+                {admissionError && <div className="alert alert-warn">Admission refresh failed: {admissionError}</div>}
                 {runningR7.length > 0 && (
+                  <div className="table-wrap">
                   <table className="table">
                     <thead>
                       <tr>
@@ -279,6 +321,8 @@ export function App() {
                     </thead>
                     <tbody>
                       {runningR7.map((node) => {
+                        const adm = admissionRows[node.container_name];
+                        const certified = adm?.certified_identity ?? null;
                         return (
                           <tr key={node.container_name}>
                             <td className="mono">{node.node_id}<div className="small muted">{node.http_url}</div></td>
@@ -294,16 +338,17 @@ export function App() {
                             <td>{node.health?.sepolia_sync_state ?? "—"}</td>
                             <td>
                               <AdmissionCell
-                                view={node.admission}
-                                certifiedIdentity={Boolean(node.certified_identity)}
+                                view={adm?.admission ?? null}
+                                certifiedIdentity={Boolean(certified)}
                                 nowMs={nowMs}
                               />
+                              {adm?.error && <div className="small text-warn">{adm.error}</div>}
                             </td>
                             <td>
-                              {node.certified_identity && <details className="small">
+                              {certified && <details className="small">
                                 <summary>Certified identity</summary>
-                                <div>Wallet <code className="r7-identity-value">{node.certified_identity.evm_address}</code></div>
-                                <div>Public key <code className="r7-identity-value">{node.certified_identity.ed25519_pubkey}</code></div>
+                                <div>Wallet <code className="r7-identity-value">{certified.evm_address}</code></div>
+                                <div>Public key <code className="r7-identity-value">{certified.ed25519_pubkey}</code></div>
                               </details>}
                               <div className="toolbar">
                                 <button type="button" className="btn"
@@ -322,6 +367,7 @@ export function App() {
                       })}
                     </tbody>
                   </table>
+                  </div>
                 )}
                 {inactiveR7.length > 0 && (
                   <details>
@@ -375,8 +421,7 @@ export function App() {
               logTargets={logTargets}
               logTarget={logTarget}
               setLogTarget={setLogTarget}
-              events={events}
-              sseState={sseState}
+              sseView={sseView}
               sseUrl={sseUrl}
               setSseUrl={setSseUrl}
             />

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { desktopApi, type LogSnapshot, type SseEnvelopeV2 } from "../api/tauri";
+import { desktopApi, type LogSnapshot } from "../api/tauri";
 import { UntrustedText } from "../components/UntrustedText";
 import { LatestOnly } from "../model/runtimeTarget.ts";
 import { formatAge } from "../model/admission.ts";
+import { isActive, stateLabel, type SseView } from "../model/sseModel.ts";
 
 export type LogTarget =
   | { kind: "runtime"; id: string; label: string }
@@ -18,19 +19,19 @@ export function LogsStreamView({
   logTargets,
   logTarget,
   setLogTarget,
-  events,
-  sseState,
+  sseView,
   sseUrl,
   setSseUrl,
 }: {
   logTargets: LogTarget[];
   logTarget: LogTarget | null;
   setLogTarget: (t: LogTarget | null) => void;
-  events: SseEnvelopeV2[];
-  sseState: string;
+  sseView: SseView;
   sseUrl: string;
   setSseUrl: (u: string) => void;
 }) {
+  const sse = sseView.status;
+  const events = sseView.events;
   const [tab, setTab] = useState<"logs" | "sse">("logs");
   const [snapshot, setSnapshot] = useState<LogSnapshot | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -72,16 +73,15 @@ export function LogsStreamView({
     return () => window.clearInterval(timer);
   }, [tab, autoRefresh, key]);
 
+  const [sseError, setSseError] = useState<string | null>(null);
   const toggleStream = async () => {
-    setErrorMsg(null);
+    setSseError(null);
     try {
-      if (sseState === "live" || sseState === "connecting") {
-        await desktopApi.stopSseStream();
-      } else {
-        await desktopApi.startSseStream(sseUrl);
-      }
+      // Status updates arrive as events; the returned status is the same.
+      if (isActive(sse)) await desktopApi.stopSseStream();
+      else await desktopApi.startSseStream(sseUrl);
     } catch (err) {
-      setErrorMsg(String(err));
+      setSseError(String(err));
     }
   };
 
@@ -184,20 +184,35 @@ export function LogsStreamView({
               value={sseUrl}
               onChange={(e) => setSseUrl(e.target.value)}
             />
-            <span className={`pill ${sseState === "live" ? "pill-ok" : "pill-warn"}`} role="status">
-              {sseState}
+            <span
+              className={`pill ${sse.state === "live" ? "pill-ok" : sse.state === "failed" ? "pill-err" : "pill-warn"}`}
+              role="status"
+            >
+              {stateLabel(sse)}
             </span>
             <button type="button" className="btn btn-primary" onClick={toggleStream}>
-              {sseState === "live" || sseState === "connecting" ? "Disconnect" : "Connect SSE"}
+              {isActive(sse) ? "Disconnect" : "Connect SSE"}
             </button>
           </div>
-          {errorMsg && <div className="alert alert-err">{errorMsg}</div>}
-          <div className="event-list">
+          {sse.endpoint && sse.endpoint !== sseUrl.trim().replace(/\/+$/, "") && isActive(sse) && (
+            <div className="alert alert-warn small">
+              Connected to <code className="mono">{sse.endpoint}</code>; reconnect to use the edited URL.
+            </div>
+          )}
+          {sse.message && sse.state !== "live" && <div className="alert alert-warn small">{sse.message}</div>}
+          {sseError && <div className="alert alert-err">{sseError}</div>}
+          <div className="meta-strip small muted">
+            <span>Received {sse.events_received}</span>
+            <span>Replays dropped {sse.duplicates_dropped}</span>
+            {sse.last_event_id && <span>Last event <code className="mono">{sse.last_event_id}</code></span>}
+            {sseView.eventsEndpoint && <span>Events from <code className="mono">{sseView.eventsEndpoint}</code></span>}
+          </div>
+          <div className="event-list" aria-live="polite">
             {events.length === 0 ? (
               <p className="muted">No SSE v2 events received yet.</p>
             ) : (
-              events.map((ev) => (
-                <div key={`${ev.id}-${ev.kind}`} className="event-row">
+              events.map(({ key, envelope: ev }) => (
+                <div key={key} className="event-row">
                   <span className="pill">{ev.kind}</span>
                   <span className="mono small">#{ev.id}</span>
                   {ev.canonical && <UntrustedText value={ev.canonical} maxGraphemes={96} />}

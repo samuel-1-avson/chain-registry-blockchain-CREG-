@@ -177,12 +177,43 @@ export type R7RuntimeStatus = {
     peer_count: number;
     sepolia_sync_state: string;
   } | null;
-  certified_identity: {
-    node_id: string;
-    evm_address: string;
-    ed25519_pubkey: string;
-  } | null;
+};
+
+export type R7CertifiedIdentity = {
+  node_id: string;
+  evm_address: string;
+  ed25519_pubkey: string;
+};
+
+/** Admission for one running validator, fetched on its own cadence. */
+export type R7AdmissionRow = {
+  container_name: string;
+  node_id: string;
+  certified_identity: R7CertifiedIdentity | null;
   admission: R7AdmissionView | null;
+  error: string | null;
+  observed_at_unix_ms: number;
+};
+
+export type SseState = "idle" | "connecting" | "connected" | "live" | "retrying" | "failed";
+
+export type SseStatus = {
+  state: SseState;
+  endpoint: string | null;
+  generation: number;
+  attempt: number;
+  retry_in_ms: number | null;
+  message: string | null;
+  last_event_id: string | null;
+  events_received: number;
+  duplicates_dropped: number;
+};
+
+export type SseEventPayload = {
+  endpoint: string;
+  generation: number;
+  key: string;
+  envelope: SseEnvelopeV2;
 };
 
 export type ZoneCapabilitiesV1 =
@@ -445,6 +476,7 @@ export const desktopApi = {
   openValidatorOnboarding: (containerName?: string) =>
     invoke<void>("open_validator_onboarding", { containerName }),
   getR7RuntimeStatus: () => invoke<R7RuntimeStatus[]>("get_r7_runtime_status"),
+  getR7Admission: () => invoke<R7AdmissionRow[]>("get_r7_admission"),
   resolveRuntimeTarget: (args: {
     mode: RuntimeMode;
     composeFile?: string;
@@ -512,10 +544,11 @@ export const desktopApi = {
       canonical,
     }),
   startSseStream: (streamUrl: string) =>
-    invoke<void>("start_sse_stream", { streamUrl }),
-  stopSseStream: () => invoke<void>("stop_sse_stream"),
-  onSseEvent: (cb: (env: SseEnvelopeV2) => void): Promise<UnlistenFn> =>
-    listen<SseEnvelopeV2>("creg://sse-event", (e) => cb(e.payload)),
-  onSseState: (cb: (state: string) => void): Promise<UnlistenFn> =>
-    listen<string>("creg://sse-state", (e) => cb(e.payload)),
+    invoke<SseStatus>("start_sse_stream", { streamUrl }),
+  stopSseStream: () => invoke<SseStatus>("stop_sse_stream"),
+  getSseStatus: () => invoke<SseStatus>("get_sse_status"),
+  onSseEvent: (cb: (event: SseEventPayload) => void): Promise<UnlistenFn> =>
+    listen<SseEventPayload>("creg://sse-event", (e) => cb(e.payload)),
+  onSseState: (cb: (status: SseStatus) => void): Promise<UnlistenFn> =>
+    listen<SseStatus>("creg://sse-state", (e) => cb(e.payload)),
 };

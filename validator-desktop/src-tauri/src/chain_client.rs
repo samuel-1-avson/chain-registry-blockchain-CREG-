@@ -1,23 +1,11 @@
 use crate::http::{configured_client, json_capped, loopback_client, now_unix_ms};
 use anyhow::{bail, Context, Result};
-use futures_util::StreamExt;
 use registry_view::index::{
     CommitteeDiversityV1, IndexEvidenceHistoryV1, QuarantineQueueEntryV1, QuarantineQueueV1,
 };
-use registry_view::{PackageViewV4, QuarantineListV1, SseEnvelopeV2, WitnessBundleV1};
+use registry_view::{PackageViewV4, QuarantineListV1, WitnessBundleV1};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use std::time::Duration;
-use tauri::{AppHandle, Emitter};
-use tokio::sync::Mutex;
-
-const MAX_SSE_FRAME_BYTES: usize = 256 * 1024;
-
-#[derive(Clone, Default)]
-pub struct SseStreamHandle {
-    pub task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeOverview {
@@ -538,94 +526,6 @@ pub async fn fetch_package_evidence(
     })
 }
 
-pub fn parse_sse_v2_frame(raw_frame: &str) -> Option<(Option<String>, SseEnvelopeV2)> {
-    let mut id: Option<String> = None;
-    let mut data_lines = Vec::new();
-    for line in raw_frame.lines() {
-        if let Some(rest) = line.strip_prefix("id:") {
-            id = Some(rest.trim().to_string());
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.trim_start());
-        }
-    }
-    if data_lines.is_empty() {
-        return None;
-    }
-    let joined = data_lines.join("\n");
-    let envelope = serde_json::from_str::<SseEnvelopeV2>(&joined).ok()?;
-    Some((id.or_else(|| Some(envelope.id.clone())), envelope))
-}
-
-pub async fn start_sse_stream(
-    app: AppHandle,
-    handle: &SseStreamHandle,
-    stream_url: &str,
-) -> Result<()> {
-    let base_stream = validate_http_url(stream_url)?;
-    stop_sse_stream(handle).await;
-
-    let task = tokio::spawn(async move {
-        let client = match reqwest::Client::builder().build() {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let mut last_event_id: Option<String> = None;
-        let mut backoff_secs = 1u64;
-
-        loop {
-            let _ = app.emit("creg://sse-state", "connecting");
-            let mut req = client.get(&base_stream);
-            if let Some(id) = &last_event_id {
-                req = req.header("Last-Event-ID", id);
-            }
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    backoff_secs = 1;
-                    let _ = app.emit("creg://sse-state", "live");
-                    let mut stream = resp.bytes_stream();
-                    let mut buf = String::new();
-                    while let Some(chunk) = stream.next().await {
-                        let Ok(bytes) = chunk else {
-                            break;
-                        };
-                        if buf.len() + bytes.len() > MAX_SSE_FRAME_BYTES {
-                            let _ = app.emit("creg://sse-state", "error");
-                            break;
-                        }
-                        buf.push_str(&String::from_utf8_lossy(&bytes).replace("\r\n", "\n"));
-                        while let Some(pos) = buf.find("\n\n") {
-                            let frame = buf[..pos].to_string();
-                            buf.drain(..pos + 2);
-                            if let Some((eid, env)) = parse_sse_v2_frame(&frame) {
-                                if let Some(id) = eid {
-                                    last_event_id = Some(id);
-                                }
-                                let _ = app.emit("creg://sse-event", env);
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    let _ = app.emit("creg://sse-state", "error");
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-            backoff_secs = (backoff_secs * 2).min(30);
-        }
-    });
-
-    let mut guard = handle.task.lock().await;
-    *guard = Some(task);
-    Ok(())
-}
-
-pub async fn stop_sse_stream(handle: &SseStreamHandle) {
-    let mut guard = handle.task.lock().await;
-    if let Some(prev) = guard.take() {
-        prev.abort();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,14 +552,6 @@ mod tests {
         assert!(validate_http_url("http://127.0.0.1:8090/?x=/v1/other").is_err());
         assert!(validate_http_url("http://127.0.0.1:8090/#frag").is_err());
         assert!(validate_http_url("https://user:pass@api.testnet.cregnet.dev").is_err());
-    }
-
-    #[test]
-    fn parse_sse_v2_frame_extracts_id_and_envelope() {
-        let frame = "id: 12.0\nevent: package_quarantined\ndata: {\"id\":\"12.0\",\"kind\":\"package_quarantined\",\"height\":12,\"tx_index\":0,\"canonical\":\"npm:evil@1.0.0\",\"data\":{\"reason\":\"hold\"}}";
-        let (id, env) = parse_sse_v2_frame(frame).expect("valid frame");
-        assert_eq!(id.as_deref(), Some("12.0"));
-        assert_eq!(env.height, 12);
     }
 
     #[test]

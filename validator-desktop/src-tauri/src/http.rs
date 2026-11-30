@@ -29,6 +29,20 @@ pub fn loopback_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| build(Duration::from_secs(4), true))
 }
 
+/// Loopback client for long-lived streams: no total timeout (the SSE idle
+/// watchdog bounds it instead), still no proxy and no redirects.
+pub fn loopback_client_streaming() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 /// Client for the public R7 observer.
 pub fn public_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();

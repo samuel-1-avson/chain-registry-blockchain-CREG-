@@ -4,15 +4,18 @@ pub mod command;
 pub mod http;
 pub mod lifecycle;
 pub mod runtime;
+pub mod sse;
 pub mod zones;
 
 use ai_config::AiConfigCheckReportV1;
-use chain_client::{NodeOverview, PackageEvidenceBundle, QuarantineQueueView, SseStreamHandle};
+use chain_client::{NodeOverview, PackageEvidenceBundle, QuarantineQueueView};
 use lifecycle::{LogSnapshot, RuntimeMode, RuntimeStatus, RuntimeTarget, SharedLifecycle};
 use registry_view::index::CommitteeDiversityV1;
-use runtime::{EnvironmentInfo, R7RuntimeStatus};
+use runtime::{EnvironmentInfo, R7AdmissionRow, R7RuntimeStatus};
+use sse::{SseManager, SseStatus};
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use zone_ipc::ProviderProbeReportV1;
 use zones::{AgentConfigRevision, AiConfigDocument, DesktopDoctorReport};
 
@@ -245,21 +248,42 @@ async fn fetch_package_evidence(
         .map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
-async fn start_sse_stream(
-    app: AppHandle,
-    sse: State<'_, SseStreamHandle>,
-    stream_url: String,
-) -> Result<(), String> {
-    chain_client::start_sse_stream(app, &sse, &stream_url)
-        .await
-        .map_err(|e| format!("{e:#}"))
+/// Publishes SSE status and events to the main window.
+struct WindowSseSink(AppHandle);
+
+impl sse::SseSink for WindowSseSink {
+    fn status(&self, status: &SseStatus) {
+        let _ = self.0.emit("creg://sse-state", status);
+    }
+    fn event(&self, event: &sse::SseEventPayload) {
+        let _ = self.0.emit("creg://sse-event", event);
+    }
 }
 
 #[tauri::command]
-async fn stop_sse_stream(sse: State<'_, SseStreamHandle>) -> Result<(), String> {
-    chain_client::stop_sse_stream(&sse).await;
-    Ok(())
+async fn start_sse_stream(
+    app: AppHandle,
+    sse: State<'_, SseManager>,
+    stream_url: String,
+) -> Result<SseStatus, String> {
+    let url = chain_client::validate_http_url(&stream_url).map_err(err_text)?;
+    Ok(sse.start(Arc::new(WindowSseSink(app)), url))
+}
+
+#[tauri::command]
+fn stop_sse_stream(app: AppHandle, sse: State<'_, SseManager>) -> SseStatus {
+    sse.stop(&WindowSseSink(app))
+}
+
+#[tauri::command]
+fn get_sse_status(sse: State<'_, SseManager>) -> SseStatus {
+    sse.status()
+}
+
+/// Admission for every running R7 validator, polled on its own cadence.
+#[tauri::command]
+async fn get_r7_admission() -> Result<Vec<R7AdmissionRow>, String> {
+    runtime::get_r7_admission().await.map_err(err_text)
 }
 
 fn build_main_window(
@@ -281,7 +305,7 @@ fn build_main_window(
 
 pub fn run() {
     let runtime_state: SharedLifecycle = SharedLifecycle::default();
-    let sse_handle = SseStreamHandle::default();
+    let sse_handle = SseManager::default();
     let result = tauri::Builder::default()
         .setup(|app| {
             let window = match build_main_window(app, None) {
@@ -348,6 +372,8 @@ pub fn run() {
             fetch_package_evidence,
             start_sse_stream,
             stop_sse_stream,
+            get_sse_status,
+            get_r7_admission,
         ])
         .run(tauri::generate_context!());
     if let Err(err) = result {
