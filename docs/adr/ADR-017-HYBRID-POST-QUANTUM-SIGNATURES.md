@@ -470,7 +470,9 @@ This fixes the transition race found while testing 5a (section 10.8), for admiss
     - lifecycle hybrid halves are shape-checked, one ML-DSA-44 key cannot serve both controllers, and a swapped successor key fails;
     - the sunset field's spec rules;
     - the readiness report's counts.
-  - Node: RevokeV2 follows the policy on both sides of `H` and `S`, and a revoker that chain state binds to a key must sign hybrid with that key, even when it revokes as the owner.
+  - Node:
+    - RevokeV2 follows the policy on both sides of `H` and `S`, and a revoker that chain state binds to a key must sign hybrid with that key, even when it revokes as the owner.
+    - `PublishAuthorizedV1` follows the policy on both sides of `H` and `S`. The first hybrid publish of a controller, a delegate or a pre-CR-07 first claimant binds its key, both in the block's effects and for later transactions in the same block; an Ed25519-only publish binds nothing. A bound signer's Ed25519-only or other-key publish fails, a controller's binding does not bind its delegate, and an existing binding is not rewritten (added 2026-11-30).
   - CLI:
     - a hybrid key file signs hybrid and verifies, while an Ed25519 keyset keeps its old message and fields;
     - a hybrid key outside v4 is refused;
