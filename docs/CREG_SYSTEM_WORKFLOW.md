@@ -124,7 +124,7 @@ On the public alpha, **verified** means the queried node's chain store has accep
 chain-registry/                    # Root repository
 ├── README.md                      # Project overview
 ├── docs/                          # Public documentation
-│   ├── WHITEPAPER.md              # Technical whitepaper v0.4.0-public-testnet
+│   ├── WHITEPAPER.md              # Technical whitepaper v0.5.0-public-testnet (2026-11-30)
 │   ├── PUBLIC_TESTNET_QUICKSTART.md
 │   ├── archive/                     # Superseded scope/status docs
 │   └── CREG_SYSTEM_WORKFLOW.md    # This document
