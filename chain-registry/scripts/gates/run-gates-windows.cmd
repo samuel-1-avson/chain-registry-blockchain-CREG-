@@ -42,9 +42,13 @@ call npm.cmd test
 call :mark desktop-npm-test %errorlevel%
 cd /d "%REPO_ROOT%\validator-desktop\src-tauri"
 set "CARGO_TARGET_DIR=%USERPROFILE%\.cargo-targets\creg-desktop"
-cargo fmt --check
+set "CARGO_INCREMENTAL=0"
+set "CARGO_PROFILE_DEV_DEBUG=0"
+set "CARGO_PROFILE_TEST_DEBUG=0"
+set "CARGO_BUILD_JOBS=4"
+cargo fmt --check > "%LOG_DIR%\desktop-fmt.log" 2>&1
 call :mark desktop-rust-fmt %errorlevel%
-cargo test --offline --all-targets
+cargo test --offline --all-targets > "%LOG_DIR%\desktop-test.log" 2>&1
 call :mark desktop-rust-test %errorlevel%
 cd /d "%REPO_ROOT%\chain-registry"
 set "FORGE=forge"
