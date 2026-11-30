@@ -22,13 +22,48 @@ fn fixtures_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testnet/malicious-fixtures")
 }
 
+fn append_tree(
+    archive: &mut Builder<&mut GzEncoder<Vec<u8>>>,
+    prefix: &str,
+    dir: &Path,
+) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+        let metadata = entry.metadata()?;
+        if metadata.is_dir() {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_mtime(0);
+            header.set_cksum();
+            archive.append_data(&mut header, format!("{name}/"), std::io::empty())?;
+            append_tree(archive, &name, &path)?;
+        } else {
+            let data = fs::read(&path)?;
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_mtime(0);
+            header.set_cksum();
+            archive.append_data(&mut header, &name, data.as_slice())?;
+        }
+    }
+    Ok(())
+}
+
 fn tar_package(package_dir: &Path) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     {
         let mut archive = Builder::new(&mut encoder);
-        archive
-            .append_dir_all("package", package_dir)
-            .expect("tar package dir");
+        // Build headers explicitly: `append_dir_all` lets the tar crate infer the
+        // entry type from the filesystem, and filesystems that report zero blocks
+        // (Docker Desktop's bind mounts, some CI caches) yield GNUSparse headers,
+        // which the unpacker correctly rejects as ST-ARCHIVE-LINK.
+        append_tree(&mut archive, "package", package_dir).expect("append package tree");
         archive.finish().expect("finish tar");
     }
     encoder.finish().expect("finish gzip")
@@ -79,6 +114,11 @@ async fn malicious_fixture_suite_static_analysis() {
             .unwrap_or_else(|e| panic!("{} static analysis failed: {e}", meta.id));
 
         let finding_ids: Vec<String> = result.findings.iter().map(|f| f.id.clone()).collect();
+        let finding_details: Vec<&str> = result
+            .findings
+            .iter()
+            .map(|f| f.description.as_str())
+            .collect();
 
         let matched = meta
             .expected_findings
@@ -87,8 +127,8 @@ async fn malicious_fixture_suite_static_analysis() {
 
         assert!(
             matched,
-            "{} ({}) expected one of {:?}, got findings {:?}",
-            meta.id, meta.category, meta.expected_findings, finding_ids
+            "{} ({}) expected one of {:?}, got findings {:?} ({:?})",
+            meta.id, meta.category, meta.expected_findings, finding_ids, finding_details
         );
     }
 }

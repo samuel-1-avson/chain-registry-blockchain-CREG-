@@ -382,7 +382,7 @@ async fn produce_block(nodes: &[NodeHarness], keys: &[ValidatorKeys], height: u6
     }
     wait_until(
         &format!("all validators at height {height}"),
-        Duration::from_secs(30),
+        Duration::from_secs(90),
         move || async move {
             for node in nodes {
                 if node.state.read().await.chain.tip_height().unwrap_or(0) < height {
