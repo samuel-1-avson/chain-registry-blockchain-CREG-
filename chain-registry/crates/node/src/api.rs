@@ -808,6 +808,22 @@ fn build_provenance() -> serde_json::Value {
 
 // ─── Handlers ────────────────────────────────────────────────────────────────
 
+/// `/v1/health` is public; scrub URLs, query strings and long hex runs from the
+/// two fields that carry L1 or sandbox error text (WP-3.4 / AUD-13).
+fn redact_health_detail(
+    mut validator_set_sync: crate::state::ValidatorSetSyncStatus,
+    mut sandbox: validator::sandbox::SandboxStatus,
+) -> (
+    crate::state::ValidatorSetSyncStatus,
+    validator::sandbox::SandboxStatus,
+) {
+    if let Some(error) = validator_set_sync.last_error.as_mut() {
+        *error = crate::redact::redact_error_text(error);
+    }
+    sandbox.note = crate::redact::redact_error_text(&sandbox.note);
+    (validator_set_sync, sandbox)
+}
+
 async fn health(
     State(state): State<SharedState>,
     health_rx: Option<
@@ -816,14 +832,16 @@ async fn health(
 ) -> impl IntoResponse {
     if let Some(axum::extract::Extension(rx)) = health_rx {
         let snap = rx.borrow().clone();
+        let (validator_set_sync, sandbox) =
+            redact_health_detail(snap.validator_set_sync, snap.sandbox);
         return Json(serde_json::json!({
             "status":  "ok",
             "node_id": snap.node_id,
             "is_validator": snap.is_validator,
             "version": snap.version,
             "build": build_provenance(),
-            "validator_set_sync": snap.validator_set_sync,
-            "sandbox": snap.sandbox,
+            "validator_set_sync": validator_set_sync,
+            "sandbox": sandbox,
             "sync": {
                 "lag_blocks": snap.sync_lag_blocks,
                 "max_peer_tip": snap.sync_max_peer_tip,
@@ -849,6 +867,7 @@ async fn health(
             sandbox = peer_sandbox;
         }
     }
+    let (validator_set_sync, sandbox) = redact_health_detail(validator_set_sync, sandbox);
     Json(serde_json::json!({
         "status":  "ok",
         "node_id": node_id,

@@ -38,6 +38,7 @@ pub mod pq_compact;
 pub mod public_v4;
 pub mod publisher_index;
 pub mod rate_limit;
+pub mod redact;
 pub mod revocation_gossip;
 pub mod rpc_failover;
 pub mod state;
