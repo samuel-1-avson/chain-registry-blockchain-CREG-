@@ -865,18 +865,17 @@ async fn main() -> Result<()> {
         if config.admission_auto_activate {
             match membership {
                 Ok(()) => {
-                    let activation_height =
-                        validator_set_history::load_checked(&config.data_dir)?
-                            .into_iter()
-                            .filter_map(|entry| entry.certificate)
-                            .find(|cert| {
-                                cert.validators.validators.iter().any(|validator| {
-                                    validator.id == config.node_id
-                                        && validator.pubkey == validator_pubkey
-                                        && common::validator_status_is_active(&validator.status)
-                                })
+                    let activation_height = validator_set_history::load_checked(&config.data_dir)?
+                        .into_iter()
+                        .filter_map(|entry| entry.certificate)
+                        .find(|cert| {
+                            cert.validators.validators.iter().any(|validator| {
+                                validator.id == config.node_id
+                                    && validator.pubkey == validator_pubkey
+                                    && common::validator_status_is_active(&validator.status)
                             })
-                            .map(|cert| cert.effective_from_height);
+                        })
+                        .map(|cert| cert.effective_from_height);
                     chain.initialize_pbft_safety_journal_at_height(
                         &genesis.hash(),
                         &config.node_id,
@@ -1258,9 +1257,7 @@ async fn main() -> Result<()> {
                 };
                 if let Some((tip_height, tip_hash)) = tip {
                     if let Some(snapshot) = validator_set_history::pending_next_height_transition(
-                        &data_dir,
-                        tip_height,
-                        &tip_hash,
+                        &data_dir, tip_height, &tip_hash,
                     ) {
                         validator_registry_gossip::broadcast_validator_set_transition(snapshot)
                             .await;

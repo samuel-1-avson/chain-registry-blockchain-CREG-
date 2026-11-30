@@ -595,7 +595,11 @@ async fn import_transition_history_through(
     // one serialization interval with canonical writers.
     let imported = {
         let state_guard = state.read().await;
-        import_transition_history_through_locked(&state_guard, transitions, requested_effective_height)?
+        import_transition_history_through_locked(
+            &state_guard,
+            transitions,
+            requested_effective_height,
+        )?
     };
     if imported > 0 {
         {

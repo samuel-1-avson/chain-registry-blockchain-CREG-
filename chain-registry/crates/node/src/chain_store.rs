@@ -5338,9 +5338,13 @@ mod tests {
             pbft_signatures: vec![],
         };
 
-        store.insert_block(&blk).expect("insert block with view-change cert");
+        store
+            .insert_block(&blk)
+            .expect("insert block with view-change cert");
         // Idempotent replay of the exact stored block (and with an empty cert) must succeed.
-        store.insert_block(&blk).expect("idempotent insert must succeed");
+        store
+            .insert_block(&blk)
+            .expect("idempotent insert must succeed");
         blk.header.view_change_certificate.clear();
         store
             .insert_block(&blk)

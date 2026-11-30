@@ -116,7 +116,13 @@ async fn spawn_anvil() -> AnvilGuard {
     let bin = find_anvil_binary();
     let port = free_loopback_port();
     let child = Command::new(&bin)
-        .args(["--port", &port.to_string(), "--chain-id", "31337", "--silent"])
+        .args([
+            "--port",
+            &port.to_string(),
+            "--chain-id",
+            "31337",
+            "--silent",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -199,9 +205,7 @@ async fn deploy_contract(rpc_url: &str, deployer_key: &str, init_code: Vec<u8>) 
         .await
         .expect("deploy receipt");
     assert!(receipt.status(), "contract deployment reverted");
-    receipt
-        .contract_address
-        .expect("deployed contract address")
+    receipt.contract_address.expect("deployed contract address")
 }
 
 fn signed_publish_tx(name: &str, signers: &[(&str, &SigningKey)]) -> Transaction {
@@ -559,9 +563,18 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
         assert_eq!(gov_provider.get_balance(*addr).await.unwrap(), U256::ZERO);
     }
     assert!(gov_provider.get_balance(addrs[0]).await.unwrap() > U256::ZERO);
-    assert_eq!(gov_staking.activeValidatorCount().call().await.unwrap()._0, U256::from(4u64));
-    assert_eq!(gov_staking.validatorSetEpoch().call().await.unwrap()._0, U256::from(4u64));
-    assert_eq!(gov_staking.validators(addrs[4]).call().await.unwrap().state, 1u8);
+    assert_eq!(
+        gov_staking.activeValidatorCount().call().await.unwrap()._0,
+        U256::from(4u64)
+    );
+    assert_eq!(
+        gov_staking.validatorSetEpoch().call().await.unwrap()._0,
+        U256::from(4u64)
+    );
+    assert_eq!(
+        gov_staking.validators(addrs[4]).call().await.unwrap().state,
+        1u8
+    );
 
     // 2. Build bootstrap 4-validator set and spawn 4 validators + 1 fresh observer
     let seeds = [11u8, 12, 13, 14, 15];
@@ -615,7 +628,11 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
     // Form connected P2P mesh
     let v1_addr: libp2p::Multiaddr = validators[0].p2p_multiaddr.parse().unwrap();
     let v2_addr: libp2p::Multiaddr = validators[1].p2p_multiaddr.parse().unwrap();
-    for node in validators.iter().skip(1).chain(std::iter::once(&applicant_node)) {
+    for node in validators
+        .iter()
+        .skip(1)
+        .chain(std::iter::once(&applicant_node))
+    {
         node.p2p_handle
             .sender
             .send(P2PCommand::Dial {
@@ -624,7 +641,11 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
             .await
             .unwrap();
     }
-    for node in validators.iter().skip(2).chain(std::iter::once(&applicant_node)) {
+    for node in validators
+        .iter()
+        .skip(2)
+        .chain(std::iter::once(&applicant_node))
+    {
         node.p2p_handle
             .sender
             .send(P2PCommand::Dial {
@@ -760,8 +781,14 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
         .store
         .set_admission_signer_override(Some(Some(validators[1].evm_key_hex.clone())))
         .await;
-    validators[2].store.set_admission_signer_override(Some(None)).await;
-    validators[3].store.set_admission_signer_override(Some(None)).await;
+    validators[2]
+        .store
+        .set_admission_signer_override(Some(None))
+        .await;
+    validators[3]
+        .store
+        .set_admission_signer_override(Some(None))
+        .await;
 
     for v in &mut validators {
         v.admission_task = Some(tokio::spawn(consensus_admission::run_with_interval(
@@ -780,7 +807,8 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
 
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let status = query_admission_status(&http_client, &validators[0].http_url, addrs[4]).await;
+            let status =
+                query_admission_status(&http_client, &validators[0].http_url, addrs[4]).await;
             if status["applicants"]
                 .as_array()
                 .and_then(|a| a.first())
@@ -801,11 +829,17 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
     assert_eq!(app_2of4["l1_approvals_required"], 3);
     assert_eq!(app_2of4["l1_tx_status"], "not_submitted");
     assert_eq!(app_2of4["stage"], "collecting_approvals");
-    assert_eq!(gov_staking.validators(addrs[4]).call().await.unwrap().state, 1u8);
+    assert_eq!(
+        gov_staking.validators(addrs[4]).call().await.unwrap().state,
+        1u8
+    );
     assert!(!applicant_node.state.read().await.config.is_validator);
 
     let v3_status = query_admission_status(&http_client, &validators[2].http_url, addrs[4]).await;
-    assert_eq!(v3_status["local_node"]["admission_signer_configured"], false);
+    assert_eq!(
+        v3_status["local_node"]["admission_signer_configured"],
+        false
+    );
     assert!(
         !v3_status["applicants"][0]["missing_signer_setup"]
             .as_array()
@@ -816,10 +850,8 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
 
     // 6. Phase B: Interrupt v2's admission worker and reload durable store from disk
     validators[1].admission_task.take().unwrap().abort();
-    let v2_reloaded = AttestationStore::for_chain_in_dir(
-        Some(31337),
-        Some(validators[1].data_dir.clone()),
-    );
+    let v2_reloaded =
+        AttestationStore::for_chain_in_dir(Some(31337), Some(validators[1].data_dir.clone()));
     v2_reloaded.set_finality_lag_override(Some(0)).await;
     v2_reloaded
         .set_admission_signer_override(Some(Some(validators[1].evm_key_hex.clone())))
@@ -880,8 +912,14 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
     .expect("approveByConsensus confirms on Anvil");
     let d_l1_confirm = t_quorum.elapsed();
     let t_l1_done = Instant::now();
-    assert_eq!(gov_staking.validatorSetEpoch().call().await.unwrap()._0, U256::from(5u64));
-    assert_eq!(gov_staking.activeValidatorCount().call().await.unwrap()._0, U256::from(5u64));
+    assert_eq!(
+        gov_staking.validatorSetEpoch().call().await.unwrap()._0,
+        U256::from(5u64)
+    );
+    assert_eq!(
+        gov_staking.activeValidatorCount().call().await.unwrap()._0,
+        U256::from(5u64)
+    );
     assert_eq!(
         gov_provider.get_balance(addrs[2]).await.unwrap(),
         U256::ZERO,
@@ -932,11 +970,23 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
     let d_voting_activation = t_l1_done.elapsed();
     let t_activated = Instant::now();
     assert!(act_height >= 2);
-    assert!(applicant_node.state.read().await.chain.pbft_safety_journal().is_ok());
+    assert!(applicant_node
+        .state
+        .read()
+        .await
+        .chain
+        .pbft_safety_journal()
+        .is_ok());
 
     // Disconnect one non-leader bootstrap validator among v2..v4 so 4-of-5 PBFT quorum
     // strictly requires applicant-5's commit signature to finalize subsequent blocks.
-    let pre_stop_tip = applicant_node.state.read().await.chain.tip_height().unwrap();
+    let pre_stop_tip = applicant_node
+        .state
+        .read()
+        .await
+        .chain
+        .tip_height()
+        .unwrap();
     let pre_stop_hash = validators[0].state.read().await.chain.tip_hash().unwrap();
     let rank0_id = {
         let s = validators[0].state.read().await;
@@ -995,8 +1045,13 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
                         .iter()
                         .find(|sig| sig.validator_id == applicant_node.node_id)
                     {
-                        verify_pbft_phase_signature("commit", &blk.hash(), &sig.pubkey, &sig.signature)
-                            .expect("applicant-5 commit signature verifies");
+                        verify_pbft_phase_signature(
+                            "commit",
+                            &blk.hash(),
+                            &sig.pubkey,
+                            &sig.signature,
+                        )
+                        .expect("applicant-5 commit signature verifies");
                         return h;
                     }
                 }
@@ -1009,17 +1064,18 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
     let first_vote_h = match vote_wait {
         Ok(h) => h,
         Err(elapsed) => {
-            for (idx, n) in validators
+            for (_, n) in validators
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| *idx != stop_idx)
                 .map(|(_, v)| ((), v))
                 .chain(std::iter::once(((), &applicant_node)))
             {
-                let _ = idx;
                 let s = n.state.read().await;
                 let tip = s.chain.tip_height().unwrap_or(0);
-                let live_round = s.pbft_engine.non_terminal_round_at_height(tip.saturating_add(1));
+                let live_round = s
+                    .pbft_engine
+                    .non_terminal_round_at_height(tip.saturating_add(1));
                 eprintln!(
                     "VOTE_DIAG node={} tip={} is_val={} peers={} live_round={:?}",
                     n.node_id,
@@ -1029,7 +1085,9 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
                     live_round
                 );
             }
-            panic!("post-activation block finalizes with applicant-5's commit signature: {elapsed:?}");
+            panic!(
+                "post-activation block finalizes with applicant-5's commit signature: {elapsed:?}"
+            );
         }
     };
     let d_first_vote = t_activated.elapsed();

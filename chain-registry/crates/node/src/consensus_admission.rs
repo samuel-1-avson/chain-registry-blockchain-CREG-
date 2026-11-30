@@ -11,12 +11,7 @@
 //
 // There is no privileged approver. No single key can admit or block anyone.
 
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use alloy::{
     network::EthereumWallet,
@@ -291,16 +286,18 @@ impl StageTimings {
             (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
             _ => None,
         };
-        self.voting_activation_ms =
-            match (self.l1_confirmed_at_ms, self.transition_certified_at_ms) {
-                (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
-                _ => None,
-            };
-        self.first_finalized_vote_ms =
-            match (self.transition_certified_at_ms, self.first_vote_observed_at_ms) {
-                (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
-                _ => None,
-            };
+        self.voting_activation_ms = match (self.l1_confirmed_at_ms, self.transition_certified_at_ms)
+        {
+            (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
+            _ => None,
+        };
+        self.first_finalized_vote_ms = match (
+            self.transition_certified_at_ms,
+            self.first_vote_observed_at_ms,
+        ) {
+            (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
+            _ => None,
+        };
     }
 }
 
@@ -322,10 +319,6 @@ struct CachedL1Snapshot {
     active_validators: u64,
     required_l1_approvals: u64,
     validator_set_epoch: Option<u64>,
-    rule_set_version: Option<u64>,
-    latest_l1_block: Option<u64>,
-    min_stake_wei: Option<U256>,
-    application_timeout_secs: Option<u64>,
     rpc_error: Option<String>,
     applicants: HashMap<String, CachedL1Applicant>,
 }
@@ -334,12 +327,9 @@ struct CachedL1Snapshot {
 struct CachedL1Applicant {
     staking_state_code: u8,
     staking_state: String,
-    stake_wei: U256,
     stake_creg: u64,
     applied_at: u64,
-    ejected_at: u64,
     expires_at: Option<u64>,
-    nonce_used: bool,
     active_l1_signers: Vec<String>,
     head_applicant: Option<String>,
     queue_position: Option<usize>,
@@ -741,23 +731,17 @@ impl AttestationStore {
             record.validator_set_epoch.to_ascii_lowercase()
         );
         let mut g = self.inner.lock().await;
-        let should_replace = match g.tx_records.get(&key) {
-            Some(existing) if existing.status == "confirmed" && record.status != "confirmed" => {
-                false
-            }
-            _ => true,
-        };
+        let should_replace = !matches!(
+            g.tx_records.get(&key),
+            Some(existing) if existing.status == "confirmed" && record.status != "confirmed"
+        );
         if should_replace {
             g.tx_records.insert(key, record);
             self.persist_locked(&g);
         }
     }
 
-    async fn update_timings(
-        &self,
-        applicant: &str,
-        update: impl FnOnce(&mut StageTimings),
-    ) {
+    async fn update_timings(&self, applicant: &str, update: impl FnOnce(&mut StageTimings)) {
         let key = applicant.to_ascii_lowercase();
         let mut g = self.inner.lock().await;
         let entry = g.timings.entry(key).or_default();
@@ -1190,7 +1174,9 @@ async fn load_optional_admission_signer() -> (
         Err(error) => {
             return (
                 None,
-                Some(format!("could not initialize admission key custody: {error}")),
+                Some(format!(
+                    "could not initialize admission key custody: {error}"
+                )),
             );
         }
     };
@@ -1313,7 +1299,9 @@ fn candidate_in_authority(
     for validator in &authority.validators {
         let same_id = validator.id == norm.node_id;
         let same_pk = validator.pubkey.eq_ignore_ascii_case(&norm.ed25519_pubkey);
-        let same_evm = validator.eth_address.eq_ignore_ascii_case(&norm.evm_address);
+        let same_evm = validator
+            .eth_address
+            .eq_ignore_ascii_case(&norm.evm_address);
         if same_id && same_pk && same_evm {
             return Ok(common::validator_status_is_active(&validator.status));
         }
@@ -1560,7 +1548,9 @@ async fn auto_tick(
             if is_validator && local_signer_status.issue.is_none() {
                 local_signer_status.issue = Some(format!("L1 RPC client unavailable: {error}"));
             }
-            store.set_local_signer_status(local_signer_status.clone()).await;
+            store
+                .set_local_signer_status(local_signer_status.clone())
+                .await;
             None
         }
     };
@@ -1572,13 +1562,14 @@ async fn auto_tick(
     let rpc_chain_id = match provider.get_chain_id().await {
         Ok(id) => id,
         Err(error) => {
-            let mut cached = CachedL1Snapshot::default();
-            cached.fetched_at_ms = now_ms();
-            cached.rpc_error = Some(format!("L1 RPC chain_id query failed: {error}"));
+            let cached = CachedL1Snapshot {
+                fetched_at_ms: now_ms(),
+                rpc_error: Some(format!("L1 RPC chain_id query failed: {error}")),
+                ..Default::default()
+            };
             store.set_cached_l1(cached).await;
             if is_validator && local_signer_status.issue.is_none() {
-                local_signer_status.issue =
-                    Some(format!("L1 RPC chain_id query failed: {error}"));
+                local_signer_status.issue = Some(format!("L1 RPC chain_id query failed: {error}"));
             }
             store.set_local_signer_status(local_signer_status).await;
             return Ok(());
@@ -1590,9 +1581,11 @@ async fn auto_tick(
             let msg = format!(
                 "L1 RPC chain ID {rpc_chain_id} does not match signed chain spec L1 chain ID {expected}"
             );
-            let mut cached = CachedL1Snapshot::default();
-            cached.fetched_at_ms = now_ms();
-            cached.rpc_error = Some(msg.clone());
+            let cached = CachedL1Snapshot {
+                fetched_at_ms: now_ms(),
+                rpc_error: Some(msg.clone()),
+                ..Default::default()
+            };
             store.set_cached_l1(cached).await;
             if is_validator {
                 local_signer_status.issue = Some(msg);
@@ -1646,7 +1639,6 @@ async fn auto_tick(
     let signing_epoch = contract.validatorSetEpoch().call().await?._0;
     let signing_epoch_u64: u64 = signing_epoch.try_into().unwrap_or(0);
     let rule_set_version = contract.RULE_SET_VERSION().call().await?._0;
-    let rule_set_version_u64: u64 = rule_set_version.try_into().unwrap_or(1);
     let min_stake = contract.minValidatorStake().call().await?._0;
     let app_timeout = contract.APPLICATION_TIMEOUT().call().await?._0;
     let latest_l1_block = provider.get_block_number().await.ok();
@@ -1658,10 +1650,6 @@ async fn auto_tick(
         active_validators: active_count_u64,
         required_l1_approvals: required_l1,
         validator_set_epoch: Some(signing_epoch_u64),
-        rule_set_version: Some(rule_set_version_u64),
-        latest_l1_block,
-        min_stake_wei: Some(min_stake),
-        application_timeout_secs: Some(app_timeout.try_into().unwrap_or(0)),
         rpc_error: None,
         applicants: HashMap::new(),
     };
@@ -1725,12 +1713,9 @@ async fn auto_tick(
                         CachedL1Applicant {
                             staking_state_code: v.state,
                             staking_state: staking_state_label(v.state).to_string(),
-                            stake_wei: v.stake,
                             stake_creg: wei_to_creg_u64(v.stake),
                             applied_at: v.appliedAt.try_into().unwrap_or(0),
-                            ejected_at: v.ejectedAt.try_into().unwrap_or(0),
                             expires_at: None,
-                            nonce_used: true,
                             active_l1_signers: Vec::new(),
                             head_applicant: None,
                             queue_position: None,
@@ -1759,7 +1744,9 @@ async fn auto_tick(
                 cached_l1.applicants.insert(
                     key.clone(),
                     CachedL1Applicant {
-                        l1_issue: Some(format!("Failed reading applicant L1 staking state: {error}")),
+                        l1_issue: Some(format!(
+                            "Failed reading applicant L1 staking state: {error}"
+                        )),
                         ..Default::default()
                     },
                 );
@@ -1768,7 +1755,6 @@ async fn auto_tick(
         };
 
         let applied_at: u64 = v.appliedAt.try_into().unwrap_or(0);
-        let ejected_at: u64 = v.ejectedAt.try_into().unwrap_or(0);
         let expires_at = (v.state == 1u8 && applied_at > 0)
             .then(|| applied_at.saturating_add(app_timeout.try_into().unwrap_or(0)));
         let nonce_used = if v.state == 1u8 {
@@ -1864,9 +1850,11 @@ async fn auto_tick(
                     wei_to_creg_u64(min_stake)
                 ));
             } else if v.ejectedAt > U256::ZERO && v.appliedAt <= v.ejectedAt {
-                l1_issue = Some("Applicant is still inside post-slash restake cooldown".to_string());
+                l1_issue =
+                    Some("Applicant is still inside post-slash restake cooldown".to_string());
             } else if now_secs >= v.appliedAt + app_timeout {
-                l1_issue = Some("Pending Sepolia application expired after the 7-day window".to_string());
+                l1_issue =
+                    Some("Pending Sepolia application expired after the 7-day window".to_string());
                 store.drop_applicant(&applicant_key).await;
             } else if nonce_used {
                 l1_issue = Some("Application nonce was already consumed on Sepolia".to_string());
@@ -1896,12 +1884,9 @@ async fn auto_tick(
             CachedL1Applicant {
                 staking_state_code: v.state,
                 staking_state: staking_state_label(v.state).to_string(),
-                stake_wei: v.stake,
                 stake_creg: wei_to_creg_u64(v.stake),
                 applied_at,
-                ejected_at,
                 expires_at,
-                nonce_used,
                 active_l1_signers,
                 head_applicant: None,
                 queue_position: None,
@@ -2129,7 +2114,10 @@ async fn auto_tick(
                 }
             }
             funded_signers.sort();
-            let Some(rank) = funded_signers.iter().position(|addr| *addr == admission_addr) else {
+            let Some(rank) = funded_signers
+                .iter()
+                .position(|addr| *addr == admission_addr)
+            else {
                 return Ok(());
             };
             if rank > 0 {
@@ -2377,14 +2365,12 @@ async fn auto_tick(
             .await;
         store.drop_applicant(&head.applicant_key).await;
 
-        let transition_data = serde_json::to_vec(&common::GossipMessage::ValidatorSetTransition {
-            snapshot,
-        })?;
+        let transition_data =
+            serde_json::to_vec(&common::GossipMessage::ValidatorSetTransition { snapshot })?;
         if let Err(error) = p2p
             .sender
             .send(crate::p2p::P2PCommand::Broadcast {
-                topic: crate::validator_registry_gossip::VALIDATOR_SET_TRANSITIONS_TOPIC
-                    .to_owned(),
+                topic: crate::validator_registry_gossip::VALIDATOR_SET_TRANSITIONS_TOPIC.to_owned(),
                 data: transition_data,
             })
             .await
@@ -2897,7 +2883,8 @@ pub async fn accept_gossip(
             &s.validator_set_bootstrap,
         )
         .unwrap_or_else(|_| s.validator_set.clone());
-        let is_active = active_signer(&authority, signer) || active_signer(&s.validator_set, signer);
+        let is_active =
+            active_signer(&authority, signer) || active_signer(&s.validator_set, signer);
         if !is_active
             || !s
                 .validator_registrations
@@ -2950,7 +2937,9 @@ pub(crate) async fn accept_transition_gossip(
                 let reg_ok = s
                     .validator_registrations
                     .get(&applicant_key)
-                    .is_some_and(|r| r.registered_with_node && r.identity.normalized().is_complete());
+                    .is_some_and(|r| {
+                        r.registered_with_node && r.identity.normalized().is_complete()
+                    });
                 (
                     tip_height,
                     tip_hash,
@@ -2972,12 +2961,13 @@ pub(crate) async fn accept_transition_gossip(
                 .validators
                 .iter()
                 .find(|v| {
-                    v.id == signature.validator_id
-                        && common::validator_status_is_active(&v.status)
+                    v.id == signature.validator_id && common::validator_status_is_active(&v.status)
                 })
                 .context("transition approval signer is not an active validator")?;
             anyhow::ensure!(
-                signer.pubkey.eq_ignore_ascii_case(&signature.validator_pubkey),
+                signer
+                    .pubkey
+                    .eq_ignore_ascii_case(&signature.validator_pubkey),
                 "transition approval signer pubkey mismatch"
             );
 
@@ -3194,11 +3184,16 @@ pub async fn build_admission_status_report(
     let mut applicants = Vec::new();
     let mut keys: Vec<String> = registrations.keys().cloned().collect();
     if let Some(authority) = &certified_authority {
-        keys.extend(authority.validators.iter().filter_map(|validator| {
-            (common::validator_status_is_active(&validator.status)
-                && validator.eth_address.parse::<Address>().is_ok())
-            .then(|| validator.eth_address.to_ascii_lowercase())
-        }));
+        keys.extend(
+            authority
+                .validators
+                .iter()
+                .filter(|validator| {
+                    common::validator_status_is_active(&validator.status)
+                        && validator.eth_address.parse::<Address>().is_ok()
+                })
+                .map(|validator| validator.eth_address.to_ascii_lowercase()),
+        );
     }
     keys.sort();
     keys.dedup();
@@ -3397,7 +3392,10 @@ pub async fn build_admission_status_report(
                 "blocked"
             };
             (st.to_string(), issue.clone())
-        } else if l1_info.and_then(|c| c.queue_position).is_some_and(|p| p > 0) {
+        } else if l1_info
+            .and_then(|c| c.queue_position)
+            .is_some_and(|p| p > 0)
+        {
             (
                 "queued".to_string(),
                 format!(
@@ -3472,7 +3470,10 @@ pub async fn build_admission_status_report(
             )
         };
 
-        let timings = timings_map.get(&applicant_addr).cloned().unwrap_or_default();
+        let timings = timings_map
+            .get(&applicant_addr)
+            .cloned()
+            .unwrap_or_default();
         applicants.push(AdmissionProgressView {
             applicant: applicant_addr,
             node_id: identity.node_id,
@@ -3960,9 +3961,14 @@ mod tests {
         };
 
         {
-            let store = AttestationStore::for_chain_in_dir(Some(31337), Some(dir.path().to_path_buf()));
+            let store =
+                AttestationStore::for_chain_in_dir(Some(31337), Some(dir.path().to_path_buf()));
             assert!(store.insert(att.clone()).await);
-            assert!(store.insert_transition_approval(pkey.clone(), tsig.clone()).await);
+            assert!(
+                store
+                    .insert_transition_approval(pkey.clone(), tsig.clone())
+                    .await
+            );
             store
                 .upsert_tx_record(L1TxRecord {
                     applicant: applicant_hex.clone(),
@@ -4003,7 +4009,10 @@ mod tests {
             .expect("confirmed tx record must reload");
         assert_eq!(tx.confirmed_block, Some(99));
         let g = reloaded.inner.lock().await;
-        assert_eq!(g.first_finalized_votes.get(&applicant_hex).copied(), Some(23));
+        assert_eq!(
+            g.first_finalized_votes.get(&applicant_hex).copied(),
+            Some(23)
+        );
         let timings = g.timings.get(&applicant_hex).unwrap();
         assert_eq!(timings.signature_collection_ms, Some(400));
         assert_eq!(timings.l1_confirmation_ms, Some(1500));
@@ -4071,11 +4080,25 @@ mod tests {
             signature: "ff".repeat(64),
             pq_signature: None,
         };
-        assert!(store.insert_transition_approval(stale_key.clone(), sig.clone()).await);
-        assert!(store.insert_transition_approval(next_key.clone(), sig).await);
+        assert!(
+            store
+                .insert_transition_approval(stale_key.clone(), sig.clone())
+                .await
+        );
+        assert!(
+            store
+                .insert_transition_approval(next_key.clone(), sig)
+                .await
+        );
         store.prune_stale_transition_approvals(21).await;
-        assert!(store.snapshot_transition_approvals(&stale_key).await.is_empty());
-        assert_eq!(store.snapshot_transition_approvals(&next_key).await.len(), 1);
+        assert!(store
+            .snapshot_transition_approvals(&stale_key)
+            .await
+            .is_empty());
+        assert_eq!(
+            store.snapshot_transition_approvals(&next_key).await.len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -4101,7 +4124,12 @@ mod tests {
 
         let chain = crate::chain_store::ChainStore::open(dir.path()).unwrap();
         let genesis_hash = chain.tip_hash().unwrap();
-        let genesis_ts = chain.get_block_by_height(0).unwrap().unwrap().header.timestamp;
+        let genesis_ts = chain
+            .get_block_by_height(0)
+            .unwrap()
+            .unwrap()
+            .header
+            .timestamp;
         let block1 = common::Block {
             header: common::BlockHeader {
                 height: 1,
@@ -4127,7 +4155,9 @@ mod tests {
             pending_pool: crate::pending_pool::PendingPool::new(),
             publisher_index: crate::publisher_index::PublisherIndex::new(),
             validator_set_bootstrap: bootstrap.clone(),
-            validator_set_snapshot: Arc::new(crate::state::ArcSwap::from_pointee(bootstrap.clone())),
+            validator_set_snapshot: Arc::new(crate::state::ArcSwap::from_pointee(
+                bootstrap.clone(),
+            )),
             validator_set: bootstrap.clone(),
             package_rounds: HashMap::new(),
             package_committees: HashMap::new(),

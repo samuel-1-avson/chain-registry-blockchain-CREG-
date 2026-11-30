@@ -350,7 +350,6 @@ fn cleanup_stale_invocation_scratch(root: &Path) -> Result<(), AuthorityAdapterE
 
 #[cfg(unix)]
 fn configure_process_containment(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
     command.process_group(0);
 }
 
