@@ -43,7 +43,7 @@ function view(overrides: Partial<R7AdmissionView> = {}): R7AdmissionView {
         chain_id: "r7",
         tip_height: 24,
         finalized_height: 23,
-        outcome: { kind: "applicant", applicant: applicant(), other_matches: 0 },
+        outcome: { kind: "applicant", applicant: applicant(), other_matches: 0, wallet_mismatch: null },
       },
       {
         source: "public_observer",

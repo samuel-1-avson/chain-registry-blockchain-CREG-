@@ -112,7 +112,13 @@ export type ApplicantSnapshot = {
 };
 
 export type ObservationOutcome =
-  | { kind: "applicant"; applicant: ApplicantSnapshot; other_matches: number }
+  | {
+      kind: "applicant";
+      applicant: ApplicantSnapshot;
+      other_matches: number;
+      /** The record carries the validator's key but not its known wallet. */
+      wallet_mismatch: { expected: string; registered: string } | null;
+    }
   | { kind: "no_application" }
   | { kind: "identity_mismatch"; candidates: number }
   | { kind: "ambiguous"; candidates: number }

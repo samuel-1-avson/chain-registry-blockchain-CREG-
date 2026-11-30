@@ -97,10 +97,12 @@ pub enum ObservationOutcome {
         applicant: ApplicantSnapshot,
         /// Other records under the same node ID that were not selected.
         other_matches: usize,
+        /// The record matches the validator's key but not its known wallet.
+        wallet_mismatch: Option<WalletMismatch>,
     },
     /// HTTP 200 with no applicant for this node ID.
     NoApplication,
-    /// Records exist for this node ID, but none carries the expected key/wallet.
+    /// Records exist for this node ID, but none carries the expected key.
     IdentityMismatch {
         candidates: usize,
     },
@@ -121,6 +123,14 @@ pub enum ObservationOutcome {
     NotQueried {
         reason: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WalletMismatch {
+    /// Wallet the node reports for itself in the active set.
+    pub expected: String,
+    /// Wallet on the applicant record.
+    pub registered: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -397,25 +407,56 @@ pub fn observe(
         return (observation, signer_setup);
     }
 
-    let matches_target = |app: &WireApplicant| {
-        target
-            .ed25519_pubkey
-            .as_deref()
-            .is_none_or(|key| app.ed25519_pubkey.eq_ignore_ascii_case(key))
-            && target
-                .wallet
+    // The Ed25519 key is the validator's identity; a record under this node ID
+    // with another key is someone else's. The wallet narrows further when it
+    // matches, and a key match under a different wallet is kept but reported.
+    let by_key: Vec<WireApplicant> = by_node
+        .into_iter()
+        .filter(|app| {
+            target
+                .ed25519_pubkey
                 .as_deref()
-                .is_none_or(|wallet| app.applicant.eq_ignore_ascii_case(wallet))
+                .is_none_or(|key| app.ed25519_pubkey.eq_ignore_ascii_case(key))
+        })
+        .collect();
+    let wallet_matches = |app: &WireApplicant| {
+        target
+            .wallet
+            .as_deref()
+            .is_none_or(|wallet| app.applicant.eq_ignore_ascii_case(wallet))
     };
-    let mut narrowed: Vec<WireApplicant> = by_node.into_iter().filter(matches_target).collect();
+    let (mut narrowed, wallet_fallback) = if by_key.iter().any(wallet_matches) {
+        (
+            by_key
+                .into_iter()
+                .filter(wallet_matches)
+                .collect::<Vec<_>>(),
+            false,
+        )
+    } else {
+        (by_key, true)
+    };
+    let mismatch_of = |app: &WireApplicant| {
+        wallet_fallback
+            .then(|| target.wallet.clone())
+            .flatten()
+            .map(|expected| WalletMismatch {
+                expected,
+                registered: app.applicant.clone(),
+            })
+    };
     observation.outcome = match narrowed.len() {
         0 => ObservationOutcome::IdentityMismatch {
             candidates: by_node_count,
         },
-        1 => ObservationOutcome::Applicant {
-            applicant: narrowed.remove(0).into_snapshot(chain_id),
-            other_matches: by_node_count - 1,
-        },
+        1 => {
+            let app = narrowed.remove(0);
+            ObservationOutcome::Applicant {
+                wallet_mismatch: mismatch_of(&app),
+                applicant: app.into_snapshot(chain_id),
+                other_matches: by_node_count - 1,
+            }
+        }
         candidates => {
             let certified: Vec<usize> = narrowed
                 .iter()
@@ -424,8 +465,10 @@ pub fn observe(
                 .map(|(index, _)| index)
                 .collect();
             if let [index] = certified.as_slice() {
+                let app = narrowed.swap_remove(*index);
                 ObservationOutcome::Applicant {
-                    applicant: narrowed.swap_remove(*index).into_snapshot(chain_id),
+                    wallet_mismatch: mismatch_of(&app),
+                    applicant: app.into_snapshot(chain_id),
                     other_matches: by_node_count - 1,
                 }
             } else {
@@ -449,7 +492,7 @@ fn describe_outcome(observation: &AdmissionObservation) -> String {
         ObservationOutcome::Applicant { .. } => format!("{who} reports an application"),
         ObservationOutcome::NoApplication => format!("{who} reports no application for this node"),
         ObservationOutcome::IdentityMismatch { candidates } => format!(
-            "{who} lists {candidates} record(s) for this node ID under a different key or wallet"
+            "{who} lists {candidates} record(s) for this node ID under a different Ed25519 key"
         ),
         ObservationOutcome::Ambiguous { candidates } => {
             format!("{who} lists {candidates} matching records and none is uniquely certified")
@@ -490,11 +533,29 @@ pub fn reconcile(
             | ObservationOutcome::WrongNetwork { .. } => {
                 conflicts.push(describe_outcome(observation))
             }
-            ObservationOutcome::Applicant { other_matches, .. } if *other_matches > 0 => notes
-                .push(format!(
-                    "{} lists {other_matches} other record(s) under this node ID",
-                    observation.source.label()
-                )),
+            ObservationOutcome::Applicant {
+                other_matches,
+                wallet_mismatch,
+                ..
+            } => {
+                if let Some(m) = wallet_mismatch {
+                    let message = format!(
+                        "the application uses wallet {}, but the node reports wallet {} for itself",
+                        short(&m.registered),
+                        short(&m.expected)
+                    );
+                    // Both sources usually report the same pair; list it once.
+                    if !conflicts.contains(&message) {
+                        conflicts.push(message);
+                    }
+                }
+                if *other_matches > 0 {
+                    notes.push(format!(
+                        "{} lists {other_matches} other record(s) under this node ID",
+                        observation.source.label()
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -942,6 +1003,53 @@ mod tests {
     }
 
     #[test]
+    fn key_match_under_another_wallet_keeps_the_stage_and_flags_the_wallet() {
+        // Shape seen live: the record carries the node's key but a different
+        // wallet from the one the node reports for itself.
+        let node_wallet = "0x5f424b4ec88073fd461eb194833681a31adfa311";
+        let target = AdmissionTarget {
+            wallet: Some(node_wallet.into()),
+            ..target()
+        };
+        let body = report(23, vec![applicant("waiting_l1_finality", KEY, WALLET)]);
+        let observe_as = |source| {
+            observe(
+                source,
+                "http://127.0.0.1:1",
+                1,
+                &target,
+                Ok((200, body.clone())),
+            )
+            .0
+        };
+        let local = observe_as(AdmissionSource::LocalNode);
+        match &local.outcome {
+            ObservationOutcome::Applicant {
+                wallet_mismatch: Some(m),
+                ..
+            } => {
+                assert_eq!(m.registered, WALLET);
+                assert_eq!(m.expected, node_wallet);
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+        let view = reconcile(
+            target.clone(),
+            local,
+            observe_as(AdmissionSource::PublicObserver),
+            None,
+            Vec::new(),
+        );
+        assert_eq!(view.state, AdmissionState::Conflict);
+        assert_eq!(
+            view.conflicts.len(),
+            1,
+            "same pair from both sources is listed once"
+        );
+        assert_eq!(view.selected.unwrap().stage, "waiting_l1_finality");
+    }
+
+    #[test]
     fn several_records_prefer_the_unique_certified_one() {
         let target = AdmissionTarget {
             ed25519_pubkey: None,
@@ -966,9 +1074,11 @@ mod tests {
             ObservationOutcome::Applicant {
                 applicant,
                 other_matches,
+                wallet_mismatch,
             } => {
                 assert_eq!(applicant.key.wallet, WALLET);
                 assert_eq!(other_matches, 1);
+                assert!(wallet_mismatch.is_none());
             }
             other => panic!("unexpected outcome {other:?}"),
         }
