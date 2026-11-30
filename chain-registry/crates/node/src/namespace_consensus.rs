@@ -1340,4 +1340,383 @@ mod tests {
         .unwrap();
         assert!(check(&hybrid, 10, &bound_to(&other_pq)).is_err());
     }
+
+    /// ADR-017 §10.11: a CR-07 publish follows the height policy. The first
+    /// accepted hybrid signature of a controller, delegate or first claimant
+    /// binds its ML-DSA-44 key, for the rest of the block as well as in the
+    /// block's effects, and from then on that signer must sign hybrid with
+    /// that key.
+    #[test]
+    fn authorized_publish_binds_the_first_hybrid_key_and_then_requires_it() {
+        use common::crypto::SigningKey;
+        use common::publisher_signature::sign_publisher_message;
+        use common::validator_signature::{
+            validator_ed25519_pubkey_hex, validator_mldsa44_pubkey_hex,
+        };
+
+        struct Publisher {
+            classical: SigningKey,
+            hybrid: SigningKey,
+            /// The same Ed25519 key with another ML-DSA-44 half.
+            swapped: SigningKey,
+            ed25519: String,
+            pq: String,
+            evm: k256::ecdsa::SigningKey,
+            address: String,
+        }
+        fn publisher(seed: u8) -> Publisher {
+            let hybrid = SigningKey::hybrid_from_seeds(&[seed; 32], &[seed + 1; 32]);
+            let evm = k256::ecdsa::SigningKey::from_slice(&[seed + 2; 32]).unwrap();
+            let point = evm.verifying_key().to_encoded_point(false);
+            let hash = alloy::primitives::keccak256(&point.as_bytes()[1..]);
+            Publisher {
+                classical: SigningKey::from_ed25519_seed(&[seed; 32]),
+                swapped: SigningKey::hybrid_from_seeds(&[seed; 32], &[seed + 3; 32]),
+                ed25519: validator_ed25519_pubkey_hex(&hybrid),
+                pq: validator_mldsa44_pubkey_hex(&hybrid).unwrap(),
+                address: format!("0x{}", hex::encode(&hash.as_slice()[12..])),
+                hybrid,
+                evm,
+            }
+        }
+        fn sign_evm(key: &k256::ecdsa::SigningKey, message: &str) -> String {
+            let mut payload =
+                format!("\x19Ethereum Signed Message:\n{}", message.len()).into_bytes();
+            payload.extend_from_slice(message.as_bytes());
+            let digest = alloy::primitives::keccak256(payload);
+            let (signature, recovery) = key.sign_prehash_recoverable(digest.as_slice()).unwrap();
+            let mut bytes = signature.to_bytes().to_vec();
+            bytes.push(recovery.to_byte() + 27);
+            hex::encode(bytes)
+        }
+
+        let package = common::PackageId::new("npm", "hybrid-publish", "1.0.0");
+        let namespace = common::authoritative_package_namespace(&package).unwrap();
+        let genesis_hash = "2".repeat(64);
+        let staking_contract = "0x1111111111111111111111111111111111111111";
+        let reference_time: i64 = 1_700_000_100;
+
+        // A publish of `package` by `publisher`, signed with `key`: Ed25519
+        // only, or hybrid with the ML-DSA-44 key bound into the message.
+        let authorize = |publisher: &Publisher, key: &SigningKey, nonce: &str| {
+            let record = common::ChainRecord {
+                id: package.clone(),
+                content_hash: "1".repeat(64),
+                ipfs_cid: "bafy-hybrid-publish".into(),
+                publisher_pubkey: publisher.ed25519.clone(),
+                threshold: 1,
+                publisher_pubkeys: vec![publisher.ed25519.clone()],
+                manifest: Some(common::PackageManifest::default()),
+                ..Default::default()
+            };
+            let manifest = serde_json::to_vec(record.manifest.as_ref().unwrap()).unwrap();
+            let mut authorization = PublisherAuthorizationV1 {
+                schema_version: common::PUBLISHER_AUTHORIZATION_SCHEMA_VERSION,
+                chain_id: "creg-testnet-1".into(),
+                genesis_hash: genesis_hash.clone(),
+                staking_contract: staking_contract.into(),
+                publisher_address: publisher.address.clone(),
+                publisher_ed25519_pubkey: publisher.ed25519.clone(),
+                publisher_ed25519_signature: String::new(),
+                publisher_evm_signature: String::new(),
+                nonce: nonce.into(),
+                issued_at: 1_700_000_000,
+                expires_at: 1_700_000_600,
+                source_hash: "3".repeat(64),
+                manifest_hash: common::sha256_hex(&manifest),
+                ipfs_cid: record.ipfs_cid.clone(),
+                shielded: false,
+                key_bundle_sha256: String::new(),
+                pgp_signature_sha256: String::new(),
+                pgp_public_key_sha256: String::new(),
+                ownership_claim: namespace.trim_end_matches('@').into(),
+                threshold: 1,
+                publisher_pubkeys: record.publisher_pubkeys.clone(),
+                signatures: Vec::new(),
+                publisher_pq_pubkeys: validator_mldsa44_pubkey_hex(key).into_iter().collect(),
+                pq_signatures: Vec::new(),
+                ownership_proof: None,
+                authority_certificate: None,
+            };
+            let message = authorization.signing_message(&record.id, &record.content_hash);
+            let (ed25519, mldsa44) = sign_publisher_message(key, &message);
+            authorization.signatures = vec![ed25519];
+            authorization.pq_signatures = mldsa44.into_iter().collect();
+            authorization.publisher_evm_signature = sign_evm(&publisher.evm, &message);
+            (record, authorization)
+        };
+
+        // One block's view: the namespace's controller, an optional
+        // delegation, and the nonces and effects so far.
+        struct Overlay {
+            controllers: BTreeMap<String, Option<NamespaceControllerState>>,
+            nonces: HashSet<String>,
+            effects: NamespaceBlockEffects,
+        }
+        let fresh = |controller: Option<NamespaceControllerState>,
+                     delegation: Option<NamespaceDelegationState>| {
+            let mut effects = NamespaceBlockEffects::default();
+            if let Some(delegation) = delegation {
+                effects.delegations.insert(
+                    delegation_key(&namespace, &delegation.delegate_ed25519_pubkey),
+                    delegation,
+                );
+            }
+            Overlay {
+                controllers: BTreeMap::from([(namespace.clone(), controller)]),
+                nonces: HashSet::new(),
+                effects,
+            }
+        };
+        let controller_of = |publisher: &Publisher, pq: Option<&str>| {
+            let mut state = NamespaceControllerState::legacy(&namespace, &publisher.ed25519);
+            state.root_evm_address = publisher.address.clone();
+            state.authoritative = true;
+            state.root_pq_pubkey = pq.map(str::to_owned);
+            Some(state)
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chain = ChainStore::open(dir.path()).expect("open chain");
+        let publish = |overlay: &mut Overlay,
+                       config: &NamespaceConsensusConfig,
+                       height: u64,
+                       (record, authorization): &(
+            common::ChainRecord,
+            PublisherAuthorizationV1,
+        )| {
+            let mut block = common::Block::genesis();
+            block.header.height = height;
+            validate_authorized_publish(
+                &chain,
+                &block,
+                config,
+                record,
+                authorization,
+                reference_time,
+                &mut overlay.controllers,
+                &mut overlay.nonces,
+                &mut overlay.effects,
+            )
+            .map_err(|error| format!("{error:#}"))
+        };
+
+        // CR-07 is active from 5, hybrid signatures from H = 10, and
+        // Ed25519-only publisher signatures are refused from S = 20.
+        let config = NamespaceConsensusConfig {
+            chain_id: "creg-testnet-1".into(),
+            genesis_hash: genesis_hash.clone(),
+            staking_contract: staking_contract.into(),
+            activation_height: Some(5),
+            vote_v4_activation_height: Some(10),
+            publisher_ed25519_sunset_height: Some(20),
+            ..NamespaceConsensusConfig::default()
+        };
+
+        // The namespace controller.
+        let owner = publisher(51);
+        let classical = authorize(&owner, &owner.classical, "n1");
+        let hybrid = authorize(&owner, &owner.hybrid, "n1");
+        let swapped = authorize(&owner, &owner.swapped, "n1");
+        assert!(classical.1.pq_signatures.is_empty());
+        assert_eq!(hybrid.1.pq_signatures.len(), 1);
+        assert_ne!(
+            classical
+                .1
+                .signing_message(&package, &classical.0.content_hash),
+            hybrid.1.signing_message(&package, &hybrid.0.content_hash),
+            "a hybrid signer's key is bound into the message"
+        );
+
+        // Below H: Ed25519 only.
+        publish(
+            &mut fresh(controller_of(&owner, None), None),
+            &config,
+            9,
+            &classical,
+        )
+        .unwrap();
+        let error = publish(
+            &mut fresh(controller_of(&owner, None), None),
+            &config,
+            9,
+            &hybrid,
+        )
+        .unwrap_err();
+        assert!(error.contains("multisig threshold"), "{error}");
+
+        // From H an unbound controller may sign either way. An Ed25519-only
+        // signature binds nothing; the first hybrid one binds its key.
+        let mut block = fresh(controller_of(&owner, None), None);
+        publish(&mut block, &config, 10, &classical).unwrap();
+        assert!(block.effects.controllers.is_empty());
+        let mut block = fresh(controller_of(&owner, None), None);
+        publish(&mut block, &config, 10, &hybrid).unwrap();
+        let bound = &block.effects.controllers[&namespace];
+        assert_eq!(bound.root_pq_pubkey.as_deref(), Some(owner.pq.as_str()));
+        assert_eq!(bound.updated_at_height, 10);
+        // The binding holds for the rest of the block.
+        let error = publish(
+            &mut block,
+            &config,
+            10,
+            &authorize(&owner, &owner.classical, "n2"),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("namespace controller signature") && error.contains("must sign hybrid"),
+            "{error}"
+        );
+        let error = publish(
+            &mut block,
+            &config,
+            10,
+            &authorize(&owner, &owner.swapped, "n3"),
+        )
+        .unwrap_err();
+        assert!(error.contains("not the one bound"), "{error}");
+        publish(
+            &mut block,
+            &config,
+            10,
+            &authorize(&owner, &owner.hybrid, "n4"),
+        )
+        .unwrap();
+
+        // A controller that chain state already binds signs hybrid with its
+        // key, and the binding is not rewritten.
+        let mut block = fresh(controller_of(&owner, Some(owner.pq.as_str())), None);
+        publish(&mut block, &config, 12, &hybrid).unwrap();
+        assert!(block.effects.controllers.is_empty());
+        let error = publish(
+            &mut fresh(controller_of(&owner, Some(owner.pq.as_str())), None),
+            &config,
+            12,
+            &classical,
+        )
+        .unwrap_err();
+        assert!(error.contains("must sign hybrid"), "{error}");
+        let error = publish(
+            &mut fresh(controller_of(&owner, Some(owner.pq.as_str())), None),
+            &config,
+            12,
+            &swapped,
+        )
+        .unwrap_err();
+        assert!(error.contains("not the one bound"), "{error}");
+
+        // From S: hybrid only. A controller without a key can still bind one.
+        let error = publish(
+            &mut fresh(controller_of(&owner, None), None),
+            &config,
+            20,
+            &classical,
+        )
+        .unwrap_err();
+        assert!(error.contains("multisig threshold"), "{error}");
+        let mut block = fresh(controller_of(&owner, None), None);
+        publish(&mut block, &config, 20, &hybrid).unwrap();
+        assert_eq!(
+            block.effects.controllers[&namespace]
+                .root_pq_pubkey
+                .as_deref(),
+            Some(owner.pq.as_str())
+        );
+
+        // A delegate of another controller.
+        let root = publisher(61);
+        let delegate = publisher(71);
+        let delegation = |pq: Option<&str>| NamespaceDelegationState {
+            schema_version: 1,
+            namespace: namespace.clone(),
+            root_ed25519_pubkey: root.ed25519.clone(),
+            delegate_ed25519_pubkey: delegate.ed25519.clone(),
+            delegate_evm_address: delegate.address.clone(),
+            scopes: vec!["publish".into()],
+            expires_at: reference_time + 3_600,
+            lifecycle_event_hash: "d".repeat(64),
+            updated_at_height: 6,
+            delegate_pq_pubkey: pq.map(str::to_owned),
+        };
+        let delegate_key = delegation_key(&namespace, &delegate.ed25519);
+        let delegated = |key: &SigningKey, nonce: &str| authorize(&delegate, key, nonce);
+
+        // An unbound delegate's Ed25519-only publish binds nothing. Its first
+        // hybrid publish binds its key and leaves the controller untouched.
+        let mut block = fresh(controller_of(&root, None), Some(delegation(None)));
+        publish(
+            &mut block,
+            &config,
+            10,
+            &delegated(&delegate.classical, "d1"),
+        )
+        .unwrap();
+        assert_eq!(
+            block.effects.delegations[&delegate_key].delegate_pq_pubkey,
+            None
+        );
+        let mut block = fresh(controller_of(&root, None), Some(delegation(None)));
+        publish(&mut block, &config, 10, &delegated(&delegate.hybrid, "d1")).unwrap();
+        let bound = &block.effects.delegations[&delegate_key];
+        assert_eq!(
+            bound.delegate_pq_pubkey.as_deref(),
+            Some(delegate.pq.as_str())
+        );
+        assert_eq!(bound.updated_at_height, 10);
+        assert!(block.effects.controllers.is_empty());
+        let error = publish(
+            &mut block,
+            &config,
+            10,
+            &delegated(&delegate.classical, "d2"),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("namespace delegate signature") && error.contains("must sign hybrid"),
+            "{error}"
+        );
+        let error =
+            publish(&mut block, &config, 10, &delegated(&delegate.swapped, "d3")).unwrap_err();
+        assert!(error.contains("not the one bound"), "{error}");
+
+        // A delegation that chain state already binds.
+        let error = publish(
+            &mut fresh(
+                controller_of(&root, None),
+                Some(delegation(Some(delegate.pq.as_str()))),
+            ),
+            &config,
+            10,
+            &delegated(&delegate.classical, "d1"),
+        )
+        .unwrap_err();
+        assert!(error.contains("must sign hybrid"), "{error}");
+        // The controller's binding does not bind its delegate.
+        publish(
+            &mut fresh(
+                controller_of(&root, Some(root.pq.as_str())),
+                Some(delegation(None)),
+            ),
+            &config,
+            10,
+            &delegated(&delegate.classical, "d1"),
+        )
+        .unwrap();
+
+        // Before CR-07 activation a first claim needs no certificate. A
+        // hybrid first claim binds the claimant's key; an Ed25519-only one
+        // binds none.
+        let pre_cr07 = NamespaceConsensusConfig {
+            activation_height: None,
+            publisher_ed25519_sunset_height: None,
+            ..config.clone()
+        };
+        let mut block = fresh(None, None);
+        publish(&mut block, &pre_cr07, 10, &hybrid).unwrap();
+        let claimed = &block.effects.controllers[&namespace];
+        assert_eq!(claimed.root_ed25519_pubkey, owner.ed25519);
+        assert_eq!(claimed.root_pq_pubkey.as_deref(), Some(owner.pq.as_str()));
+        let mut block = fresh(None, None);
+        publish(&mut block, &pre_cr07, 10, &classical).unwrap();
+        assert_eq!(block.effects.controllers[&namespace].root_pq_pubkey, None);
+    }
 }
