@@ -54,29 +54,35 @@ groups:
 
   - name: creg-consensus
     rules:
-      # PBFT quorum is floor(2n/3)+1 (3 of 4 today). Below quorum, no block
-      # can finalize.
+      # PBFT quorum is floor(2n/3)+1 (5 of 7 today). `creg_validators_seen_recently`
+      # counts validators whose signed consensus messages this node accepted inside
+      # CREG_LIVENESS_WINDOW_SECS (default 900s), so it reflects participation, not
+      # just set size. Conditioned on pending work: an idle chain does not page.
       - alert: CregPbftQuorumLost
-        expr: creg_active_validators < floor(2 * creg_validator_set_total / 3) + 1
+        expr: >
+          creg_validators_seen_recently < floor(2 * creg_validator_set_total / 3) + 1
+          and (creg_pending_block_txs > 0 or creg_durable_finalized_work_ready_depth > 0)
         for: 5m
         labels:
           severity: critical
         annotations:
-          summary: "Active validators below PBFT quorum on {{ $labels.instance }}"
-          description: "creg_active_validators={{ $value }} is below floor(2n/3)+1 of the validator set; blocks cannot finalize."
+          summary: "Validators actually participating are below PBFT quorum on {{ $labels.instance }}"
+          description: "creg_validators_seen_recently={{ $value }} is below floor(2n/3)+1 of the validator set while work is pending; blocks cannot finalize."
 
-      # With n=4 any single offline validator removes all remaining fault
-      # tolerance: one more failure halts finality.
+      # With n=7, losing three validators removes all remaining fault tolerance:
+      # one more failure halts finality. `creg_validators_seen_recently` measures
+      # observed participation; `creg_active_validators` (set size) is unchanged.
       - alert: CregPbftFaultMarginConsumed
         expr: >
-          creg_active_validators < creg_validator_set_total
-          and creg_active_validators >= floor(2 * creg_validator_set_total / 3) + 1
+          creg_validators_seen_recently < creg_validator_set_total
+          and creg_validators_seen_recently >= floor(2 * creg_validator_set_total / 3) + 1
+          and (creg_pending_block_txs > 0 or creg_durable_finalized_work_ready_depth > 0)
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "A validator is offline on {{ $labels.instance }}"
-          description: "{{ $value }} of the validator set is active; PBFT still has quorum but its remaining fault margin is reduced."
+          summary: "A validator is not participating on {{ $labels.instance }}"
+          description: "creg_validators_seen_recently={{ $value }} of the validator set; PBFT still has quorum but its remaining fault margin is reduced."
 
       - alert: CregL2ReorgObserved
         expr: delta(creg_reorg_events_total[1h]) > 0

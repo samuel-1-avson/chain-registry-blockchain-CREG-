@@ -23,6 +23,7 @@ pub mod intelligence;
 pub mod ipfs_fetch;
 pub mod json_rpc;
 pub mod l1_quorum;
+pub mod liveness;
 pub mod namespace_consensus;
 pub mod openapi;
 pub mod p2p;

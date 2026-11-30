@@ -467,6 +467,9 @@ async fn record_validated_vote_gossip(
         vote.consensus_subject.clone(),
         vote_gossip_to_signature(vote),
     );
+    // Accepted signed consensus message: counts toward the liveness signal
+    // (WP-3.2). The vote has already passed signature and set-membership checks.
+    crate::liveness::record(&vote.validator_id);
     // The certificate signature and the v4 envelope are self-authenticating
     // and are verified when the certificate is assembled or the votes are
     // aggregated; here they only have to belong to the voter.
@@ -1560,6 +1563,8 @@ impl P2PNode {
                                     };
                                     match result {
                                         Ok(certificate) => {
+                                            // Accepted signed consensus message (view-change vote).
+                                            crate::liveness::record(&validator_id);
                                             if let Some(src) = message.source {
                                                 peer_validators.insert(src, validator_id.clone());
                                             }
