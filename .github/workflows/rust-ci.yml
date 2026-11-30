@@ -93,7 +93,7 @@ jobs:
 
       - name: Cache Cargo
         id: cargo-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -116,7 +116,7 @@ jobs:
 
       - name: Retain dependency cache after failed diagnostics
         if: failure() && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry
@@ -147,7 +147,7 @@ jobs:
             cmake libopenblas-dev protobuf-compiler libprotobuf-dev
 
       - name: Cache production recovery dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
