@@ -137,6 +137,9 @@ ARG CREG_CLI_FEATURES
 ARG SOURCE_REVISION
 ARG SOURCE_MANIFEST_SHA256
 ARG SOURCE_DATE_EPOCH
+# WP-1.4 (AUD-16): embed the source revision in the binary's build provenance,
+# so `/v1/health` reports which commit an image was built from.
+ENV CREG_BUILD_REVISION=${SOURCE_REVISION}
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates \

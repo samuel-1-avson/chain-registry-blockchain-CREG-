@@ -791,6 +791,21 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
     bool::from(left_digest.ct_eq(&right_digest))
 }
 
+/// Build provenance embedded at compile time by `build.rs` (WP-1.4 / AUD-16).
+/// Every value is build metadata: no hostnames, paths, environment dumps or
+/// secrets. `image_digest` is read at runtime and stays `null` when unset.
+fn build_provenance() -> serde_json::Value {
+    serde_json::json!({
+        "git_revision": env!("CREG_NODE_GIT_REVISION"),
+        "features": env!("CREG_NODE_BUILD_FEATURES"),
+        "release_version": env!("CREG_NODE_RELEASE_VERSION"),
+        "image_digest": std::env::var("CREG_IMAGE_DIGEST")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
+    })
+}
+
 // ─── Handlers ────────────────────────────────────────────────────────────────
 
 async fn health(
@@ -806,6 +821,7 @@ async fn health(
             "node_id": snap.node_id,
             "is_validator": snap.is_validator,
             "version": snap.version,
+            "build": build_provenance(),
             "validator_set_sync": snap.validator_set_sync,
             "sandbox": snap.sandbox,
             "sync": {
@@ -838,6 +854,7 @@ async fn health(
         "node_id": node_id,
         "is_validator": is_validator,
         "version": env!("CARGO_PKG_VERSION"),
+        "build": build_provenance(),
         "validator_set_sync": validator_set_sync,
         "sandbox": sandbox,
         "sync": {
@@ -7377,6 +7394,41 @@ mod tests {
         common::verify_signed_tree_head(&signed, &pubkey)?;
         assert_eq!(signed.log_signer_id, "log-operator");
         assert_eq!(signed.head.log_id, "creg-test-log");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn health_reports_build_provenance_without_changing_existing_fields() -> anyhow::Result<()>
+    {
+        let _env_lock = api_env_lock().lock().await;
+        let _image_digest = EnvRestore::set("CREG_IMAGE_DIGEST", "sha256:wp14-test");
+        let (state, _tempdir, p2p_handle, tx_sender, _tx_receiver) = make_test_state(0).await?;
+        let app = router(
+            state,
+            new_event_bus(),
+            RateLimiter::new(RateLimitConfig::default()),
+            AttestationStore::new(),
+            crate::config::CorsConfig::default(),
+            tx_sender,
+            p2p_handle,
+        );
+        let response = app
+            .oneshot(Request::get("/v1/health").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        let body: Value = serde_json::from_slice(&body)?;
+        // Existing fields keep their shape (WP-1.4 must be additive).
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert!(body["node_id"].is_string());
+        assert!(body["is_validator"].is_boolean());
+        assert!(body["sync"]["lag_blocks"].is_number());
+        // New build object.
+        assert!(body["build"]["git_revision"].is_string());
+        assert!(body["build"]["features"].is_string());
+        assert_eq!(body["build"]["release_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["build"]["image_digest"], "sha256:wp14-test");
         Ok(())
     }
 
