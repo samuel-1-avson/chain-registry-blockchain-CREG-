@@ -467,12 +467,32 @@ export type SseEnvelopeV2 = {
   data: unknown;
 };
 
+export type BuildInfo = {
+  app_version: string;
+  release_version: string | null;
+  git_revision: string;
+  git_dirty: string;
+  rustc_version: string;
+  target: string;
+  profile: string;
+  executable: string | null;
+  cli: {
+    path: string | null;
+    version: string | null;
+    bundled: boolean;
+    matches_app: boolean | null;
+    error: string | null;
+  };
+};
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
 export const desktopApi = {
   detectEnvironment: () => invoke<EnvironmentInfo>("detect_environment"),
+  getBuildInfo: () => invoke<BuildInfo>("get_build_info"),
+  getDiagnostics: () => invoke<unknown>("get_diagnostics"),
   openValidatorOnboarding: (containerName?: string) =>
     invoke<void>("open_validator_onboarding", { containerName }),
   getR7RuntimeStatus: () => invoke<R7RuntimeStatus[]>("get_r7_runtime_status"),

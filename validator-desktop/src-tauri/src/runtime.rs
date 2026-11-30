@@ -442,17 +442,32 @@ pub async fn detect_environment() -> EnvironmentInfo {
     }
 }
 
+/// A `creg` CLI from a local build directory or PATH (development fallback
+/// when no CLI is bundled next to the console).
+pub fn creg_cli_on_disk() -> Option<PathBuf> {
+    find_binary_on_disk(find_repo_root().as_deref(), &["creg"]).map(PathBuf::from)
+}
+
 pub async fn open_validator_onboarding(container_name: Option<&str>) -> Result<()> {
     let repo_root = find_repo_root();
-    let bundled_cli = std::env::current_exe()
-        .ok()
-        .map(|application| {
-            application.with_file_name(format!("creg{}", std::env::consts::EXE_SUFFIX))
-        })
-        .filter(|candidate| candidate.is_file());
+    let bundled_cli = crate::buildinfo::bundled_cli_path();
+    let is_bundled = bundled_cli.is_some();
     let cli = bundled_cli
         .or_else(|| find_binary_on_disk(repo_root.as_deref(), &["creg"]).map(PathBuf::from))
         .context("Install a CREG CLI build that includes 'creg validator onboard'")?;
+    // A release console only drives the CLI from the same release (audit finding 8).
+    if let Some(release) = crate::buildinfo::static_info().release_version {
+        let probe = crate::buildinfo::probe_cli(&cli, is_bundled, Some(&release)).await;
+        if probe.matches_app != Some(true) {
+            anyhow::bail!(
+                "This console is release {release}, but {} reports {}. Reinstall the console so its bundled CREG CLI matches.",
+                cli.display(),
+                probe
+                    .version
+                    .map_or_else(|| "no usable version".to_string(), |v| format!("version {v}"))
+            );
+        }
+    }
     let mut command = background_command(cli);
     command
         .args(["validator", "onboard"])

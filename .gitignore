@@ -343,6 +343,7 @@ package-lock.json
 !chain-registry/hub-web/package-lock.json
 !chain-registry/hub-api/package-lock.json
 !chain-registry/scripts/hybrid-verifier/package-lock.json
+!validator-desktop/package-lock.json
 yarn.lock
 **/yarn.lock
 .npm/

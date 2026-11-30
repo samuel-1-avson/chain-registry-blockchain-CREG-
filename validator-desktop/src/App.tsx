@@ -15,6 +15,7 @@ import { AiConfigView } from "./views/AiConfigView";
 import { LogsStreamView, type LogTarget } from "./views/LogsStreamView";
 import { EvidenceView } from "./views/EvidenceView";
 import { AdmissionCell } from "./components/AdmissionCell";
+import { AboutPanel } from "./components/AboutPanel";
 import { formatAge } from "./model/admission.ts";
 import { draftMatches, type SelectedTarget, type TargetDraft } from "./model/runtimeTarget.ts";
 import { initialAiEditor, isDirty, type AiEditorState } from "./model/aiEditor.ts";
@@ -474,6 +475,7 @@ export function App() {
               </p>
             </section>
           )}
+          {tab === "settings" && <AboutPanel />}
         </main>
       </div>
     </div>

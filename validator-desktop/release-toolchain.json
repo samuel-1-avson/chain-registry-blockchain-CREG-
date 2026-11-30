@@ -1,0 +1,7 @@
+{
+  "comment": "Toolchain the Windows console release is built and verified with. scripts/release-windows.mjs and .github/workflows/release-desktop.yml both read this file.",
+  "node": "24.20.0",
+  "rust": "1.98.1",
+  "target": "x86_64-pc-windows-msvc",
+  "cli_features": "common/phase-c-canonical-transactions"
+}

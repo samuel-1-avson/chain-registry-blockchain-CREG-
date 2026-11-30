@@ -1,0 +1,115 @@
+name: Release CREG Validator Console (Windows)
+
+# Builds the console and its matching CREG CLI from one tagged revision with
+# the toolchain pinned in validator-desktop/release-toolchain.json, then runs a
+# clean-install and an upgrade smoke check on a fresh runner.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to build (for example v0.4.12-testnet)"
+        required: true
+        type: string
+      previous_installer_url:
+        description: "Optional URL of the previous NSIS installer for the upgrade check"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build and verify
+    runs-on: windows-latest
+    outputs:
+      revision: ${{ steps.rev.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.version || github.ref }}
+
+      - name: Read pinned toolchain
+        id: pins
+        shell: pwsh
+        run: |
+          $t = Get-Content validator-desktop/release-toolchain.json -Raw | ConvertFrom-Json
+          "node=$($t.node)" >> $env:GITHUB_OUTPUT
+          "rust=$($t.rust)" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ steps.pins.outputs.node }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+          components: rustfmt
+
+      - name: Install protoc
+        shell: pwsh
+        run: choco install protoc -y --no-progress
+
+      - id: rev
+        shell: pwsh
+        run: '"revision=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT'
+
+      # Signing: provide CREG_SIGN_CERT_THUMBPRINT after importing the
+      # certificate (for example from an encrypted PFX secret or a cloud HSM
+      # integration) and add --require-signing to the release command.
+      - name: Build release
+        shell: pwsh
+        working-directory: validator-desktop
+        env:
+          CREG_SIGN_CERT_THUMBPRINT: ${{ secrets.CREG_SIGN_CERT_THUMBPRINT }}
+          CREG_SIGN_TIMESTAMP_URL: ${{ vars.CREG_SIGN_TIMESTAMP_URL }}
+        run: node scripts/release-windows.mjs --version $env:RELEASE_VERSION --out "$env:RUNNER_TEMP\console-release"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: validator-console-windows
+          path: ${{ runner.temp }}/console-release/*
+          if-no-files-found: error
+          retention-days: 30
+
+  install-smoke:
+    name: Clean install and upgrade smoke
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: validator-desktop/scripts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: validator-console-windows
+          path: release
+
+      - name: Clean install
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem release -Filter '*-setup.exe' | Select-Object -First 1
+          $version = $env:RELEASE_VERSION.TrimStart('v')
+          powershell -NoProfile -ExecutionPolicy Bypass -File validator-desktop/scripts/smoke-install.ps1 `
+            -Installer $installer.FullName -ExpectedVersion $version -ExpectedRevision '${{ needs.build.outputs.revision }}'
+
+      - name: Upgrade from previous release
+        if: inputs.previous_installer_url != ''
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri '${{ inputs.previous_installer_url }}' -OutFile previous-setup.exe
+          $installer = Get-ChildItem release -Filter '*-setup.exe' | Select-Object -First 1
+          $version = $env:RELEASE_VERSION.TrimStart('v')
+          powershell -NoProfile -ExecutionPolicy Bypass -File validator-desktop/scripts/smoke-install.ps1 `
+            -Installer $installer.FullName -PreviousInstaller previous-setup.exe `
+            -ExpectedVersion $version -ExpectedRevision '${{ needs.build.outputs.revision }}'

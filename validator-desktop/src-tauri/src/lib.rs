@@ -1,4 +1,5 @@
 pub mod admission;
+pub mod buildinfo;
 pub mod chain_client;
 pub mod command;
 pub mod http;
@@ -248,6 +249,79 @@ async fn fetch_package_evidence(
         .map_err(|e| format!("{e:#}"))
 }
 
+#[tauri::command]
+async fn get_build_info() -> buildinfo::BuildInfo {
+    buildinfo::build_info(runtime::creg_cli_on_disk()).await
+}
+
+/// Redacted support snapshot: build identity, environment and the current
+/// R7 health and admission views. No keys, tokens or file contents.
+#[tauri::command]
+async fn get_diagnostics() -> serde_json::Value {
+    diagnostics_snapshot().await
+}
+
+async fn diagnostics_snapshot() -> serde_json::Value {
+    let build = buildinfo::build_info(runtime::creg_cli_on_disk()).await;
+    let env = runtime::detect_environment().await;
+    let (health, admission) = tokio::join!(
+        runtime::get_r7_runtime_status(),
+        runtime::get_r7_admission()
+    );
+    let docker_version = command::run_bounded(
+        "docker",
+        ["version", "--format", "{{.Server.Version}}"],
+        std::time::Duration::from_secs(5),
+        4096,
+    )
+    .await
+    .ok()
+    .filter(|o| o.success)
+    .map(|o| o.stdout.trim().to_string());
+    serde_json::json!({
+        "schema": "creg.validator-console.diagnostics.v1",
+        "generated_at_unix_ms": http::now_unix_ms(),
+        "build": build,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "docker_server_version": docker_version,
+        "environment": {
+            "docker_available": env.docker_available,
+            "creg_cli_available": env.creg_cli_available,
+            "compose_file_detected": env.compose_file.is_some(),
+            "supervisor_detected": env.supervisor_binary.is_some(),
+        },
+        "r7_health": health.map_err(|e| format!("{e:#}")),
+        "r7_admission": admission.map_err(|e| format!("{e:#}")),
+    })
+}
+
+/// `--build-info <path>` / `--diagnostics <path>`: write JSON and exit
+/// without opening a window, for install smoke checks and support.
+pub fn run_headless(flag: &str, path: Option<&str>) -> i32 {
+    let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
+        eprintln!("{flag} needs an output path");
+        return 2;
+    };
+    let value = tauri::async_runtime::block_on(async {
+        match flag {
+            "--build-info" => {
+                serde_json::to_value(buildinfo::build_info(runtime::creg_cli_on_disk()).await)
+                    .unwrap_or_default()
+            }
+            _ => diagnostics_snapshot().await,
+        }
+    });
+    let text = serde_json::to_string_pretty(&value).unwrap_or_default() + "\n";
+    match std::fs::write(path, text) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("could not write {path}: {err}");
+            1
+        }
+    }
+}
+
 /// Publishes SSE status and events to the main window.
 struct WindowSseSink(AppHandle);
 
@@ -374,6 +448,8 @@ pub fn run() {
             stop_sse_stream,
             get_sse_status,
             get_r7_admission,
+            get_build_info,
+            get_diagnostics,
         ])
         .run(tauri::generate_context!());
     if let Err(err) = result {

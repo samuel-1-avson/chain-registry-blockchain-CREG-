@@ -2,3 +2,7 @@ node_modules
 dist
 src-tauri/target
 *.exe
+# Release staging and output (scripts/release-windows.mjs)
+src-tauri/binaries/
+src-tauri/tauri.release.generated.json
+release/
