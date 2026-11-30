@@ -783,6 +783,15 @@ pub struct PublishRequest {
     /// Multi-sig: signatures corresponding to `publisher_pubkeys`.
     #[serde(default)]
     pub signatures: Vec<String>,
+    /// ADR-017 §10.11: ML-DSA-44 public keys aligned with `publisher_pubkeys`,
+    /// `""` for an Ed25519-only signer. Empty when no signer is hybrid.
+    /// Publisher authorization v4 only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publisher_pq_pubkeys: Vec<String>,
+    /// ML-DSA-44 signature halves aligned with `signatures`, `""` for an
+    /// Ed25519-only or absent signature.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pq_signatures: Vec<String>,
     /// Phase-1 dual-key publisher proof and replay/freshness metadata.
     /// Empty values identify legacy records that must not pass production
     /// admission; serde defaults preserve old queue records for migration.
@@ -853,6 +862,14 @@ pub struct PublisherAuthorizationV1 {
     pub publisher_pubkeys: Vec<String>,
     #[serde(default)]
     pub signatures: Vec<String>,
+    /// ADR-017 §10.11: ML-DSA-44 public keys aligned with `publisher_pubkeys`
+    /// (`""` for an Ed25519-only signer). Every named key is bound into the
+    /// signed message, so all signers and the EVM signature cover it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publisher_pq_pubkeys: Vec<String>,
+    /// ML-DSA-44 signature halves aligned with `signatures`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pq_signatures: Vec<String>,
     #[serde(default)]
     pub ownership_proof: Option<NamespaceAuthorityProof>,
     #[serde(default)]
@@ -896,12 +913,93 @@ impl PublisherAuthorizationV1 {
             threshold: request.threshold,
             publisher_pubkeys: request.publisher_pubkeys.clone(),
             signatures: request.signatures.clone(),
+            publisher_pq_pubkeys: request.publisher_pq_pubkeys.clone(),
+            pq_signatures: request.pq_signatures.clone(),
             ownership_proof: request.ownership_proof.clone(),
             authority_certificate: request.namespace_authority_certificate.clone(),
         }
     }
 
+    /// The ML-DSA-44 key that keyset entry `index` names, if any.
+    pub fn pq_pubkey_at(&self, index: usize) -> Option<&str> {
+        self.publisher_pq_pubkeys
+            .get(index)
+            .map(String::as_str)
+            .filter(|key| !key.is_empty())
+    }
+
+    /// The ML-DSA-44 key the primary (controller or delegate) signer names.
+    pub fn primary_pq_pubkey(&self) -> Option<&str> {
+        let index = self
+            .publisher_pubkeys
+            .iter()
+            .position(|key| key == &self.publisher_ed25519_pubkey)?;
+        self.pq_pubkey_at(index)
+    }
+
+    /// Keyset entry `index` as a signature to verify, `None` when that
+    /// signer did not sign.
+    pub fn signer_signature(
+        &self,
+        index: usize,
+    ) -> Option<crate::publisher_signature::PublisherSignature<'_>> {
+        let signature = self.signatures.get(index).filter(|sig| !sig.is_empty())?;
+        Some(crate::publisher_signature::PublisherSignature {
+            ed25519_pubkey: self.publisher_pubkeys.get(index)?,
+            ed25519_signature: signature,
+            pq_pubkey: self.pq_pubkey_at(index),
+            pq_signature: self
+                .pq_signatures
+                .get(index)
+                .map(String::as_str)
+                .filter(|sig| !sig.is_empty()),
+        })
+    }
+
+    /// Count the keyset signatures that verify over `message` under
+    /// `policy`: `(valid, primary_signed)`. Binding to chain state is
+    /// checked by the caller.
+    pub fn count_valid_signatures(
+        &self,
+        message: &str,
+        policy: crate::publisher_signature::PublisherSignaturePolicy,
+    ) -> (usize, bool) {
+        let mut valid = 0usize;
+        let mut primary_signed = false;
+        for index in 0..self.publisher_pubkeys.len() {
+            let Some(signature) = self.signer_signature(index) else {
+                continue;
+            };
+            if crate::publisher_signature::verify_publisher_signature(
+                policy, &signature, message, None,
+            )
+            .is_ok()
+            {
+                valid += 1;
+                primary_signed |= signature.ed25519_pubkey == self.publisher_ed25519_pubkey;
+            }
+        }
+        (valid, primary_signed)
+    }
+
+    /// Whether any signer is hybrid (for labels and readiness reports).
+    pub fn has_hybrid_signer(&self) -> bool {
+        self.pq_signatures.iter().any(|sig| !sig.is_empty())
+    }
+
     pub fn signing_message(&self, id: &PackageId, content_hash: &str) -> String {
+        let base = self.base_signing_message(id, content_hash);
+        crate::publisher_signature::bind_pq_keys(
+            &base,
+            self.publisher_pubkeys
+                .iter()
+                .zip(&self.publisher_pq_pubkeys)
+                .filter(|(_, pq)| !pq.is_empty())
+                .map(|(ed, pq)| (ed.as_str(), pq.as_str())),
+        )
+    }
+
+    fn base_signing_message(&self, id: &PackageId, content_hash: &str) -> String {
         publish_signature_message_v4(
             &self.chain_id,
             &self.genesis_hash,
@@ -1036,6 +1134,7 @@ impl PublisherAuthorizationV1 {
         {
             return Err("publisher authorization multisig policy is invalid");
         }
+        self.validate_hybrid_signers()?;
         let manifest = record
             .manifest
             .as_ref()
@@ -1098,8 +1197,45 @@ impl PublisherAuthorizationV1 {
                     .eq_ignore_ascii_case(&canonical_publisher_address(&self.publisher_address))
                 || certificate.statement.authority_proof.digest() != proof.digest()
                 || certificate.statement.authority_intent_digest != proof.challenge_sha256
+                // A first claim binds exactly the ML-DSA-44 key that the
+                // upstream intent names, or none.
+                || certificate.statement.next_controller_pq_pubkey.as_deref()
+                    != self.primary_pq_pubkey()
             {
                 return Err("namespace authority certificate does not bind the publish record");
+            }
+        }
+        Ok(())
+    }
+
+    /// Shape of the ADR-017 §10.11 hybrid signer fields: both arrays empty,
+    /// or both aligned with the keyset; each named key and signature
+    /// canonical; a signer that names a key and signs, signs hybrid; no
+    /// ML-DSA-44 key named twice (it would count once after a quantum break).
+    pub fn validate_hybrid_signers(&self) -> Result<(), &'static str> {
+        use crate::publisher_signature::{is_mldsa44_pubkey_hex, is_mldsa44_signature_hex};
+        if self.publisher_pq_pubkeys.is_empty() && self.pq_signatures.is_empty() {
+            return Ok(());
+        }
+        let signers = self.publisher_pubkeys.len();
+        if self.publisher_pq_pubkeys.len() != signers
+            || self.pq_signatures.len() != signers
+            || self.signatures.len() != signers
+            || self.publisher_pq_pubkeys.iter().all(String::is_empty)
+        {
+            return Err("publisher authorization ML-DSA-44 keys are not aligned with its keyset");
+        }
+        let mut named = std::collections::HashSet::new();
+        for index in 0..signers {
+            let pq_key = &self.publisher_pq_pubkeys[index];
+            let pq_signature = &self.pq_signatures[index];
+            let signed = !self.signatures[index].is_empty();
+            if (!pq_key.is_empty() && (!is_mldsa44_pubkey_hex(pq_key) || !named.insert(pq_key)))
+                || (!pq_signature.is_empty() && !is_mldsa44_signature_hex(pq_signature))
+                || (!pq_signature.is_empty() && (pq_key.is_empty() || !signed))
+                || (!pq_key.is_empty() && signed && pq_signature.is_empty())
+            {
+                return Err("publisher authorization hybrid signer is malformed");
             }
         }
         Ok(())
@@ -1521,6 +1657,8 @@ mod publisher_authorization_tests {
             threshold: record.threshold,
             publisher_pubkeys: record.publisher_pubkeys.clone(),
             signatures: vec!["b".repeat(128)],
+            publisher_pq_pubkeys: vec![],
+            pq_signatures: vec![],
             ownership_proof: None,
             authority_certificate: None,
         }

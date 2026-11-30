@@ -86,6 +86,25 @@ pub enum ChainSpecCommands {
         #[arg(long, value_name = "FILE")]
         out: String,
     },
+    /// Report how far namespace controllers and delegates have moved to
+    /// hybrid Ed25519 + ML-DSA-44 keys (ADR-017 §10.11).
+    ///
+    /// Run it before choosing a `publisher_ed25519_sunset_height`: from that
+    /// signed height, publisher, controller and revocation signatures must be
+    /// hybrid. The sunset itself is a separate signed spec change.
+    PublisherSunsetReadiness {
+        /// Node API to read the report from (defaults to the configured node
+        /// URL).
+        #[arg(long, value_name = "URL")]
+        node_url: Option<String>,
+        /// Print the node's JSON report instead of a summary.
+        #[arg(long)]
+        json: bool,
+        /// Exit with an error unless hybrid signing is scheduled and every
+        /// controller and live delegate has a bound ML-DSA-44 key.
+        #[arg(long)]
+        require_ready: bool,
+    },
 }
 
 /// Default lead for `schedule-hybrid-activation`: one hour at 5 s blocks.
@@ -145,7 +164,112 @@ pub async fn run(cmd: ChainSpecCommands) -> Result<()> {
             min_lead,
             out,
         } => schedule_hybrid_activation(&path, height, node_url.as_deref(), min_lead, &out).await,
+        ChainSpecCommands::PublisherSunsetReadiness {
+            node_url,
+            json,
+            require_ready,
+        } => publisher_sunset_readiness(node_url.as_deref(), json, require_ready).await,
     }
+}
+
+async fn publisher_sunset_readiness(
+    node_url: Option<&str>,
+    json: bool,
+    require_ready: bool,
+) -> Result<()> {
+    let api_base = crate::config_file::effective_node_url(node_url)
+        .trim_end_matches('/')
+        .to_string();
+    let report: common::publisher_signature::PublisherSunsetReadinessV1 =
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()?
+            .get(format!("{api_base}/v1/public/consensus/publisher-sunset"))
+            .send()
+            .await
+            .context("fetch publisher sunset readiness")?
+            .error_for_status()
+            .context("publisher sunset readiness request failed")?
+            .json()
+            .await
+            .context("publisher sunset readiness response is not valid")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", publisher_sunset_summary(&report)?);
+    }
+    if require_ready && !report.ready {
+        bail!("not every namespace controller and live delegate has a hybrid key yet");
+    }
+    Ok(())
+}
+
+/// Human-readable summary of a publisher sunset readiness report.
+pub fn publisher_sunset_summary(
+    report: &common::publisher_signature::PublisherSunsetReadinessV1,
+) -> Result<String> {
+    use std::fmt::Write as _;
+    if report.schema != common::publisher_signature::PUBLISHER_SUNSET_READINESS_SCHEMA {
+        bail!(
+            "node returned readiness schema {:?}, expected {:?}",
+            report.schema,
+            common::publisher_signature::PUBLISHER_SUNSET_READINESS_SCHEMA
+        );
+    }
+    let height = |value: Option<u64>| value.map_or_else(|| "unset".to_owned(), |h| h.to_string());
+    let mut out = String::new();
+    writeln!(out, "Publisher Ed25519 sunset readiness (ADR-017 §10.11)")?;
+    writeln!(
+        out,
+        "  chain:              {} (genesis {})",
+        report.chain_id, report.genesis_hash
+    )?;
+    writeln!(out, "  tip:                {}", report.tip_height)?;
+    writeln!(
+        out,
+        "  hybrid activation:  {}",
+        height(report.hybrid_activation_height)
+    )?;
+    writeln!(
+        out,
+        "  sunset:             {}",
+        height(report.publisher_ed25519_sunset_height)
+    )?;
+    writeln!(out, "  next block policy:  {}", report.next_block_policy)?;
+    writeln!(
+        out,
+        "  controllers:        {}/{} hybrid",
+        report.hybrid_controllers, report.controllers
+    )?;
+    writeln!(
+        out,
+        "  live delegates:     {}/{} hybrid",
+        report.hybrid_delegations, report.live_delegations
+    )?;
+    if !report.classical_namespaces.is_empty() {
+        writeln!(
+            out,
+            "  Ed25519-only:       {}{}",
+            report.classical_namespaces.join(", "),
+            if report.classical_namespaces_truncated {
+                ", ..."
+            } else {
+                ""
+            }
+        )?;
+    }
+    writeln!(
+        out,
+        "  ready:              {}",
+        if report.ready {
+            "yes"
+        } else if report.hybrid_activation_height.is_none() {
+            "no (hybrid signing is not scheduled)"
+        } else {
+            "no"
+        }
+    )?;
+    Ok(out)
 }
 
 async fn schedule_hybrid_activation(
@@ -499,6 +623,38 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn the_publisher_sunset_summary_names_ed25519_only_namespaces() {
+        let report = common::publisher_signature::PublisherSunsetReadinessV1::evaluate(
+            "creg-test",
+            "ab",
+            10,
+            Some(5),
+            None,
+            [("npm:a@", true), ("npm:b@", false)],
+            [true],
+        );
+        let summary = publisher_sunset_summary(&report).unwrap();
+        assert!(
+            summary.contains("controllers:        1/2 hybrid"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("live delegates:     1/1 hybrid"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Ed25519-only:       npm:b@\n"),
+            "{summary}"
+        );
+        assert!(summary.contains("sunset:             unset"), "{summary}");
+        assert!(summary.contains("ready:              no\n"), "{summary}");
+
+        let mut foreign = report;
+        foreign.schema = "something-else".into();
+        assert!(publisher_sunset_summary(&foreign).is_err());
+    }
 
     fn minimal_unsigned_spec_json() -> String {
         r#"{

@@ -845,10 +845,31 @@ async fn process_package(
                 revoker_pubkey: validator_pubkey,
                 signature: String::new(),
                 signature_version: 1,
+                // ADR-017 §10.11: from hybrid activation the validator signs
+                // its revocation hybrid, so it stays valid past the sunset.
+                revoker_pq_pubkey: hybrid_key
+                    .as_ref()
+                    .and_then(common::validator_signature::validator_mldsa44_pubkey_hex),
+                pq_signature: None,
             };
-            request.signature = signing_key
-                .sign(request.signing_message().as_bytes())
-                .to_hex();
+            match hybrid_key
+                .as_ref()
+                .filter(|_| request.revoker_pq_pubkey.is_some())
+            {
+                Some(key) => {
+                    let (ed25519, mldsa44) = common::publisher_signature::sign_publisher_message(
+                        key,
+                        &request.signing_message(),
+                    );
+                    request.signature = ed25519;
+                    request.pq_signature = mldsa44;
+                }
+                None => {
+                    request.signature = signing_key
+                        .sign(request.signing_message().as_bytes())
+                        .to_hex();
+                }
+            }
             (
                 vec![common::Transaction::RevokeV2 {
                     request,

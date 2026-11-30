@@ -272,6 +272,11 @@
         },
         "next_controller_signature": {
           "$ref": "#/$defs/ed25519Signature"
+        },
+        "next_controller_pq_pubkey": {
+          "description": "ADR-017 section 10.11: optional ML-DSA-44 public key of the successor, 1,312 bytes as lowercase hex. Its key id is appended to the signed intent as a creg-pq-key-id-v1 line.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{2624}$"
         }
       },
       "allOf": [

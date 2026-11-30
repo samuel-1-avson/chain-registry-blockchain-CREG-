@@ -2533,6 +2533,57 @@ impl ChainStore {
         ))
     }
 
+    /// Every namespace controller and delegation, for the ADR-017 §10.11
+    /// publisher sunset readiness report. Legacy controller strings decode as
+    /// non-authoritative controllers without an ML-DSA-44 key.
+    pub fn namespace_signer_states(
+        &self,
+    ) -> Result<(
+        Vec<crate::namespace_consensus::NamespaceControllerState>,
+        Vec<crate::namespace_consensus::NamespaceDelegationState>,
+    )> {
+        let controllers_cf = self
+            .db
+            .cf_handle(CF_NAMESPACE_CONTROLLERS)
+            .context("cf namespace_controllers")?;
+        let mut controllers = Vec::new();
+        for item in self
+            .db
+            .iterator_cf(&controllers_cf, rocksdb::IteratorMode::Start)
+        {
+            let (key, value) = item?;
+            if let Ok(state) = serde_json::from_slice(&value) {
+                controllers.push(state);
+                continue;
+            }
+            let namespace = String::from_utf8(key.to_vec()).context("namespace key")?;
+            let controller = String::from_utf8(value.to_vec())
+                .context("legacy namespace controller is not UTF-8")?;
+            if !controller.trim().is_empty() {
+                controllers.push(
+                    crate::namespace_consensus::NamespaceControllerState::legacy(
+                        &namespace,
+                        &controller,
+                    ),
+                );
+            }
+        }
+        let delegations_cf = self
+            .db
+            .cf_handle(CF_NAMESPACE_DELEGATIONS)
+            .context("cf namespace_delegations")?;
+        let mut delegations = Vec::new();
+        for item in self
+            .db
+            .iterator_cf(&delegations_cf, rocksdb::IteratorMode::Start)
+        {
+            let (_, value) = item?;
+            delegations
+                .push(serde_json::from_slice(&value).context("decode namespace delegation")?);
+        }
+        Ok((controllers, delegations))
+    }
+
     pub fn namespace_delegation(
         &self,
         key: &str,
@@ -4267,6 +4318,7 @@ mod tests {
             policy_source_verified: true,
             validator_set_bootstrap: None,
             vote_v4_activation_height: None,
+            publisher_ed25519_sunset_height: None,
         };
         store
             .configure_namespace_consensus(config.clone())
@@ -4309,6 +4361,10 @@ mod tests {
                 expires_at: timestamp + 60,
                 current_controller_signature: String::new(),
                 next_controller_signature: String::new(),
+                current_controller_pq_pubkey: None,
+                current_controller_pq_signature: None,
+                next_controller_pq_pubkey: None,
+                next_controller_pq_signature: None,
                 authority_proof_digest: String::new(),
                 authority_certificate: None,
             };
@@ -5171,6 +5227,8 @@ mod tests {
                 revoker_pubkey: owner_pub.clone(),
                 signature: String::new(),
                 signature_version: 1,
+                revoker_pq_pubkey: None,
+                pq_signature: None,
             };
             revoke_req.signature = owner_key
                 .sign(revoke_req.signing_message().as_bytes())

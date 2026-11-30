@@ -9,8 +9,37 @@ import {
   normalizeBlocks,
   normalizeTransaction,
   packageStatusVariant,
+  signerSchemeLabel,
   txDisplayStatus,
 } from './normalize.js'
+
+// ADR-017 §10.11: publisher, controller and revoker signature labels.
+test('signer scheme labels count hybrid signers per transaction kind', () => {
+  const sig = 'a'.repeat(128)
+  const pq = 'b'.repeat(4840)
+  const publish = (signatures, pq_signatures) => ({
+    type: 'publish_authorized_v1',
+    authorization: { signatures, pq_signatures },
+  })
+  assert.deepEqual(signerSchemeLabel(publish([sig, sig])), { label: 'Ed25519', variant: 'muted' })
+  assert.deepEqual(signerSchemeLabel(publish([sig, sig], [pq, ''])), { label: 'mixed', variant: 'warning' })
+  // A keyset member that did not sign is not counted.
+  assert.deepEqual(signerSchemeLabel(publish([sig, ''], [pq, ''])), { label: 'hybrid', variant: 'success' })
+
+  const lifecycle = { type: 'namespace_lifecycle_v2', action: 'transfer',
+    current_controller_pq_signature: pq, next_controller_pq_signature: pq }
+  assert.equal(signerSchemeLabel(lifecycle).label, 'hybrid')
+  assert.equal(signerSchemeLabel({ ...lifecycle, next_controller_pq_signature: undefined }).label, 'mixed')
+  // Recovery has no current-controller signature.
+  assert.equal(signerSchemeLabel({ type: 'namespace_lifecycle_v2', action: 'recover',
+    next_controller_pq_signature: pq }).label, 'hybrid')
+
+  assert.equal(signerSchemeLabel({ type: 'revoke_v2', request: { pq_signature: pq } }).label, 'hybrid')
+  assert.equal(signerSchemeLabel({ type: 'revoke_v2', request: {} }).label, 'Ed25519')
+  assert.equal(signerSchemeLabel({ type: 'publish' }).label, 'Ed25519')
+  assert.equal(signerSchemeLabel({ type: 'quarantine_v1' }), null)
+  assert.equal(signerSchemeLabel({}), null)
+})
 
 // Shape returned by GET /v1/public/blocks/11 on the R7 testnet (trimmed).
 const liveBlock = {

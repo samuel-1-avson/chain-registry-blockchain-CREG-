@@ -233,6 +233,10 @@ fn public_routes(sse_bus: EventBus, ws_bus: EventBus) -> Router<SharedState> {
             "/v1/public/consensus/hybrid-activation",
             get(crate::hybrid_activation::readiness_handler),
         )
+        .route(
+            "/v1/public/consensus/publisher-sunset",
+            get(crate::hybrid_activation::publisher_sunset_handler),
+        )
         .route("/v1/public/blocks/:height", get(get_block_by_height))
         .route("/v1/public/blocks/hash/:hash", get(get_block_by_hash))
         .route("/v1/public/transactions/:canonical", get(get_transaction))
@@ -3032,6 +3036,12 @@ struct RevokeReq {
     chain_id: Option<String>,
     #[serde(default)]
     genesis_hash: Option<String>,
+    /// ADR-017 §10.11: the revoker's ML-DSA-44 key and signature half, for
+    /// a hybrid revocation (signature version 1).
+    #[serde(default)]
+    revoker_pq_pubkey: Option<String>,
+    #[serde(default)]
+    pq_signature: Option<String>,
 }
 
 async fn revoke_package(
@@ -3042,25 +3052,29 @@ async fn revoke_package(
     Path(canonical): Path<String>,
     Json(req): Json<RevokeReq>,
 ) -> Response {
-    use common::crypto::{PublicKey, Signature, SignatureScheme, VerifyMode};
-
     let canonical = urlencoding::decode(&canonical)
         .unwrap_or_default()
         .to_string();
 
-    // ── 1. Verify Ed25519 signature ───────────────────────────────────────────
+    // ── 1. Verify the Ed25519 or hybrid signature ─────────────────────────────
     if req.signature_version > 1
         || (req.signature_version == 1 && (req.chain_id.is_none() || req.genesis_hash.is_none()))
     {
         return bad_request("Chain-bound revocation requires its chain ID and genesis hash");
     }
-    let (chain_id, genesis_hash, is_validator_node) = {
+    let (chain_id, genesis_hash, is_validator_node, policy) = {
         let s = state.read().await;
         let genesis = match s.chain.get_block_by_height(0) {
             Ok(Some(block)) => block.hash(),
             _ => return server_err("Canonical genesis is unavailable".to_owned()),
         };
-        (s.config.chain_id.clone(), genesis, s.config.is_validator)
+        let next_height = s.chain.tip_height().unwrap_or(0).saturating_add(1);
+        (
+            s.config.chain_id.clone(),
+            genesis,
+            s.config.is_validator,
+            s.config.publisher_signature_policy_at(next_height),
+        )
     };
     let proof = common::SignedRevocationRequest {
         chain_id: req.chain_id.clone().unwrap_or(chain_id),
@@ -3070,20 +3084,12 @@ async fn revoke_package(
         revoker_pubkey: req.revoker_pubkey.clone(),
         signature: req.signature.clone(),
         signature_version: req.signature_version,
+        revoker_pq_pubkey: req.revoker_pq_pubkey.clone(),
+        pq_signature: req.pq_signature.clone(),
     };
-    let sig_msg = proof.signing_message();
-    let sig_valid: Result<(), _> = (|| {
-        let pk_bytes = hex::decode(&req.revoker_pubkey)
-            .map_err(|_| anyhow::anyhow!("revoker_pubkey is not valid hex"))?;
-        let vk = PublicKey::from_bytes(SignatureScheme::Ed25519, &pk_bytes)
-            .map_err(|_| anyhow::anyhow!("revoker_pubkey is not a valid Ed25519 key"))?;
-        let sig_bytes = hex::decode(&req.signature)
-            .map_err(|_| anyhow::anyhow!("signature is not valid hex"))?;
-        let sig = Signature::from_bytes(SignatureScheme::Ed25519, &sig_bytes)
-            .map_err(|_| anyhow::anyhow!("signature is not a valid Ed25519 signature"))?;
-        vk.verify(sig_msg.as_bytes(), &sig, VerifyMode::Strict)
-            .map_err(|_| anyhow::anyhow!("Signature verification failed"))
-    })();
+    // Chain state may also bind the revoker to an ML-DSA-44 key; block
+    // validation checks that binding.
+    let sig_valid = proof.verify_signature_with_policy(policy, None);
 
     if let Err(e) = sig_valid {
         return (
@@ -6044,6 +6050,10 @@ mod tests {
             expires_at,
             current_controller_signature: String::new(),
             next_controller_signature: String::new(),
+            current_controller_pq_pubkey: None,
+            current_controller_pq_signature: None,
+            next_controller_pq_pubkey: None,
+            next_controller_pq_signature: None,
             authority_proof_digest: String::new(),
             authority_certificate: None,
         };
@@ -6501,6 +6511,8 @@ mod tests {
             key_bundle: req.key_bundle.clone().unwrap_or_default(),
             pgp_signature: req.pgp_signature.clone().unwrap_or_default(),
             pgp_public_key: req.pgp_public_key.clone().unwrap_or_default(),
+            publisher_pq_pubkeys: req.publisher_pq_pubkeys.clone(),
+            pq_signatures: req.pq_signatures.clone(),
         }
     }
 

@@ -710,7 +710,8 @@ pub async fn verify_publish_auth(
     request: &PublishRequest,
 ) -> Result<(), AdmissionError> {
     validate_package_id(request)?;
-    verify_publish_sig(request)
+    let policy = next_block_publisher_policy(state).await;
+    verify_publish_sig_at(request, policy)
         .map_err(|error| AdmissionError::InvalidPublisherSignature(error.to_string()))?;
 
     // CR-01: dual identity binding is fail-closed. A deployment must opt in to
@@ -803,7 +804,8 @@ pub async fn precheck_p2p_submission(
     if request.shielded && !common::shielded_publish_enabled() {
         return P2pSubmissionPrecheck::Reject("shielded publish is disabled on this node".into());
     }
-    if let Err(err) = verify_publish_sig(request) {
+    let policy = next_block_publisher_policy(state).await;
+    if let Err(err) = verify_publish_sig_at(request, policy) {
         return P2pSubmissionPrecheck::Reject(format!("invalid publisher signature: {err}"));
     }
 
@@ -898,7 +900,32 @@ pub async fn precheck_p2p_submission(
     P2pSubmissionPrecheck::Valid
 }
 
+/// [`verify_publish_sig_at`] without a height: Ed25519 or hybrid signers.
+#[cfg(test)]
 pub(crate) fn verify_publish_sig(req: &PublishRequest) -> anyhow::Result<()> {
+    verify_publish_sig_at(
+        req,
+        common::publisher_signature::PublisherSignaturePolicy::Ed25519OrHybrid,
+    )
+}
+
+/// The policy that applies to a request admitted for the next block.
+async fn next_block_publisher_policy(
+    state: &SharedState,
+) -> common::publisher_signature::PublisherSignaturePolicy {
+    let s = state.read().await;
+    let next_height = s.chain.tip_height().unwrap_or(0).saturating_add(1);
+    s.config.publisher_signature_policy_at(next_height)
+}
+
+/// Verify the publisher signatures of a request. Publisher authorization v4
+/// signers may sign Ed25519 or hybrid as `policy` allows (ADR-017 §10.11);
+/// older versions are Ed25519 only. Chain-state key bindings are checked
+/// when the block is validated.
+pub(crate) fn verify_publish_sig_at(
+    req: &PublishRequest,
+    policy: common::publisher_signature::PublisherSignaturePolicy,
+) -> anyhow::Result<()> {
     use common::crypto::{PublicKey, Signature, SignatureScheme, VerifyMode};
 
     if req.publisher_address.trim().is_empty() {
@@ -912,6 +939,38 @@ pub(crate) fn verify_publish_sig(req: &PublishRequest) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("Invalid Ed25519 public key"))?;
 
     let msg = publisher_signature_message(req)?;
+
+    if req.publisher_authorization_version == 4 {
+        let authorization = common::PublisherAuthorizationV1::from_publish_request(req);
+        if req.signatures.len() != req.publisher_pubkeys.len() {
+            anyhow::bail!(
+                "Signature count ({}) does not match pubkey count ({})",
+                req.signatures.len(),
+                req.publisher_pubkeys.len()
+            );
+        }
+        authorization
+            .validate_hybrid_signers()
+            .map_err(anyhow::Error::msg)?;
+        let (valid, primary_signed) = authorization.count_valid_signatures(&msg, policy);
+        if valid < req.threshold {
+            anyhow::bail!(
+                "Multi-sig verification failed: only {}/{} valid signatures (need {})",
+                valid,
+                req.publisher_pubkeys.len(),
+                req.threshold
+            )
+        }
+        if !primary_signed {
+            anyhow::bail!(
+                "Multi-sig verification failed: the declared namespace controller key did not sign"
+            )
+        }
+        return Ok(());
+    }
+    if !req.publisher_pq_pubkeys.is_empty() || !req.pq_signatures.is_empty() {
+        anyhow::bail!("Hybrid publisher signatures require publisher authorization v4");
+    }
 
     // Single-signature fallback.
     if req.publisher_pubkeys.is_empty() {
@@ -1043,7 +1102,7 @@ fn publisher_signature_message(req: &PublishRequest) -> anyhow::Result<String> {
             .as_ref()
             .map(|value| common::sha256_hex(value.as_bytes()))
             .unwrap_or_default();
-        return Ok(common::publish_signature_message_v4(
+        let base = common::publish_signature_message_v4(
             &req.publisher_chain_id,
             &req.publisher_genesis_hash,
             &req.publisher_staking_contract,
@@ -1066,6 +1125,17 @@ fn publisher_signature_message(req: &PublishRequest) -> anyhow::Result<String> {
             &req.publisher_pubkeys,
             &proof_digest,
             &certificate_digest,
+        );
+        // ADR-017 §10.11: the same key-id lines as
+        // `PublisherAuthorizationV1::signing_message`, so every signer and
+        // the EVM signature cover the named ML-DSA-44 keys.
+        return Ok(common::publisher_signature::bind_pq_keys(
+            &base,
+            req.publisher_pubkeys
+                .iter()
+                .zip(&req.publisher_pq_pubkeys)
+                .filter(|(_, pq)| !pq.is_empty())
+                .map(|(ed, pq)| (ed.as_str(), pq.as_str())),
         ));
     }
     if !req.publisher_nonce.trim().is_empty()

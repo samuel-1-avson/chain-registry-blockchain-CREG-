@@ -119,6 +119,55 @@ export function txDisplayStatus(tx, { finalized = false, included = false } = {}
   return { label: 'pending', variant: 'info' }
 }
 
+function present(value) {
+  return typeof value === 'string' && value.length > 0
+}
+
+// ADR-017 §10.11: how many publisher, controller or revoker signatures a
+// transaction carries and how many of them are hybrid Ed25519 + ML-DSA-44.
+// `null` for transactions without such a signature.
+function signerCounts(tx) {
+  switch (tx?.type) {
+    case 'publish_authorized_v1': {
+      const auth = tx.authorization && typeof tx.authorization === 'object' ? tx.authorization : {}
+      const signatures = Array.isArray(auth.signatures) ? auth.signatures : []
+      const pq = Array.isArray(auth.pq_signatures) ? auth.pq_signatures : []
+      const signed = signatures.map((signature, i) => [present(signature), present(pq[i])])
+        .filter(([didSign]) => didSign)
+      return { total: signed.length, hybrid: signed.filter(([, isHybrid]) => isHybrid).length }
+    }
+    case 'namespace_lifecycle_v2': {
+      const hybrid = []
+      if (tx.action !== 'recover') hybrid.push(present(tx.current_controller_pq_signature))
+      hybrid.push(present(tx.next_controller_pq_signature))
+      return { total: hybrid.length, hybrid: hybrid.filter(Boolean).length }
+    }
+    case 'revoke_v2':
+      return { total: 1, hybrid: present(tx.request?.pq_signature) ? 1 : 0 }
+    // Pre-CR-07 kinds are Ed25519 only.
+    case 'publish':
+    case 'rotate_publisher_key':
+    case 'namespace_lifecycle':
+      return { total: 1, hybrid: 0 }
+    default:
+      return null
+  }
+}
+
+/**
+ * Signature scheme of a transaction's publisher, controller or revoker
+ * signatures as `{ label, variant }`: `hybrid` when every signer signed
+ * Ed25519 + ML-DSA-44, `mixed` when some did, `Ed25519` otherwise. `null`
+ * for transactions without such signatures.
+ */
+export function signerSchemeLabel(tx) {
+  const counts = signerCounts(tx)
+  if (!counts) return null
+  if (counts.total > 0 && counts.hybrid === counts.total) return { label: 'hybrid', variant: 'success' }
+  if (counts.hybrid > 0) return { label: 'mixed', variant: 'warning' }
+  return { label: 'Ed25519', variant: 'muted' }
+}
+
 export function normalizeTransaction(tx) {
   const record = tx.record || tx
   const id = record.id || {}

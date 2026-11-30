@@ -736,6 +736,12 @@ pub struct AuthorityChallengeV1 {
     /// authority observation. It signs `signing_message()` and is deliberately
     /// excluded from that message.
     pub next_controller_signature: String,
+    /// ADR-017 §10.11: the successor's ML-DSA-44 key. Its key id is bound
+    /// into the intent, so the Ed25519 signature and the upstream artifact
+    /// both cover it; the successor proves possession on chain with its
+    /// first hybrid signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_controller_pq_pubkey: Option<String>,
 }
 
 impl AuthorityChallengeV1 {
@@ -744,18 +750,23 @@ impl AuthorityChallengeV1 {
     }
 
     pub fn signing_message(&self) -> String {
-        namespace_authority_intent_message_v1(
-            &self.chain_id,
-            &self.genesis_hash,
-            self.purpose,
-            &self.namespace,
-            &self.current_controller_ed25519_pubkey,
-            &self.current_controller_evm_address,
-            &self.next_controller_ed25519_pubkey,
-            &self.next_controller_evm_address,
-            self.nonce,
-            self.issued_at,
-            self.expires_at,
+        common::publisher_signature::bind_pq_keys(
+            &namespace_authority_intent_message_v1(
+                &self.chain_id,
+                &self.genesis_hash,
+                self.purpose,
+                &self.namespace,
+                &self.current_controller_ed25519_pubkey,
+                &self.current_controller_evm_address,
+                &self.next_controller_ed25519_pubkey,
+                &self.next_controller_evm_address,
+                self.nonce,
+                self.issued_at,
+                self.expires_at,
+            ),
+            self.next_controller_pq_pubkey
+                .as_deref()
+                .map(|pq| (self.next_controller_ed25519_pubkey.as_str(), pq)),
         )
     }
 
@@ -796,6 +807,15 @@ impl AuthorityChallengeV1 {
         {
             return Err(AuthorityAdapterError::InvalidRequest(
                 "challenge successor controller is invalid",
+            ));
+        }
+        if self
+            .next_controller_pq_pubkey
+            .as_deref()
+            .is_some_and(|key| !common::publisher_signature::is_mldsa44_pubkey_hex(key))
+        {
+            return Err(AuthorityAdapterError::InvalidRequest(
+                "challenge successor ML-DSA-44 key is not canonical",
             ));
         }
         match self.purpose {
@@ -1072,6 +1092,7 @@ impl VerifiedAuthorityObservation {
             current_controller_evm_address: self.challenge.current_controller_evm_address.clone(),
             next_controller_ed25519_pubkey: self.challenge.next_controller_ed25519_pubkey.clone(),
             next_controller_evm_address: self.challenge.next_controller_evm_address.clone(),
+            next_controller_pq_pubkey: self.challenge.next_controller_pq_pubkey.clone(),
             authority_nonce: self.challenge.nonce,
             authority_intent_digest: self.challenge.digest(),
             authority_proof: self.proof,
@@ -1827,6 +1848,7 @@ mod tests {
             issued_at: NOW - 10,
             expires_at: NOW + 300,
             next_controller_signature: String::new(),
+            next_controller_pq_pubkey: None,
         };
         challenge.next_controller_signature = hex::encode(
             next_controller

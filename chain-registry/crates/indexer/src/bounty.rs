@@ -538,6 +538,8 @@ mod tests {
                     revoker_pubkey: "fixture-key".into(),
                     signature: "fixture-signature".into(),
                     signature_version: 1,
+                    revoker_pq_pubkey: None,
+                    pq_signature: None,
                 },
                 evidence_hash: "ff".repeat(32),
                 witness: Some(witness),

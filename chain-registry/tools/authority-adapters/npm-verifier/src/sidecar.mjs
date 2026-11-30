@@ -51,6 +51,10 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const SHA512 = /^[0-9a-f]{128}$/;
 const ED25519_KEY = /^[0-9a-f]{64}$/;
 const ED25519_SIGNATURE = /^[0-9a-f]{128}$/;
+// ADR-017 section 10.11: a 1,312-byte ML-DSA-44 public key, lowercase hex.
+const MLDSA44_KEY = /^[0-9a-f]{2624}$/;
+const KEY_ID_DOMAIN = "creg-key-id-v1";
+const PQ_KEY_ID_LINE_PREFIX = "creg-pq-key-id-v1:";
 const EVM_ADDRESS = /^0x[0-9a-f]{40}$/;
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const KEY_ID = /^SHA256:[A-Za-z0-9+/]{43}$/;
@@ -96,6 +100,7 @@ const CHALLENGE_KEYS = [
   "purpose",
   "schema_version",
 ];
+const CHALLENGE_OPTIONAL_KEYS = ["next_controller_pq_pubkey"];
 const POLICY_KEYS = [
   "adapter_id",
   "adapter_version",
@@ -293,30 +298,63 @@ function canonicalNamespace(value) {
   return namespace;
 }
 
-function authorityIntent(challenge) {
-  return Buffer.from(
-    [
-      "creg-namespace-authority-intent-v1",
-      "service:creg-package-ownership",
-      `purpose:${challenge.purpose}`,
-      `document:${challenge.challenge_document}`,
-      `chain_id:${challenge.chain_id}`,
-      `genesis_hash:${challenge.genesis_hash}`,
-      `namespace:${challenge.namespace}`,
-      `current_ed25519_pubkey:${challenge.current_controller_ed25519_pubkey}`,
-      `current_evm_address:${challenge.current_controller_evm_address}`,
-      `next_ed25519_pubkey:${challenge.next_controller_ed25519_pubkey}`,
-      `next_evm_address:${challenge.next_controller_evm_address}`,
-      `nonce:${challenge.nonce}`,
-      `issued_at:${challenge.issued_at}`,
-      `expires_at:${challenge.expires_at}`,
-    ].join("\n"),
-    "utf8",
-  );
+// ADR-017 key id of a hybrid key: sha256("creg-key-id-v1" || 0x00 ||
+// ed25519 || mldsa44), lowercase hex.
+export function hybridKeyId(ed25519Hex, mldsa44Hex) {
+  return createHash("sha256")
+    .update(Buffer.from(KEY_ID_DOMAIN, "utf8"))
+    .update(Buffer.from([0]))
+    .update(Buffer.from(ed25519Hex, "hex"))
+    .update(Buffer.from(mldsa44Hex, "hex"))
+    .digest("hex");
+}
+
+export function authorityIntent(challenge) {
+  const lines = [
+    "creg-namespace-authority-intent-v1",
+    "service:creg-package-ownership",
+    `purpose:${challenge.purpose}`,
+    `document:${challenge.challenge_document}`,
+    `chain_id:${challenge.chain_id}`,
+    `genesis_hash:${challenge.genesis_hash}`,
+    `namespace:${challenge.namespace}`,
+    `current_ed25519_pubkey:${challenge.current_controller_ed25519_pubkey}`,
+    `current_evm_address:${challenge.current_controller_evm_address}`,
+    `next_ed25519_pubkey:${challenge.next_controller_ed25519_pubkey}`,
+    `next_evm_address:${challenge.next_controller_evm_address}`,
+    `nonce:${challenge.nonce}`,
+    `issued_at:${challenge.issued_at}`,
+    `expires_at:${challenge.expires_at}`,
+  ];
+  // ADR-017 section 10.11: a hybrid successor's ML-DSA-44 key is bound by
+  // one final key-id line, exactly as the node builds the intent. A
+  // classical challenge keeps its bytes.
+  if (challenge.next_controller_pq_pubkey !== undefined) {
+    lines.push(
+      PQ_KEY_ID_LINE_PREFIX +
+        hybridKeyId(
+          challenge.next_controller_ed25519_pubkey,
+          challenge.next_controller_pq_pubkey,
+        ),
+    );
+  }
+  return Buffer.from(lines.join("\n"), "utf8");
 }
 
 export function validateChallenge(value, now) {
-  const challenge = requireObject(value, "request.challenge", CHALLENGE_KEYS);
+  const challenge = requireObjectOptional(
+    value,
+    "request.challenge",
+    CHALLENGE_KEYS,
+    CHALLENGE_OPTIONAL_KEYS,
+  );
+  if (
+    challenge.next_controller_pq_pubkey !== undefined &&
+    (typeof challenge.next_controller_pq_pubkey !== "string" ||
+      !MLDSA44_KEY.test(challenge.next_controller_pq_pubkey))
+  ) {
+    reject("challenge next-controller ML-DSA-44 key is invalid");
+  }
   if (challenge.schema_version !== 1) {
     reject("challenge schema version is unsupported");
   }

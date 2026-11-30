@@ -89,6 +89,11 @@ message SubmitRequest {
     string key_bundle = 31;
     string pgp_signature = 32;
     string pgp_public_key = 33;
+    // ADR-017 section 10.11: ML-DSA-44 keys and signature halves aligned with
+    // publisher_pubkeys / signatures ("" for an Ed25519-only signer). Empty
+    // when no signer is hybrid. Publisher authorization v4 only.
+    repeated string publisher_pq_pubkeys = 34;
+    repeated string pq_signatures = 35;
 }
 
 message SubmitResponse {
