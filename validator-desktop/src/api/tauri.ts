@@ -270,6 +270,23 @@ export type AiConfigCheckReportV1 = {
   warnings: string[];
 };
 
+/** An AI config file with the revision a later save must match. */
+export type AiConfigDocument = {
+  path: string;
+  exists: boolean;
+  text: string | null;
+  revision: string | null;
+  size_bytes: number | null;
+  modified_unix_ms: number | null;
+  report: AiConfigCheckReportV1 | null;
+};
+
+export type AgentConfigRevision = {
+  config_sha256: string | null;
+  config_path: string | null;
+  reported: boolean;
+};
+
 export type DesktopDoctorReport = {
   schema_version: number;
   ok: boolean;
@@ -451,10 +468,22 @@ export const desktopApi = {
     }),
   checkAiConfig: (configPath?: string, tomlText?: string) =>
     invoke<AiConfigCheckReportV1>("check_ai_config", { configPath, tomlText }),
-  readAiConfig: (configPath: string) =>
-    invoke<string>("read_ai_config", { configPath }),
-  saveAiConfig: (configPath: string, tomlText: string) =>
-    invoke<AiConfigCheckReportV1>("save_ai_config", { configPath, tomlText }),
+  loadAiConfig: (configPath: string) =>
+    invoke<AiConfigDocument>("load_ai_config", { configPath }),
+  saveAiConfig: (
+    configPath: string,
+    tomlText: string,
+    expectedRevision: string | null,
+    createNew: boolean,
+  ) =>
+    invoke<AiConfigDocument>("save_ai_config", {
+      configPath,
+      tomlText,
+      expectedRevision,
+      createNew,
+    }),
+  getAgentConfigRevision: (operatorKeyFile?: string) =>
+    invoke<AgentConfigRevision>("get_agent_config_revision", { operatorKeyFile }),
   probeAiProviders: (operatorKeyFile?: string, provider?: string) =>
     invoke<ProviderProbeReportV1>("probe_ai_providers", {
       operatorKeyFile,

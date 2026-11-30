@@ -16,6 +16,7 @@ import { EvidenceView } from "./views/EvidenceView";
 import { AdmissionCell } from "./components/AdmissionCell";
 import { formatAge } from "./model/admission.ts";
 import { draftMatches, type SelectedTarget, type TargetDraft } from "./model/runtimeTarget.ts";
+import { initialAiEditor, isDirty, type AiEditorState } from "./model/aiEditor.ts";
 
 type TabId = "zones" | "ai" | "logs" | "evidence" | "settings";
 
@@ -66,6 +67,8 @@ export function App() {
   const [sseUrl, setSseUrl] = useState("http://127.0.0.1:8090/v1/index/events");
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
   const [selectedTarget, setSelectedTarget] = useState<SelectedTarget | null>(null);
+  // The AI editor draft lives here so switching tabs never discards it.
+  const [aiEditor, setAiEditor] = useState<AiEditorState>(initialAiEditor);
   const [logTarget, setLogTarget] = useState<LogTarget | null>(null);
   const [r7Runtimes, setR7Runtimes] = useState<R7RuntimeStatus[] | null>(null);
   const [r7Error, setR7Error] = useState<string | null>(null);
@@ -219,6 +222,7 @@ export function App() {
               onClick={() => setTab(id)}
             >
               {label}
+              {id === "ai" && isDirty(aiEditor) && <span className="pill pill-warn small" style={{ marginLeft: 6 }}>unsaved</span>}
             </button>
           ))}
         </nav>
@@ -361,6 +365,8 @@ export function App() {
               aiConfigPath={aiConfigPath}
               setAiConfigPath={setAiConfigPath}
               operatorKeyFile={operatorKeyFile}
+              editor={aiEditor}
+              setEditor={setAiEditor}
             />
           )}
 

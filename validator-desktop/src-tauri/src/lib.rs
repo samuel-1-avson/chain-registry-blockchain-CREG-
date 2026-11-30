@@ -14,7 +14,7 @@ use runtime::{EnvironmentInfo, R7RuntimeStatus};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use zone_ipc::ProviderProbeReportV1;
-use zones::DesktopDoctorReport;
+use zones::{AgentConfigRevision, AiConfigDocument, DesktopDoctorReport};
 
 #[tauri::command]
 async fn detect_environment() -> EnvironmentInfo {
@@ -153,15 +153,43 @@ fn check_ai_config(
     zones::check_ai_config_file(path.as_deref()).map_err(|e| format!("{e:#}"))
 }
 
+/// Load the AI config with its revision; text is returned only for a file
+/// that parses as `validator-ai.toml` and holds no inline secret.
 #[tauri::command]
-fn read_ai_config(config_path: String) -> Result<String, String> {
-    zones::read_ai_config_text(&PathBuf::from(config_path.trim())).map_err(|e| format!("{e:#}"))
+fn load_ai_config(config_path: String) -> Result<AiConfigDocument, String> {
+    zones::load_ai_config_document(&PathBuf::from(config_path.trim())).map_err(err_text)
+}
+
+/// Save only over the revision that was loaded, or create a missing file
+/// when `create_new` is set.
+#[tauri::command]
+fn save_ai_config(
+    config_path: String,
+    toml_text: String,
+    expected_revision: Option<String>,
+    create_new: bool,
+) -> Result<AiConfigDocument, String> {
+    zones::save_ai_config_document(
+        &PathBuf::from(config_path.trim()),
+        &toml_text,
+        expected_revision.as_deref(),
+        create_new,
+    )
+    .map_err(err_text)
 }
 
 #[tauri::command]
-fn save_ai_config(config_path: String, toml_text: String) -> Result<AiConfigCheckReportV1, String> {
-    zones::save_ai_config_text(&PathBuf::from(config_path.trim()), &toml_text)
-        .map_err(|e| format!("{e:#}"))
+async fn get_agent_config_revision(
+    operator_key_file: Option<String>,
+) -> Result<AgentConfigRevision, String> {
+    let key = operator_key_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    zones::running_agent_config_revision(key.as_deref())
+        .await
+        .map_err(err_text)
 }
 
 #[tauri::command]
@@ -310,8 +338,9 @@ pub fn run() {
             get_r7_logs,
             run_validator_doctor,
             check_ai_config,
-            read_ai_config,
+            load_ai_config,
             save_ai_config,
+            get_agent_config_revision,
             probe_ai_providers,
             fetch_node_overview,
             fetch_quarantine_queue,
