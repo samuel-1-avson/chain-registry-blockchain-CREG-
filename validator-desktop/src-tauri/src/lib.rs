@@ -1,13 +1,16 @@
 pub mod admission;
 pub mod chain_client;
+pub mod command;
 pub mod http;
+pub mod lifecycle;
 pub mod runtime;
 pub mod zones;
 
 use ai_config::AiConfigCheckReportV1;
 use chain_client::{NodeOverview, PackageEvidenceBundle, QuarantineQueueView, SseStreamHandle};
+use lifecycle::{LogSnapshot, RuntimeMode, RuntimeStatus, RuntimeTarget, SharedLifecycle};
 use registry_view::index::CommitteeDiversityV1;
-use runtime::{EnvironmentInfo, R7RuntimeStatus, RuntimeMode, RuntimeState, RuntimeStatus};
+use runtime::{EnvironmentInfo, R7RuntimeStatus};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use zone_ipc::ProviderProbeReportV1;
@@ -32,55 +35,88 @@ async fn get_r7_runtime_status() -> Result<Vec<R7RuntimeStatus>, String> {
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-async fn get_runtime_status(
-    state: State<'_, RuntimeState>,
-    mode: Option<RuntimeMode>,
-    compose_file: Option<String>,
-) -> Result<RuntimeStatus, String> {
-    Ok(runtime::get_runtime_status(&state, mode, compose_file.as_deref()).await)
+fn err_text(error: anyhow::Error) -> String {
+    format!("{error:#}")
 }
 
+/// Resolve and register a runtime target. Paths are accepted only here; every
+/// later operation names the returned immutable target ID.
 #[tauri::command]
-async fn start_validator(
-    state: State<'_, RuntimeState>,
+async fn resolve_runtime_target(
+    state: State<'_, SharedLifecycle>,
     mode: RuntimeMode,
     compose_file: Option<String>,
     supervisor_binary: Option<String>,
-    args: Option<Vec<String>>,
-) -> Result<RuntimeStatus, String> {
-    runtime::start_validator(
+    operator_key_file: Option<String>,
+) -> Result<RuntimeTarget, String> {
+    let repo_root = runtime::find_repo_root();
+    lifecycle::resolve_target(
         &state,
         mode,
         compose_file.as_deref(),
         supervisor_binary.as_deref(),
-        args,
+        operator_key_file.as_deref(),
+        repo_root.as_deref(),
     )
     .await
-    .map_err(|e| format!("{e:#}"))
+    .map_err(err_text)
 }
 
 #[tauri::command]
-async fn stop_validator(
-    state: State<'_, RuntimeState>,
-    mode: RuntimeMode,
-    compose_file: Option<String>,
+async fn get_runtime_status(
+    state: State<'_, SharedLifecycle>,
+    target_id: String,
 ) -> Result<RuntimeStatus, String> {
-    runtime::stop_validator(&state, mode, compose_file.as_deref())
+    lifecycle::status(&state, &target_id)
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(err_text)
+}
+
+#[tauri::command]
+async fn start_runtime(
+    state: State<'_, SharedLifecycle>,
+    target_id: String,
+) -> Result<RuntimeStatus, String> {
+    lifecycle::start(&state, &target_id).await.map_err(err_text)
+}
+
+/// Stop services but keep containers, networks and volumes.
+#[tauri::command]
+async fn stop_runtime(
+    state: State<'_, SharedLifecycle>,
+    target_id: String,
+) -> Result<RuntimeStatus, String> {
+    lifecycle::stop(&state, &target_id).await.map_err(err_text)
+}
+
+/// Remove a Compose project's containers and networks after explicit confirmation.
+#[tauri::command]
+async fn teardown_runtime(
+    state: State<'_, SharedLifecycle>,
+    target_id: String,
+    confirm_project: String,
+) -> Result<RuntimeStatus, String> {
+    lifecycle::teardown(&state, &target_id, &confirm_project)
+        .await
+        .map_err(err_text)
 }
 
 #[tauri::command]
 async fn get_runtime_logs(
-    state: State<'_, RuntimeState>,
-    mode: RuntimeMode,
-    compose_file: Option<String>,
+    state: State<'_, SharedLifecycle>,
+    target_id: String,
     tail: Option<usize>,
-) -> Result<Vec<String>, String> {
-    runtime::get_runtime_logs(&state, mode, compose_file.as_deref(), tail.unwrap_or(200))
+) -> Result<LogSnapshot, String> {
+    lifecycle::logs(&state, &target_id, tail.unwrap_or(200))
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(err_text)
+}
+
+#[tauri::command]
+async fn get_r7_logs(container_name: String, tail: Option<usize>) -> Result<LogSnapshot, String> {
+    lifecycle::r7_logs(&container_name, tail.unwrap_or(200))
+        .await
+        .map_err(err_text)
 }
 
 #[tauri::command]
@@ -216,7 +252,7 @@ fn build_main_window(
 }
 
 pub fn run() {
-    let runtime_state = RuntimeState::default();
+    let runtime_state: SharedLifecycle = SharedLifecycle::default();
     let sse_handle = SseStreamHandle::default();
     let result = tauri::Builder::default()
         .setup(|app| {
@@ -265,10 +301,13 @@ pub fn run() {
             detect_environment,
             open_validator_onboarding,
             get_r7_runtime_status,
+            resolve_runtime_target,
             get_runtime_status,
-            start_validator,
-            stop_validator,
+            start_runtime,
+            stop_runtime,
+            teardown_runtime,
             get_runtime_logs,
+            get_r7_logs,
             run_validator_doctor,
             check_ai_config,
             read_ai_config,

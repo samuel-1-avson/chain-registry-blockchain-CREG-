@@ -213,6 +213,66 @@ async fn probe_single_zone(bundle: &OperatorIpcKeyBundleV1, zone: ZoneId) -> Zon
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ZoneHealth {
+    pub zone: String,
+    pub ready: bool,
+    pub detail: String,
+}
+
+/// Authenticated `Health` probe of all four zones, concurrently, with a short
+/// deadline. Used to report native supervisor readiness (audit finding 4).
+pub async fn quick_zone_health(operator_key_file: &Path) -> Vec<ZoneHealth> {
+    const DEADLINE: Duration = Duration::from_millis(1500);
+    let bundle = match OperatorIpcKeyBundleV1::read_owner_only(operator_key_file) {
+        Ok(bundle) => bundle,
+        Err(err) => {
+            let detail = format!("operator key bundle unavailable: {err:#}");
+            return VALIDATOR_ZONES_ORDER
+                .iter()
+                .map(|zone| ZoneHealth {
+                    zone: zone.to_string(),
+                    ready: false,
+                    detail: detail.clone(),
+                })
+                .collect();
+        }
+    };
+    let probes = VALIDATOR_ZONES_ORDER.iter().map(|&zone| {
+        let bundle = &bundle;
+        async move {
+            let result = match bundle.client_for(zone) {
+                Ok(client) => {
+                    match tokio::time::timeout(DEADLINE, client.call(1, &ZoneRequest::Health {}))
+                        .await
+                    {
+                        Ok(Ok(ZoneResponse::Health { status, .. })) => {
+                            let ok = matches!(
+                                status.trim().to_ascii_lowercase().as_str(),
+                                "ok" | "healthy" | "ready"
+                            );
+                            (ok, format!("health: {status}"))
+                        }
+                        Ok(Ok(ZoneResponse::Error { code, message })) => {
+                            (false, format!("zone error {code}: {message}"))
+                        }
+                        Ok(Ok(_)) => (false, "unexpected IPC response".to_string()),
+                        Ok(Err(err)) => (false, format!("{err:#}")),
+                        Err(_) => (false, "no answer within 1.5s".to_string()),
+                    }
+                }
+                Err(err) => (false, format!("{err:#}")),
+            };
+            ZoneHealth {
+                zone: zone.to_string(),
+                ready: result.0,
+                detail: result.1,
+            }
+        }
+    });
+    futures_util::future::join_all(probes).await
+}
+
 pub async fn probe_all_zones(
     operator_key_file: Option<&Path>,
     ai_config_path: Option<&Path>,

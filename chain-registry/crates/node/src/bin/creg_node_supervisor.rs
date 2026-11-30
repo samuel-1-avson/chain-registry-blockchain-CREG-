@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use zone_ipc::supervisor_control::{self, SupervisorPhaseV1, SupervisorStatusV1, SupervisorZoneV1};
 use zone_ipc::{
     allowed_inbound_callers, allowed_outbound_targets, link_key_env_var, OperatorIpcKeyBundleV1,
     OperatorZoneEndpointKeyV1, ZoneId, ZoneIpcToken, ZONE_IPC_TOKEN_ENV,
@@ -397,14 +398,106 @@ fn resolve_sibling_bin(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(exe_name))
 }
 
-fn main() -> Result<()> {
-    let parent_env: BTreeMap<String, String> = std::env::vars().collect();
-    let cfg = SupervisorConfig::from_parent_env(&parent_env);
-    let operator_bundle = build_operator_key_bundle(&cfg)?;
-    operator_bundle.write_owner_only(&cfg.operator_key_file)?;
-    let envs = build_zone_child_envs(&parent_env, &cfg)?;
+/// Publishes `supervisor-status.json` next to the operator key bundle so local
+/// tools can observe and stop this instance without being its parent.
+struct StatusPublisher {
+    path: PathBuf,
+    instance_id: String,
+    node_id: String,
+    started_at_unix_ms: i64,
+    last_published_ms: i64,
+}
 
-    let mut children = vec![
+impl StatusPublisher {
+    fn new(cfg: &SupervisorConfig) -> Self {
+        Self {
+            path: supervisor_control::status_path(&cfg.operator_key_file),
+            instance_id: supervisor_control::new_instance_id(),
+            node_id: cfg.node_id.clone(),
+            started_at_unix_ms: supervisor_control::now_unix_ms(),
+            last_published_ms: 0,
+        }
+    }
+
+    fn publish(
+        &mut self,
+        phase: SupervisorPhaseV1,
+        zones: Vec<SupervisorZoneV1>,
+        detail: Option<String>,
+    ) {
+        let now = supervisor_control::now_unix_ms();
+        let status = SupervisorStatusV1 {
+            schema: supervisor_control::STATUS_SCHEMA.to_string(),
+            instance_id: self.instance_id.clone(),
+            pid: std::process::id(),
+            node_id: self.node_id.clone(),
+            started_at_unix_ms: self.started_at_unix_ms,
+            updated_at_unix_ms: now,
+            phase,
+            zones,
+            detail,
+        };
+        // Status is advisory: a write failure must not take the validator down.
+        if let Err(err) = supervisor_control::write_status(&self.path, &status) {
+            eprintln!("warning: could not publish supervisor status: {err:#}");
+        }
+        self.last_published_ms = now;
+    }
+
+    fn heartbeat_due(&self) -> bool {
+        supervisor_control::now_unix_ms() - self.last_published_ms
+            >= supervisor_control::HEARTBEAT_INTERVAL_MS
+    }
+}
+
+fn zone_snapshot(children: &mut [ManagedChild]) -> Vec<SupervisorZoneV1> {
+    children
+        .iter_mut()
+        .map(|managed| SupervisorZoneV1 {
+            name: managed.name.to_string(),
+            pid: Some(managed.child.id()),
+            running: matches!(managed.child.try_wait(), Ok(None)),
+        })
+        .collect()
+}
+
+/// Drain zones in reverse start order (gateway first, sandbox last). On Unix
+/// each zone gets SIGTERM and up to ten seconds before SIGKILL; Windows has no
+/// console-less graceful signal, so zones are terminated directly.
+fn stop_children(children: &mut [ManagedChild]) {
+    const ZONE_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+    for managed in children.iter_mut().rev() {
+        if !matches!(managed.child.try_wait(), Ok(None)) {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            let pid = managed.child.id() as libc::pid_t;
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = managed.child.kill();
+        }
+        let deadline = std::time::Instant::now() + ZONE_DRAIN;
+        loop {
+            match managed.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = managed.child.kill();
+                    let _ = managed.child.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+    }
+}
+
+fn spawn_all_zones(envs: &ZoneChildEnvs) -> Result<Vec<ManagedChild>> {
+    Ok(vec![
         spawn_contained_zone(
             "sandboxd",
             &resolve_sibling_bin("creg-sandboxd"),
@@ -425,17 +518,84 @@ fn main() -> Result<()> {
             &resolve_sibling_bin("creg-gateway"),
             &envs.gateway,
         )?,
-    ];
+    ])
+}
+
+fn main() -> Result<()> {
+    let parent_env: BTreeMap<String, String> = std::env::vars().collect();
+    let cfg = SupervisorConfig::from_parent_env(&parent_env);
+    let operator_bundle = build_operator_key_bundle(&cfg)?;
+    operator_bundle.write_owner_only(&cfg.operator_key_file)?;
+    let envs = build_zone_child_envs(&parent_env, &cfg)?;
+
+    let mut status = StatusPublisher::new(&cfg);
+    // A stop request left over from an earlier run never applies to this one.
+    let _ = supervisor_control::take_stop_request(&status.path, "");
+    status.publish(SupervisorPhaseV1::Starting, Vec::new(), None);
+
+    let mut children = match spawn_all_zones(&envs) {
+        Ok(children) => children,
+        Err(err) => {
+            status.publish(
+                SupervisorPhaseV1::Failed,
+                Vec::new(),
+                Some(format!("{err:#}")),
+            );
+            return Err(err);
+        }
+    };
+    status.publish(
+        SupervisorPhaseV1::Running,
+        zone_snapshot(&mut children),
+        None,
+    );
 
     loop {
-        for managed in &mut children {
-            if let Some(status) = managed.child.try_wait()? {
-                anyhow::bail!(
-                    "zone child '{}' exited unexpectedly with {}",
-                    managed.name,
-                    status
-                );
-            }
+        let exited = children
+            .iter_mut()
+            .find_map(|managed| match managed.child.try_wait() {
+                Ok(None) => None,
+                Ok(Some(code)) => Some(format!(
+                    "zone child '{}' exited unexpectedly with {code}",
+                    managed.name
+                )),
+                Err(err) => Some(format!(
+                    "could not poll zone child '{}': {err}",
+                    managed.name
+                )),
+            });
+        if let Some(detail) = exited {
+            stop_children(&mut children);
+            status.publish(
+                SupervisorPhaseV1::Failed,
+                zone_snapshot(&mut children),
+                Some(detail.clone()),
+            );
+            anyhow::bail!(detail);
+        }
+
+        if supervisor_control::take_stop_request(&status.path, &status.instance_id).unwrap_or(false)
+        {
+            status.publish(
+                SupervisorPhaseV1::Stopping,
+                zone_snapshot(&mut children),
+                None,
+            );
+            stop_children(&mut children);
+            status.publish(
+                SupervisorPhaseV1::Stopped,
+                zone_snapshot(&mut children),
+                Some("stopped by operator request".to_string()),
+            );
+            return Ok(());
+        }
+
+        if status.heartbeat_due() {
+            status.publish(
+                SupervisorPhaseV1::Running,
+                zone_snapshot(&mut children),
+                None,
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }

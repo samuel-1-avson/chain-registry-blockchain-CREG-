@@ -13,19 +13,73 @@ export type EnvironmentInfo = {
   default_ai_config_path: string;
 };
 
-export type RuntimeContainerStatus = {
+export type TargetSpec =
+  | {
+      kind: "compose_project";
+      compose_file: string;
+      project: string;
+      docker_context: string;
+      services: string[];
+    }
+  | {
+      kind: "native_supervisor";
+      binary: string;
+      working_dir: string | null;
+      operator_key_file: string;
+      status_file: string;
+    };
+
+/** A resolved runtime with an immutable ID; every operation names this ID. */
+export type RuntimeTarget = {
+  id: string;
+  mode: RuntimeMode;
+  label: string;
+  spec: TargetSpec;
+  start_blockers: string[];
+  resolved_at_unix_ms: number;
+};
+
+export type RuntimePhase =
+  | "stopped"
+  | "starting"
+  | "partial"
+  | "running"
+  | "stopping"
+  | "exited"
+  | "unknown";
+
+export type ServiceStatus = {
   name: string;
   state: string;
-  status: string;
+  health: string | null;
+  detail: string;
+  ready: boolean;
+  expected: boolean;
 };
 
 export type RuntimeStatus = {
+  target_id: string;
   mode: RuntimeMode;
-  running: boolean;
+  phase: RuntimePhase;
+  ownership: "docker" | "console" | "supervisor" | "none";
+  expected_services: number;
+  ready_services: number;
+  services: ServiceStatus[];
   pid: number | null;
-  started_at_unix: number | null;
-  containers: RuntimeContainerStatus[];
+  started_at_unix_ms: number | null;
+  observed_at_unix_ms: number;
+  operation: { id: number; kind: string; started_at_unix_ms: number } | null;
   last_error: string | null;
+  notes: string[];
+};
+
+export type LogSnapshot = {
+  target_id: string;
+  source: string;
+  lines: string[];
+  truncated: boolean;
+  observed_at_unix_ms: number;
+  instance_started_at_unix_ms: number | null;
 };
 
 export type AdmissionSource = "local_node" | "public_observer";
@@ -169,6 +223,9 @@ export type ZoneCapabilitiesV1 =
       spent_today_usd: number;
       ipfs_configured: boolean;
       sandbox_ipc_configured: boolean;
+      /** SHA-256 of the validator-ai.toml bytes the running agent loaded. */
+      config_sha256?: string | null;
+      config_path?: string | null;
     };
 
 export type ZoneCapabilityReportV1 = {
@@ -371,18 +428,22 @@ export const desktopApi = {
   openValidatorOnboarding: (containerName?: string) =>
     invoke<void>("open_validator_onboarding", { containerName }),
   getR7RuntimeStatus: () => invoke<R7RuntimeStatus[]>("get_r7_runtime_status"),
-  getRuntimeStatus: (mode?: RuntimeMode, composeFile?: string) =>
-    invoke<RuntimeStatus>("get_runtime_status", { mode, composeFile }),
-  startValidator: (args: {
+  resolveRuntimeTarget: (args: {
     mode: RuntimeMode;
     composeFile?: string;
     supervisorBinary?: string;
-    args?: string[];
-  }) => invoke<RuntimeStatus>("start_validator", args),
-  stopValidator: (mode: RuntimeMode, composeFile?: string) =>
-    invoke<RuntimeStatus>("stop_validator", { mode, composeFile }),
-  getRuntimeLogs: (mode: RuntimeMode, composeFile?: string, tail = 200) =>
-    invoke<string[]>("get_runtime_logs", { mode, composeFile, tail }),
+    operatorKeyFile?: string;
+  }) => invoke<RuntimeTarget>("resolve_runtime_target", args),
+  getRuntimeStatus: (targetId: string) =>
+    invoke<RuntimeStatus>("get_runtime_status", { targetId }),
+  startRuntime: (targetId: string) => invoke<RuntimeStatus>("start_runtime", { targetId }),
+  stopRuntime: (targetId: string) => invoke<RuntimeStatus>("stop_runtime", { targetId }),
+  teardownRuntime: (targetId: string, confirmProject: string) =>
+    invoke<RuntimeStatus>("teardown_runtime", { targetId, confirmProject }),
+  getRuntimeLogs: (targetId: string, tail = 200) =>
+    invoke<LogSnapshot>("get_runtime_logs", { targetId, tail }),
+  getR7Logs: (containerName: string, tail = 200) =>
+    invoke<LogSnapshot>("get_r7_logs", { containerName, tail }),
   runValidatorDoctor: (operatorKeyFile?: string, aiConfigPath?: string) =>
     invoke<DesktopDoctorReport>("run_validator_doctor", {
       operatorKeyFile,

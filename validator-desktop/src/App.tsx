@@ -11,10 +11,11 @@ import {
 } from "./api/tauri";
 import { ZonesView } from "./views/ZonesView";
 import { AiConfigView } from "./views/AiConfigView";
-import { LogsStreamView } from "./views/LogsStreamView";
+import { LogsStreamView, type LogTarget } from "./views/LogsStreamView";
 import { EvidenceView } from "./views/EvidenceView";
 import { AdmissionCell } from "./components/AdmissionCell";
 import { formatAge } from "./model/admission.ts";
+import { draftMatches, type SelectedTarget, type TargetDraft } from "./model/runtimeTarget.ts";
 
 type TabId = "zones" | "ai" | "logs" | "evidence" | "settings";
 
@@ -64,6 +65,8 @@ export function App() {
   const [indexerUrl, setIndexerUrl] = useState("http://127.0.0.1:8090");
   const [sseUrl, setSseUrl] = useState("http://127.0.0.1:8090/v1/index/events");
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
+  const [selectedTarget, setSelectedTarget] = useState<SelectedTarget | null>(null);
+  const [logTarget, setLogTarget] = useState<LogTarget | null>(null);
   const [r7Runtimes, setR7Runtimes] = useState<R7RuntimeStatus[] | null>(null);
   const [r7Error, setR7Error] = useState<string | null>(null);
   const r7CheckInFlight = useRef(false);
@@ -72,8 +75,8 @@ export function App() {
   const [events, setEvents] = useState<SseEnvelopeV2[]>([]);
   const [sseState, setSseState] = useState("idle");
   const [busy, setBusy] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [onboardingStatus, setOnboardingStatus] = useState<string | null>(null);
+  const [envError, setEnvError] = useState<string | null>(null);
 
   const [r7UpdatedAt, setR7UpdatedAt] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -108,20 +111,17 @@ export function App() {
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    desktopApi.detectEnvironment().then((info) => {
-      setEnv(info);
-      setComposeFile(info.compose_file ?? "");
-      setSupervisorBinary(info.supervisor_binary ?? "");
-      setOperatorKeyFile(info.default_operator_key_file);
-      setAiConfigPath(info.default_ai_config_path);
-      desktopApi
-        .getRuntimeStatus(
-          info.compose_file ? "docker_compose" : "local_supervisor",
-          info.compose_file ?? undefined,
-        )
-        .then(setRuntimeStatus)
-        .catch(() => {});
-    });
+    desktopApi
+      .detectEnvironment()
+      .then((info) => {
+        setEnv(info);
+        // Detected defaults only fill fields the operator has not edited yet.
+        setComposeFile((prev) => prev || (info.compose_file ?? ""));
+        setSupervisorBinary((prev) => prev || (info.supervisor_binary ?? ""));
+        setOperatorKeyFile((prev) => prev || info.default_operator_key_file);
+        setAiConfigPath((prev) => prev || info.default_ai_config_path);
+      })
+      .catch((err) => setEnvError(String(err)));
 
     const unlistenPromises = [
       desktopApi.onSseEvent((ev) => {
@@ -154,6 +154,23 @@ export function App() {
   else if (r7Runtimes) {
     r7Label = `${runningR7.length} running · ${inactiveR7.length} inactive${r7Error ? " (stale)" : ""}`;
   } else if (r7Error) r7Label = "Status unavailable";
+
+  const draft: TargetDraft = { mode, composeFile, supervisorBinary, operatorKeyFile };
+  const logTargets: LogTarget[] = [
+    ...(selectedTarget && draftMatches(selectedTarget, draft)
+      ? [{ kind: "runtime" as const, id: selectedTarget.target.id, label: `Advanced runtime · ${selectedTarget.target.label}` }]
+      : []),
+    ...runningR7.map((node) => ({
+      kind: "r7" as const,
+      id: node.container_name,
+      label: `R7 ${node.node_id} (${node.container_name})`,
+    })),
+  ];
+
+  const showValidatorLogs = (node: R7RuntimeStatus) => {
+    setLogTarget({ kind: "r7", id: node.container_name, label: `R7 ${node.node_id} (${node.container_name})` });
+    setTab("logs");
+  };
 
   const selectNode = (url: string) => {
     setNodeUrl(url);
@@ -198,6 +215,7 @@ export function App() {
               key={id}
               type="button"
               className={`nav-btn ${tab === id ? "nav-btn-active" : ""}`}
+              aria-current={tab === id ? "page" : undefined}
               onClick={() => setTab(id)}
             >
               {label}
@@ -223,6 +241,7 @@ export function App() {
         </header>
 
         <main className="main">
+          {envError && <div className="alert alert-warn">Environment detection failed: {envError}</div>}
           {!isTauriRuntime() && (
             <div className="alert alert-warn">
               Running outside the Tauri desktop shell (browser preview mode). IPC commands require launching via{" "}
@@ -282,11 +301,17 @@ export function App() {
                                 <div>Wallet <code className="r7-identity-value">{node.certified_identity.evm_address}</code></div>
                                 <div>Public key <code className="r7-identity-value">{node.certified_identity.ed25519_pubkey}</code></div>
                               </details>}
-                              <button type="button" className="btn"
-                              disabled={!node.health || Boolean(busy)}
-                              onClick={() => void openOnboarding(node.container_name)}>
-                              Manage existing validator
-                              </button>
+                              <div className="toolbar">
+                                <button type="button" className="btn"
+                                  disabled={!node.health || Boolean(busy)}
+                                  onClick={() => void openOnboarding(node.container_name)}>
+                                  Manage existing validator
+                                </button>
+                                <button type="button" className="btn" onClick={() => showValidatorLogs(node)}
+                                  aria-label={`Show logs for ${node.node_id}`}>
+                                  Logs
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -315,20 +340,17 @@ export function App() {
               </section>
               <ZonesView
                 env={env}
-                mode={mode}
+                draft={draft}
                 setMode={setMode}
-                composeFile={composeFile}
-                supervisorBinary={supervisorBinary}
-                operatorKeyFile={operatorKeyFile}
-                aiConfigPath={aiConfigPath}
+                selected={selectedTarget}
+                setSelected={setSelectedTarget}
                 runtimeStatus={runtimeStatus}
                 setRuntimeStatus={setRuntimeStatus}
+                aiConfigPath={aiConfigPath}
                 doctor={doctor}
                 setDoctor={setDoctor}
                 busy={busy}
                 setBusy={setBusy}
-                errorMsg={errorMsg}
-                setErrorMsg={setErrorMsg}
                 hasActiveR7Node={Boolean(r7Runtimes?.some((n) => n.container_state === "running"))}
               />
             </>
@@ -344,8 +366,9 @@ export function App() {
 
           {tab === "logs" && (
             <LogsStreamView
-              mode={mode}
-              composeFile={composeFile}
+              logTargets={logTargets}
+              logTarget={logTarget}
+              setLogTarget={setLogTarget}
               events={events}
               sseState={sseState}
               sseUrl={sseUrl}
@@ -392,9 +415,12 @@ export function App() {
                 <input className="input mono" value={composeFile} onChange={(e) => setComposeFile(e.target.value)} />
               </label>
               <label className="field">
-                Local Supervisor / Node Binary
+                Native supervisor binary (`creg-node-supervisor`)
                 <input className="input mono" value={supervisorBinary} onChange={(e) => setSupervisorBinary(e.target.value)} />
               </label>
+              <p className="small muted">
+                Changing the Compose file, supervisor binary or key bundle invalidates the selected advanced runtime target until it is selected again.
+              </p>
             </section>
           )}
         </main>

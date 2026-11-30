@@ -17,6 +17,7 @@
 //!   `AgentRunner`-only `ProbeProvider`) enforced inside `ZoneIpcServer`
 
 pub mod diagnostics;
+pub mod supervisor_control;
 
 use anyhow::{bail, Context, Result};
 use hkdf::Hkdf;
