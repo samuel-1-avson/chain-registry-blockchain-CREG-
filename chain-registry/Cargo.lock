@@ -9009,7 +9009,7 @@ dependencies = [
 name = "threshold-encryption"
 version = "0.1.0"
 dependencies = [
- "aes 0.8.4",
+ "aes 0.9.4",
  "aes-gcm",
  "anyhow",
  "cipher 0.4.4",
