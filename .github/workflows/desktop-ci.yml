@@ -1,0 +1,87 @@
+name: Desktop CI
+
+# Pull-request CI for the validator console. Mirrors the toolchain pinning of
+# .github/workflows/release-desktop.yml (which only runs on tags and
+# workflow_dispatch) so the console is tested before merge.
+#
+# The frontend is built before the Rust tests because tauri's
+# generate_context! embeds the `frontendDist` directory at compile time.
+
+on:
+  pull_request:
+    paths:
+      - "validator-desktop/**"
+      - ".github/workflows/desktop-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "validator-desktop/**"
+      - ".github/workflows/desktop-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Validator console (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: validator-desktop
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read pinned toolchain
+        id: pins
+        shell: pwsh
+        working-directory: .
+        run: |
+          $t = Get-Content validator-desktop/release-toolchain.json -Raw | ConvertFrom-Json
+          "node=$($t.node)" >> $env:GITHUB_OUTPUT
+          "rust=$($t.rust)" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ steps.pins.outputs.node }}
+          cache: npm
+          cache-dependency-path: validator-desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+          components: rustfmt
+
+      - name: Install protoc
+        shell: pwsh
+        run: choco install protoc -y --no-progress
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            validator-desktop/src-tauri/target
+          key: ${{ runner.os }}-desktop-cargo-${{ hashFiles('validator-desktop/src-tauri/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-desktop-cargo-
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Rust formatting
+        working-directory: validator-desktop/src-tauri
+        run: cargo fmt --check
+
+      - name: Rust tests
+        working-directory: validator-desktop/src-tauri
+        run: cargo test --locked --all-targets
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        run: npm test
