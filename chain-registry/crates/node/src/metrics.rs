@@ -263,6 +263,28 @@ pub async fn render(state: Arc<RwLock<NodeState>>) -> String {
         1.0,
     );
 
+    // WP-3.2 (R-07): validators whose signed consensus messages this node
+    // accepted recently. Unlike `creg_active_validators` (a set-size measure),
+    // this reflects observed participation.
+    let liveness = crate::liveness::snapshot();
+    for (validator, age_seconds) in &liveness.per_validator {
+        labeled_metric(
+            &mut out,
+            "creg_validator_last_seen_age_seconds",
+            "Seconds since a signed consensus message from the validator was accepted",
+            "gauge",
+            &[("validator", validator.as_str())],
+            *age_seconds as f64,
+        );
+    }
+    metric(
+        &mut out,
+        "creg_validators_seen_recently",
+        "Validators whose signed consensus messages were accepted within CREG_LIVENESS_WINDOW_SECS",
+        "gauge",
+        liveness.seen_recently as f64,
+    );
+
     metric(
         &mut out,
         "creg_validator_set_sync_enabled",
@@ -715,5 +737,68 @@ mod tests {
         let now = utc("2026-09-30T00:00:00Z");
         let tip = now + chrono::Duration::seconds(5);
         assert_eq!(tip_age_seconds(tip, now), 0);
+    }
+}
+
+#[cfg(test)]
+mod alert_metric_drift {
+    /// Every `creg_*` metric named in an alert `expr:` must be registered in
+    /// `metrics.rs`. Renaming a metric on either side fails this test.
+    #[test]
+    fn every_metric_named_in_the_alerts_is_registered_here() {
+        let alerts = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testnet/monitoring/creg-alerts.yml"
+        ));
+        let metrics_source = include_str!("metrics.rs");
+
+        let mut referenced: Vec<String> = Vec::new();
+        let mut in_expr = false;
+        let mut expr_indent = 0usize;
+        for line in alerts.lines() {
+            let indent = line.len() - line.trim_start().len();
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("expr:") {
+                in_expr = true;
+                expr_indent = indent;
+                collect_tokens(rest, &mut referenced);
+                continue;
+            }
+            if in_expr {
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if indent <= expr_indent {
+                    in_expr = false;
+                    continue;
+                }
+                collect_tokens(trimmed, &mut referenced);
+            }
+        }
+
+        referenced.sort();
+        referenced.dedup();
+        assert!(
+            referenced.len() > 10,
+            "the alert scan found too few metrics ({referenced:?}); did the YAML layout change?"
+        );
+        let missing: Vec<&String> = referenced
+            .iter()
+            .filter(|token| !metrics_source.contains(&format!("\"{token}\"")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "alerts reference metrics that metrics.rs does not register: {missing:?}"
+        );
+    }
+
+    fn collect_tokens(text: &str, out: &mut Vec<String>) {
+        for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if let Some(name) = token.strip_prefix("creg_") {
+                if !name.is_empty() {
+                    out.push(token.to_string());
+                }
+            }
+        }
     }
 }

@@ -5602,6 +5602,8 @@ async fn receive_vote(
     };
 
     s.record_package_vote(vote.consensus_subject.clone(), sig);
+    // Accepted signed consensus message over REST (WP-3.2).
+    crate::liveness::record(&vote.validator_id);
 
     Json(serde_json::json!({ "status": "accepted" })).into_response()
 }

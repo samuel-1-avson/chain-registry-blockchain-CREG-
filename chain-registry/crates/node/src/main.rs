@@ -28,6 +28,7 @@ mod intelligence;
 mod ipfs_fetch;
 mod json_rpc;
 mod l1_quorum;
+mod liveness;
 mod metrics;
 mod namespace_consensus;
 mod openapi;
