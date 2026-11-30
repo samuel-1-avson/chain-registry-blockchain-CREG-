@@ -138,6 +138,10 @@ contract ChainRegistry {
     event PackageSubmitRelayUpdated(address indexed relay, bool enabled);
     event PackageFinalizeRelayUpdated(address indexed relay, bool enabled);
     event EnforceFinalizeRelaysUpdated(bool enabled);
+    /// @notice A staking hook failed while the registry operation still
+    /// succeeded. The hook is best-effort by design (the registry must not
+    /// revert on a staking failure), so this event is the only record of it.
+    event StakingHookFailed(bytes32 indexed key, string hook, bytes reason);
     
     event BatchSubmitted(
         uint256 indexed batchId,
@@ -392,7 +396,9 @@ contract ChainRegistry {
         rec.blockNumber = block.number;
         rec.validationMode = ValidationMode.PBFT;
         // Keep the publisher bond reserved through the challenge window.
-        try staking.markPackageFinalized(key) {} catch {}
+        try staking.markPackageFinalized(key) {} catch (bytes memory hookReason) {
+            emit StakingHookFailed(key, "markPackageFinalized", hookReason);
+        }
 
         emit PackageVerified(key, canonical, approvals);
     }
@@ -435,7 +441,9 @@ contract ChainRegistry {
             // apply the severity slash. Resolving the bond first keeps the two
             // accounting paths from double-spending or underflowing the
             // reservation.
-            try staking.resolvePublisherLiability(key, true, reason) {} catch {}
+            try staking.resolvePublisherLiability(key, true, reason) {} catch (bytes memory hookReason) {
+                emit StakingHookFailed(key, "resolvePublisherLiability", hookReason);
+            }
             staking.slashSeverity(rec.publisher, severity, reason);
         } else {
             // A publisher revoking its own release keeps the bond reserved for
@@ -444,7 +452,9 @@ contract ChainRegistry {
             // risk. Governance can still slash it with
             // Staking.resolvePublisherLiability; after the window it is
             // released by Staking.releaseMaturedPublisherLiability.
-            try staking.markPackageFinalized(key) {} catch {}
+            try staking.markPackageFinalized(key) {} catch (bytes memory hookReason) {
+                emit StakingHookFailed(key, "markPackageFinalized", hookReason);
+            }
         }
 
         emit PackageRevoked(key, canonical, reason);
@@ -466,7 +476,9 @@ contract ChainRegistry {
 
         rec.status = PackageStatus.Revoked;
         rec.revocationReason = reason;
-        try staking.resolvePublisherLiability(key, true, reason) {} catch {}
+        try staking.resolvePublisherLiability(key, true, reason) {} catch (bytes memory hookReason) {
+            emit StakingHookFailed(key, "resolvePublisherLiability", hookReason);
+        }
         staking.slashSeverity(rec.publisher, severity, reason);
         emit PackageRevoked(key, canonical, reason);
     }

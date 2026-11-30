@@ -784,6 +784,102 @@ contract RegistryTest is Test {
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
+    // ── Staking hook failures (WP-4.3, AUD-10) ───────────────────────────────
+    //
+    // The staking hooks are best-effort: a failing hook must not roll back the
+    // registry transition, and StakingHookFailed is the only record of it.
+
+    function test_finalizeEmitsHookFailureAndStillVerifies() public {
+        _stakeAsPublisher(alice);
+        _submitPackage(alice);
+        _joinValidator(bob);
+        _joinValidator(carol);
+
+        ChainRegistry.ValidatorSig[] memory sigs = new ChainRegistry.ValidatorSig[](2);
+        sigs[0] = _makeValidatorSig(bobKey,   bob,   CANONICAL, CONTENT_HASH, true);
+        sigs[1] = _makeValidatorSig(carolKey, carol, CANONICAL, CONTENT_HASH, true);
+
+        bytes32 key = keccak256(abi.encodePacked(CANONICAL));
+        bytes memory hookReason = bytes("markPackageFinalized reverted");
+        vm.mockCallRevert(
+            address(staking),
+            abi.encodeWithSelector(Staking.markPackageFinalized.selector, key),
+            hookReason
+        );
+
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit ChainRegistry.StakingHookFailed(key, "markPackageFinalized", hookReason);
+
+        registry.finalizePackage(CANONICAL, sigs);
+
+        assertEq(uint(registry.getStatus(CANONICAL)), uint(ChainRegistry.PackageStatus.Verified));
+    }
+
+    function test_governanceRevokeEmitsHookFailureAndStillSlashes() public {
+        _stakeAndVerify();
+        uint256 stakeBefore = staking.stakedBalance(alice);
+        string memory revokeReason = "Malicious code detected";
+        bytes32 key = keccak256(abi.encodePacked(CANONICAL));
+        bytes memory hookReason = bytes("liability hook reverted");
+        vm.mockCallRevert(
+            address(staking),
+            abi.encodeWithSelector(
+                Staking.resolvePublisherLiability.selector, key, true, revokeReason
+            ),
+            hookReason
+        );
+
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit ChainRegistry.StakingHookFailed(key, "resolvePublisherLiability", hookReason);
+
+        vm.prank(address(governance));
+        registry.revokePackage(CANONICAL, revokeReason, Staking.Severity.Medium);
+
+        assertEq(uint(registry.getStatus(CANONICAL)), uint(ChainRegistry.PackageStatus.Revoked));
+        assertLt(staking.stakedBalance(alice), stakeBefore);
+    }
+
+    function test_publisherRevokeEmitsHookFailureAndStillRevokes() public {
+        _stakeAndVerify();
+        bytes32 key = keccak256(abi.encodePacked(CANONICAL));
+        bytes memory hookReason = bytes("finalize hook reverted");
+        vm.mockCallRevert(
+            address(staking),
+            abi.encodeWithSelector(Staking.markPackageFinalized.selector, key),
+            hookReason
+        );
+
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit ChainRegistry.StakingHookFailed(key, "markPackageFinalized", hookReason);
+
+        vm.prank(alice);
+        registry.revokePackage(CANONICAL, "Vulnerability found", Staking.Severity.Low);
+
+        assertEq(uint(registry.getStatus(CANONICAL)), uint(ChainRegistry.PackageStatus.Revoked));
+    }
+
+    function test_emergencyRevokeEmitsHookFailureAndStillRevokes() public {
+        _stakeAndVerify();
+        string memory emergencyReason = "Emergency freeze";
+        bytes32 key = keccak256(abi.encodePacked(CANONICAL));
+        bytes memory hookReason = bytes("liability hook reverted");
+        vm.mockCallRevert(
+            address(staking),
+            abi.encodeWithSelector(
+                Staking.resolvePublisherLiability.selector, key, true, emergencyReason
+            ),
+            hookReason
+        );
+
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit ChainRegistry.StakingHookFailed(key, "resolvePublisherLiability", hookReason);
+
+        vm.prank(address(governance));
+        registry.emergencyRevokePackage(CANONICAL, emergencyReason, Staking.Severity.Low);
+
+        assertEq(uint(registry.getStatus(CANONICAL)), uint(ChainRegistry.PackageStatus.Revoked));
+    }
+
     function _stakeAsPublisher(address who) internal {
         uint256 pubStake = 2 * 10**18; // 2 CREG (above 1 CREG minimum)
         _fundCREG(who, pubStake);
