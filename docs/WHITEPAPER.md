@@ -1,94 +1,91 @@
 # Chain Registry (CREG) Technical Whitepaper
 
-> Version: 0.4.0-public-testnet  
-> Date: 2026-09-30
-> Network: `creg-phase-c-testnet-2026-09-26-r7` on Ethereum Sepolia
-> Status: Public R7 testnet; four active validators and finalized height 20 observed on 2026-09-30. Remaining economic and acceptance work is tracked in `CREG-TOKENOMICS-IMPLEMENTATION-PLAN.md` and `TESTNET-HEAL-STATUS.md`.
-> Related resources: Public testnet quickstart, Phase scope definitions, Readiness gates status, CREG_SYSTEM_WORKFLOW.md, Contribution Arena
+> Version: 0.5.0-public-testnet
+> Date: 2026-11-30
+> Network: `creg-phase-c-testnet-2026-09-26-r7` (R7) on Ethereum Sepolia
+> Status: Public alpha testnet, not production BFT. Seven active validators and finalized height 23 observed on 2026-11-30. Every validator and observer is run by the project maintainer, so R7 is not yet independent BFT. Slashing, rewards and fees are not live.
+> Related resources: Public testnet quickstart, [CREG-COMPLETE-DOCUMENTATION.md](./CREG-COMPLETE-DOCUMENTATION.md), [CREG_SYSTEM_WORKFLOW.md](./CREG_SYSTEM_WORKFLOW.md), [Architecture Decision Records](./adr/), Contribution Arena
 >
-> Update 2026-09-30: Public explorer/API routing now serves R7. The R29 faucet has a reconciled ledger, bounded 100 tCREG claims, and 99,900 tCREG at the observed check. Outstanding token supply is 20,000,000 tCREG; the 42,000,000 target still requires the reviewed issuance work. Historical deployment addresses and observations below retain their stated dates; the signed R7 spec and tokenomics inventory identify the current deployment.
->
-> Update 2026-11-14 (corrections): Where this whitepaper and the signed R7 chain spec or the repository source differ, the spec and source govern. (1) Validator and pinning **reward dispatch is not live**: the node skips L1 reward dispatch and no tCREG has been paid, so §11.7 and §11.9 describe designed formulas, not operating payouts. (2) **Slashing is not wired**: the contract supports severity tiers, but the node has no automatic path that triggers a slash. (3) Contract addresses in §10 and elsewhere that begin `0x3060`, `0x122B`, `0x0fC1`, `0x167A` or `0xD0F4` belong to the retired `creg-testnet-1` network; the R7 addresses are in `CREG-COMPLETE-DOCUMENTATION.md` Appendix C. (4) The live R7 network is operated entirely by one party, so it is not yet independent BFT. The consolidated, status-tagged description is [CREG-COMPLETE-DOCUMENTATION.md](./CREG-COMPLETE-DOCUMENTATION.md), and the evidence is in [CREG-DEEP-DIVE-AUDIT-2026-11-14.md](./CREG-DEEP-DIVE-AUDIT-2026-11-14.md).
->
-> Update 2026-09-21: Governance corrected to deployed `Governance.sol` (`0x122B...`); contract table completed (Appeal, VRF, PinningRewards); `zkValidationFee` corrected to 0 with a full fee table; verification counts updated to the 2026-08-23 snapshot; §8 numbering deduplicated; release pin updated to `v0.4.8-testnet`.
->
-> Deployment note 2026-09-25: The next testnet acceptance target is four active validators on independent hosts plus four separate non-voting observer hosts. Validator acceptance requires real package analysis and 3-of-4 package and block quorum; simulated or degraded evidence is insufficient. The older four foundation identities mentioned below were described as observers, while the checked-in 2026-09-23 chain spec contains two active validators. See `docs/TESTNET-HEAL-STATUS.md` §14 for the proposed host layout and remaining live evidence.
->
-> Update 2026-09-20: Status re-verified (empty chain, tip 0, no peers); release pin updated to `v0.4.7-testnet`; document links repaired after the 2026-09-19 docs archive pass.
->
-> Update 2026-09-19: Active external validator onboarding enabled on Ethereum Sepolia. 2-of-3 multisig governance (`0x0fC1...`) approves staked applicants on Staking Hub (`0x3060...`). Dual cryptographic identity verification (`EVM EIP-191` + `Ed25519`) binds staker wallets to consensus nodes.
+> **What changed in 0.5.0:** this edition describes the R7 network and the architecture built since September: hybrid Ed25519 + ML-DSA-44 signatures (ADR-017), the four-zone validator runtime and agentic review (ADR-018), proof-carrying clients and a shared read model (ADR-019), the consensus/operational storage boundary (ADR-020), automatic validator admission, equivocation evidence (ADR-016), and the Validator Console. The dated correction notices that accumulated at the top of 0.4.0 are folded into the text and summarized in [Appendix C](#appendix-c-document-history).
 
-This whitepaper is technical documentation for the Chain Registry public testnet. It is not an offer to sell tokens, investment advice, or a claim of mainnet economic security. The external security audit track, SEC-401, remains open; production and mainnet claims require audit closure, operational hardening, and legal/compliance review.
+This whitepaper is technical documentation for the Chain Registry public testnet. It is not an offer to sell tokens, investment advice, or a claim of mainnet economic security. tCREG is a testnet token with no monetary value. The external security audit (SEC-401) has not started; production and mainnet claims require audit closure, independent operators, operational hardening, and legal/compliance review.
 
-For the most current architecture details, committee/reward formulas, performance snapshots, treasury monitoring, and iterative improvement log, see `docs/CREG_SYSTEM_WORKFLOW.md` (especially §9.11–9.12 and §15). This whitepaper provides the high-level protocol description; the workflow document tracks implementation evolution.
+Where this whitepaper and the signed R7 chain spec or the repository source differ, the spec and the source govern. The consolidated, status-tagged system description is [CREG-COMPLETE-DOCUMENTATION.md](./CREG-COMPLETE-DOCUMENTATION.md); design decisions are recorded in [docs/adr](./adr/).
+
+### How to read the status tags
+
+Features are tagged by how far they have progressed on the live network:
+
+| Tag | Meaning |
+| --- | --- |
+| **[LIVE]** | Running on the R7 network and observed on 2026-11-30 |
+| **[BUILT]** | Implemented and tested in the repository, but not activated or not deployed on R7 |
+| **[PROPOSED]** | Designed in an ADR; no implementation decision yet |
+| **[RETIRED]** | Removed from the live path; kept only for research or migration analysis |
 
 ## Abstract
 
-Modern software depends on package registries whose trust model is often centered on publisher accounts, centralized registry infrastructure, and local package-manager policy. Chain Registry (CREG) introduces an evidence-backed, validator-consensus package registry for open software ecosystems. Publishers submit signed, content-addressed packages; validators reproduce security analysis in isolated environments; consensus-grade votes bind the package identifier, content hash, scanner profile, and evidence digest; finalized records are written to a PBFT-backed local CREG chain. Sepolia hosts the live Staking Hub, token contracts, and `Governance.sol` M-of-N multisig governance. The legacy L1 batch checkpoint (`submitRollupBatch`) is retired and is not a settlement or anchoring path.
+Modern software depends on package registries whose trust model is often centered on publisher accounts, centralized registry infrastructure, and local package-manager policy. Chain Registry (CREG) introduces an evidence-backed, validator-consensus package registry for open software ecosystems. Publishers submit signed, content-addressed packages; validators reproduce security analysis in isolated environments; consensus-grade votes bind the package identifier, content hash, scanner profile, and evidence digest; finalized records are written to a PBFT-backed CREG chain whose validator set changes only through certified, quorum-signed transitions. Clients verify proofs rather than trusting an API response. Sepolia hosts staking, the token, multisig governance and the registry contracts. CREG's signatures are built to move to a hybrid classical + post-quantum scheme behind an activation height. The legacy L1 batch checkpoint is retired and is not a settlement or anchoring path.
 
 CREG is not a promise that malicious code can never pass a registry. It is a protocol for reducing single-party trust, making package risk evidence transparent, and turning package approval into an auditable, economically accountable network decision.
 
 ## 1. Executive Summary
 
-Chain Registry is designed as a decentralized package-integrity network for
-software supply chains. Its public testnet targets package publishers,
-developers, validators, and security researchers who want a verifiable package
-status layer across ecosystems such as npm, PyPI, Cargo, and similar
-registries. The 2026-09-20 `creg-testnet-1` snapshot described four foundation observer identities (non-voting;
-`validator-1`…`validator-4` in `chain-spec.sepolia.json`) and two bootnodes, and
-external validator onboarding was enabled. At that check, no active validators
-were observed on the public endpoint, which served a freshly rebooted empty
-chain (tip 0, no peers, 2026-09-20). Independent operators
-stake testnet tCREG tokens on Ethereum Sepolia (`Staking.sol` at
-`0x30604Aa6f763fbde6aDCffbd8960af3031037331`), receive approval from the
-multisig governance contract (`Governance.sol` at `0x122Bc2C704B966C74004506F98F13bf7b5F75b9D`),
-and bind their consensus Ed25519 node key via dual cryptographic proofs
-(`POST /v1/validators/register`) before actively participating in block production
-and package verification committees.
+Chain Registry is a decentralized package-integrity network for software supply chains. It targets package publishers, developers, validators, and security researchers who want a verifiable package status layer across ecosystems such as npm, PyPI, Cargo, and similar registries.
+
+The current public testnet is **R7** (`creg-phase-c-testnet-2026-09-26-r7`), launched on 2026-09-26 with fresh Sepolia contracts. On 2026-11-30 the public API reported finalized height 23 with zero finalization lag, a verified chain-spec signature, seven active validators in the L1-synced set, four publishers and eleven package records. Validator-set growth from four to seven validators happened entirely through the automatic admission path: stake on Sepolia, validator attestations, and certified validator-set transitions for heights 22, 23 and 24 **[LIVE]**; the last takes effect with the next block.
+
+The protocol has three layers:
+
+- **Package verdicts.** A deterministic, VRF-seeded mandatory committee analyzes each admitted package in isolation and signs domain-separated votes over the exact bytes and evidence. A `floor(2M/3)+1` quorum of consensus-grade votes decides the verdict **[LIVE]**.
+- **Block finality.** A PBFT engine with a durable, crash-safe signing journal finalizes blocks with `floor(2n/3)+1` of the validator set. Validator-set changes are themselves certified by the outgoing set **[LIVE]**.
+- **Proof-carrying clients.** The `creg` CLI, resolver and package-manager shims verify proofs, keep an anti-rollback journal, and refuse anything that is not verified. The released CLI does this today **[LIVE]**; the ADR-019 resolver (proof bundles v2, journal v2, quarantine handling, bounded downloads) is in the source but not yet in a CLI release **[BUILT]**.
+
+Since the 0.4.0 edition the project has added:
+
+| Area | Addition | Status |
+| --- | --- | --- |
+| Cryptography | Hybrid Ed25519 + ML-DSA-44 signatures for PBFT, transitions, evidence, trust roots and publisher signatures (ADR-017) | **[BUILT]**; no activation height is scheduled |
+| Validator runtime | Four-zone validator: gateway, consensus/key custody, kernel sandbox and AI agent runner, joined by authenticated IPC (ADR-018) | **[BUILT]**; R7 runs the single-process node with the Tier 2 `nsjail` sandbox |
+| Package review | Three-tier kernel sandbox and a contained AI investigator whose findings compile into deterministic, replayable trigger witnesses (ADR-018) | Tier 2 sandbox **[LIVE]**; the rest **[BUILT]** |
+| Clients and services | Shared read model, proof bundles, proof-carrying resolver, standalone indexer, L1 services (ADR-019) | Indexer route **[LIVE]**; v4 wire additions **[BUILT]**, activation-gated |
+| Storage | Hard boundary between consensus state (RocksDB) and operational state (PostgreSQL) (ADR-020) | **[LIVE]** |
+| Accountability | Equivocation detection with self-contained, verifiable evidence (ADR-016) | Detection **[LIVE]** on one observer; penalties **[PROPOSED]** |
+| Admission | Automatic validator admission: L1 stake, EIP-712 attestations, `approveByConsensus`, certified transition | **[LIVE]** |
+| Operations | Validator Console desktop app, `creg validator doctor`, quorum L1 reads, project-run Sepolia nodes | Console released for Windows, not code-signed; Sepolia nodes **[LIVE]**; quorum reads **[BUILT]** |
+
+**Honest status.** R7 proves that the protocol machinery works on real hosts. It does not yet prove decentralization. All seven validators and all four observers are operated by the project maintainer, and validator hosting is concentrated on a small number of machines, so a single host failure can halt finality. The three verified packages are internal test packages. Stake is bonded but not at risk: the contracts support slashing, but no penalty path is wired, and no rewards have been paid. These limits are the main subject of the roadmap in §20.
+
+### 1.1 Committee model
 
 At scale (thousands of validators), full redundant analysis would be impractical. CREG therefore uses a **hybrid mandatory + voluntary committee model**:
 
-- A small **mandatory core** (target ~100 validators for large sets; the full set for ≤50) is selected at admission time.
-- Selection is deterministic and VRF-seeded using a recent finalized block’s `vrf_output` (falling back to tip hash), combined with package identity.
-- The ordered list is further biased by on-chain stake (from `Staking.sol`) and reputation, then capped (max 4 slots per `eth_address`) to limit concentration.
-- Only the mandatory core runs the full security pipeline (fetch + sandbox + static + diff + evidence production). Their votes are required for the primary quorum (`floor(2M/3)+1` consensus-grade mandatory approvals).
-- Any validator may voluntarily run the pipeline and contribute supplementary evidence. Voluntary votes are recorded, improve liveness during expansion, and earn reputation/rewards. **Public-alpha node today:** only the mandatory committee analyzes and votes; the live `validator_pipeline` does not produce voluntary votes.
-- The committee metadata (size, ordered members, seed, effective size after any expansion) is stored in the `ChainRecord` and exposed via the public API (`GET /v1/packages/:canonical/committee`).
-- On **Verified** finalization on the CREG chain, the validator pipeline emits `distributeWorkRewards` to the `ValidatorRewards` contract on Sepolia (when bridge key and contract address are configured), passing `isMandatory` flags so rewards and reputation reflect participation.
+- A **mandatory core** (`M = n` for sets of up to 50; capped at 100 above that) is selected deterministically the moment a package is admitted.
+- Selection is seeded from a recent finalized block's `vrf_output` (falling back to its hash) combined with package identity, then biased by on-chain stake, reputation and a performance score, and capped at four slots per `eth_address`.
+- Only the mandatory core runs the full pipeline. Their consensus-grade votes form the package quorum `floor(2M/3)+1`.
+- Voluntary analysis is part of the design, but on R7 only the mandatory committee analyzes and votes.
+- The committee (size, ordered members, seed, effective size, and a performance snapshot at finalization) is stored in the `ChainRecord` and exposed via `GET /v1/packages/:canonical/committee` and `creg chain-record`.
 
-This design bounds CPU, memory, and IPFS load while preserving the core security property: package approval still requires a quorum of staked validators who produced reproducible, evidence-bound votes. The full validator set continues to provide PBFT block finality on the local CREG chain. Sepolia staking is the economic experiment for this research deployment, not production L1 security.
+The full validator set still provides PBFT block finality. The block-header VRF construction is scheduled to be replaced by an RFC 9381 ECVRF before VRF output is relied on more heavily (ADR-017 decision 7, open).
 
-**Public alpha caveat:** Committee metadata is computed once at admission, persisted with the pending package, and reused by the expensive-analysis pipeline; validators no longer apply a second independent sampling predicate. Certified mode still requires a published checkpoint, a live multi-operator rehearsal, and external review before it can be represented as production-ready.
+### 1.2 Certified committee authority and weak subjectivity
 
-**Certified committee authority:** A new validator set is accepted only through a transition signed by a distinct prior-set quorum (`floor(2n/3)+1`). The certificate binds the effective height, prior block/fork anchor, both validator-set hashes, and the next set. Its stable logical transition ID excludes the replaceable signature list, so independently valid quorum subsets converge instead of creating false conflicts; every declared signature on ordinary transitions and descendants is verified and an exact witness digest remains available for audit. A pruned node uses its independently verified configured checkpoint object as the exact trust root and ignores, without peer penalty, a same-ID alternate witness it cannot verify without the preceding set. A committee assignment binds that transition ID, snapshot hash and height, selection randomness, seed, and ordered members; receivers derive the expected randomness from the exact anchor block's VRF output (or its hash fallback) and recompute the assignment rather than trusting the admitting node. Conflicting, replayed, expired, or fork-substituted authority records are rejected. Signed transition certificates propagate peer-to-peer, but every recipient validates the full witness, prior-set quorum, resource bounds, identity uniqueness, and local continuity before accepting ordinary gossip for propagation or persistence.
+A new validator set is accepted only through a transition signed by a distinct quorum (`floor(2n/3)+1`) of the preceding set. The certificate binds the effective height, the prior block anchor, both validator-set hashes and the next set. Its logical transition ID excludes the replaceable signature list, so independently valid quorum subsets converge rather than conflict. Every recipient verifies the full witness, prior-set quorum, identity uniqueness and local continuity before accepting or relaying it **[LIVE]**. A newer rule makes a validator fence the target height before approving a transition, so that two transitions cannot race for it (ADR-017 §10.9) **[BUILT]**.
 
-**Weak subjectivity:** A fresh or rebuilt node may be configured with a known-good signed validator-set checkpoint. Once configured, committee authority is accepted only from a cryptographically continuous certificate history containing that exact checkpoint. Nodes can retrieve certified history from peers, compare canonical block anchors, and persist only an eligible fully validated prefix. A supplied pre-checkpoint prefix is verified from explicit bootstrap authority; if retention has pruned it, the exact independently verified checkpoint is the trust root and all supplied descendants must verify from that set. Security-sensitive local reads repeat this authentication instead of trusting structurally valid disk content. Checkpoint installation validates its entire certified tail before one atomic replacement, removes unsigned compatibility remnants, and leaves the prior file untouched if any descendant is invalid. History writes are serialized, checkpoint ancestry is retained beyond the compatibility pruning cap, and reorg recovery truncates certificates anchored beyond the canonical ancestor. This is a deployment trust anchor, not a centralized validator role. `CREG_REQUIRE_CERTIFIED_COMMITTEES=true` enables fail-closed admission when no checkpoint-anchored authority exists. A repository publication/verification CLI, fail-closed anchor template, operator procedure, and CI gate now pass 11/11 adversarial/CLI tests over supplied quorum, anchor, freshness, evidence-signature, replay, rollback, and lineage inputs. The tool neither queries the chain nor creates a certificate, key, or canonical observation. The public alpha has not published a real independently verified checkpoint or completed the live multi-operator long-range/reorg rehearsal; no real checkpoint or key was fabricated for this evidence.
+A fresh or rebuilt node can be configured with a known-good signed validator-set checkpoint. From then on it accepts committee authority only from a certificate history continuous with that exact checkpoint. Checkpoint installation validates the whole certified tail before one atomic replacement. `CREG_REQUIRE_CERTIFIED_COMMITTEES=true` makes admission fail closed when no checkpoint-anchored authority exists. A publication and verification tool exists **[BUILT]**, but no real, independently verified checkpoint has been published, and the live multi-operator long-range and reorg rehearsal has not run.
 
-**Authoritative package namespace ownership (CR-07):** Post-activation first claims use a chain/genesis-bound v4 publisher authorization and a v2 npm/PyPI authority certificate rather than first-submitter ownership. The proposed controller signs a fresh, artifact-independent intent; each attesting validator separately fetches bounded official evidence and artifact bytes, verifies exact intent inclusion through a hash-pinned sidecar outside consensus, and signs a statement bound to the signed-spec policy and a recent canonical validator-set anchor. A preceding-set `floor(2n/3)+1` quorum certificate is retained with the transaction, so consensus, restart, rebuild, and reorg validation remain deterministic and perform no live registry request. Repository controls now include validator-local archive quotas/minimum retention/pressure-GC and an 11/11-tested signed activation-manifest gate whose checked-in state is deliberately disabled. The Rust boundary now validates payload digests in streaming form, removes stale private scratch directories, enforces a whole-invocation deadline, and contains child processes with Unix process groups or Windows Job Objects plus protected scratch DACL inheritance. Cryptographic npm and PyPI suites pass 20 and 29 tests respectively, each with one deliberately skipped external production fixture; refreshed npm SEA and PyInstaller one-file artifacts pass their private-environment smoke checks. These are not production verifier or rollout evidence: npm lacks an official trusted-publisher authentication-mode signal; both ecosystems still lack reviewed namespace-specific policy/trust approval and positive production fixtures, signed activation, operator rehearsal, and independent review.
+### 1.3 What CREG combines
 
-Committee selection at admission uses VRF-seeded deterministic ordering further biased by on-chain stake, reputation, and **performance_score** (a moving-average signal of demonstrated analysis reliability, with decay after repeated contributions). The full `AnalysisCommittee` (including `member_performance_at_finalization` snapshot captured at package finalization) is stored immutably in the `ChainRecord` and exposed via CLI (`creg chain-record`) and API. On Verified finalization the pipeline emits `distributeWorkRewards(..., isMandatory[])` to `ValidatorRewards.sol`; successful emission also applies a small performance boost to mandatory participants, closing the incentive/selection feedback loop. Points awarded per contribution are 25 (mandatory) or 10 (voluntary) base, ×1.2 for correct vote, ×(rep/100). Base per-package reward is deliberately low (0.00001 CREG) with correct-vote bonus.
+- Content-addressed submission (IPFS CIDs and SHA-256) with publisher and validator staking on Sepolia.
+- A multi-stage, deterministic evidence pipeline (fetch, bounded unpack, static analysis, kernel sandbox, diff, threat-intel) with advisory AI review kept out of the trust root.
+- Hybrid mandatory + voluntary committees with performance snapshots in the chain record.
+- PBFT finality with a durable signing journal, certified validator-set transitions, and equivocation evidence.
+- Proof-carrying clients that fail closed on unknown, quarantined, revoked or rolled-back state.
+- Scheme-agile cryptography with a hybrid post-quantum path behind an activation height.
+- Sepolia contracts for staking, governance, token and registry; legacy L1 checkpointing and package-ZK qualification are retired.
+- A public alpha with a signed chain spec, documented limits, ADRs, runbooks and evidence records.
 
-Pinning incentives are provided by the separate `PinningRewards.sol` contract (stake, registerPin/reportAccess, calculateRewards based on size×days×rate×popularity×reliability, verification, slashing). The ipfs-pinner sidecar can run alongside validators to earn availability rewards.
-
-CREG combines:
-
-- Content-addressed submission (IPFS CIDs + SHA-256) + publisher/validator staking on Sepolia.
-- Multi-stage pipeline (fetch, static, sandbox, diff, evidence; optional PGP, reputation, advisory LLM) with deterministic consensus-grade evidence.
-- Hybrid mandatory+voluntary committees (target M=100, VRF-seeded + stake/rep/performance bias, per-eth cap) with at-finalization performance snapshots stored in ChainRecord.
-- PBFT block finality + package vote accumulator; Sepolia staking/governance
-  experiments. The legacy L1 batch checkpoint and package-ZK qualification
-  paths are retired.
-- Work-based incentives: analysis rewards via L1 `distributeWorkRewards(..., isMandatory[])` (base 0.00001 CREG + bonuses, points 25/10×1.2, performance decay + L1 feedback) + separate PinningRewards (size×days×rate×popularity×reliability).
-- Treasury-funded (governance mints), with emission counters, treasury addr, `last_incentives_refresh` timestamp, total distributed, pool balance, and pending estimate exposed in runtime config, profiles, /metrics, and refreshed by background task + on-demand.
-- Public alpha with signed specs, documented limits, runbooks, and gates.
-
-Targeted hardenings include retired ZK qualification with retained circuit
-binding regression checks, bridge parsing/commitment fixes without a validity-
-rollup claim, `enforceFinalizeRelays=true` by default, epoch-bound EIP-712
-contract signatures under active verification, and gossip/vote guards. Full
-status and residual gates are tracked in §15 of CREG_SYSTEM_WORKFLOW.md.
-
-The design goal is practical: a developer should be able to ask, "Was this exact package artifact verified by a quorum of accountable validators, under which rules, with which evidence, and is the content still available?"
+The design goal is practical: a developer should be able to ask, "Was this exact package artifact verified by a quorum of accountable validators, under which rules, with which evidence, and is the content still available?" and check the answer without trusting the server that gave it.
 
 ## 2. Problem Definition
 
@@ -103,7 +100,9 @@ The core problems CREG addresses are:
 | Weak artifact reproducibility | Users may not know which exact bytes were reviewed | Bind verdicts to canonical package id, content hash, manifest hash, and IPFS CID |
 | Non-transparent security review | Scanners may produce opaque or non-reproducible decisions | Attach scanner profile digests, evidence digests, and findings to validator votes |
 | Validator or reviewer capture | A single reviewer can be wrong or malicious | Require quorum from staked validators and expose vote metadata |
-| Content disappearance | Content-addressed hashes do not guarantee bytes remain retrievable | Use operator pinning, availability checks, and future pinning incentives |
+| Evasive malware | Time-bombs, CI-gated triggers and native droppers evade static review | Kernel-level sandboxing and replayable trigger witnesses (§8.5, §8.9) |
+| Long-lived signatures | A future quantum computer could forge today's Ed25519 signatures | Hybrid Ed25519 + ML-DSA-44 signatures behind an activation height (§9.9) |
+| Content disappearance | Content-addressed hashes do not guarantee bytes remain retrievable | Operator pinning and availability checks; pinning incentives are designed but not live |
 
 CREG is a package verdict layer, not a replacement for source review, reproducible builds, dependency minimization, or secure runtime controls. It complements those practices by making package approval accountable and machine-verifiable.
 
@@ -115,30 +114,43 @@ Publisher reputation matters, but package approval should be grounded in evidenc
 
 ### 3.2 Determinism For Consensus
 
-Consensus decisions must not depend on live, inconsistent external calls. CREG separates consensus-grade evidence from advisory evidence. Pinned local snapshots, deterministic scanners, and reproducible sandbox profiles can contribute to quorum; live lookups and LLM analysis are advisory unless converted into a pinned, reproducible evidence source.
+Consensus decisions must not depend on live, inconsistent external calls. CREG separates consensus-grade evidence from advisory evidence. Pinned local snapshots, deterministic scanners, and reproducible sandbox profiles can contribute to quorum; live lookups and LLM analysis are advisory unless converted into a pinned, reproducible artifact such as a trigger witness. Consensus encoding is a single canonical form (`creg-sorted-json-v1`) pinned by frozen golden vectors.
 
 ### 3.3 Defense In Depth
 
-No scanner catches all malware. CREG combines static analysis, sandbox behavior, diffing, ecosystem-specific rules, vulnerability signals, reputation, optional human/auditor workflows, revocation, and appeal mechanisms.
+No scanner catches all malware. CREG combines static analysis, kernel-level sandbox behavior, diffing, ecosystem-specific rules, vulnerability signals, reputation, AI-assisted investigation, quarantine, revocation, and appeal mechanisms.
 
-### 3.4 Transparent Trust Assumptions
+### 3.4 Fail Closed
+
+When a check cannot be completed, the system refuses rather than proceeds: admission, sandbox bypass, spec signatures, L1 reads, the faucet ledger, and the client install gate all stop on doubt. An unrecognized status is treated as untrusted.
+
+### 3.5 Isolation By Trust Zone
+
+Code that parses untrusted input should not share an address space with signing keys. The validator runtime separates public ingress, consensus and key custody, package execution, and AI review into separate processes with authenticated, least-privilege links (§6.2).
+
+### 3.6 Cryptographic Agility
+
+Every signature carries a scheme identifier, and scheme changes take effect only at a signed activation height so that history before it stays verifiable. This is how CREG moves to hybrid post-quantum signatures without rewriting the past (§9.9).
+
+### 3.7 Transparent Trust Assumptions
 
 The whitepaper and public docs must state where CREG is strong, where it is alpha, and where it depends on external controls such as validator diversity, IPFS pinning, Ethereum L1 availability, key management, and external audits.
 
-### 3.5 Progressive Decentralization
+### 3.8 Progressive Decentralization
 
-The public alpha starts as a coordinated testnet with visible readiness gates. Mainnet-class decentralization requires a larger independent validator set, closed audit findings, governance operations, monitoring, and legal/compliance review.
+The public alpha starts as a maintainer-run testnet with visible readiness gates. Mainnet-class decentralization requires a larger independent validator set, closed audit findings, governance operations, monitoring, and legal/compliance review.
 
 ## 4. Network Roles
 
 | Role | Responsibility | Trust boundary |
 | --- | --- | --- |
-| Publisher | Signs and submits package artifacts; stakes tCREG before publishing | Must protect Ed25519 publish key and Ethereum EOA |
-| Validator | Runs the analysis pipeline, signs votes, participates in PBFT finality | Must run the agreed scanner profile and sandbox configuration |
-| Observer | Syncs state and serves read APIs without voting | Useful for public reads and indexers; not a trust root for package approval |
-| Developer / consumer | Queries package status, installs with `creg`, verifies proofs | Chooses which CREG endpoint and policy to trust |
-| Governance signer | Controls emergency and protocol parameters through contracts | Must protect multisig keys and avoid unilateral control |
-| Auditor / researcher | Reviews contracts, circuits, protocol, and evidence | Not part of runtime consensus, but critical for confidence |
+| Publisher | Signs and submits package artifacts; stakes tCREG before publishing | Must protect the Ed25519 (and, after activation, ML-DSA-44) publish key and the Ethereum EOA |
+| Validator | Runs the analysis pipeline, signs votes, participates in PBFT finality and validator-set transitions | Must run the agreed scanner profile and sandbox; must never run its key in two places |
+| Observer | Syncs and verifies the chain, serves read APIs, and can run equivocation detection without voting | Not a trust root for package approval |
+| Developer / consumer | Queries package status, installs with `creg`, verifies proofs | Chooses which CREG endpoint and checkpoint to trust |
+| Governance signer | Holds one key of the 2-of-3 governance multisig | Must protect multisig keys and avoid unilateral control |
+| Witness | Co-signs transparency-log heads so a log cannot show different histories to different clients | Independent witnesses are being recruited; none run independently today |
+| Auditor / researcher | Reviews contracts, cryptography, protocol, and evidence | Not part of runtime consensus, but critical for confidence |
 | Pinning operator | Keeps content-addressed package bytes retrievable | Availability depends on replication and pinning |
 
 ## 5. Protocol Overview
@@ -149,17 +161,17 @@ The public alpha starts as a coordinated testnet with visible readiness gates. M
 flowchart LR
     A[Package author] --> B[creg publish]
     B --> C[IPFS add + content hash]
-    B --> D[Publisher Ed25519 signature]
+    B --> D[Publisher signature]
     D --> E[Node admission]
     C --> E
     E --> F[Pending pool]
-    F --> G[Validator pipeline]
-    G --> H[Consensus-grade vote]
+    F --> G[Mandatory committee pipeline]
+    G --> H[Consensus-grade votes]
     H --> I[Package vote quorum]
     I --> J[PBFT block finality]
     J --> K[CREG chain record]
-    K --> L[CLI, explorer, API]
-    K --> M[Optional L1 anchor]
+    K --> L[Proof-carrying CLI and resolver]
+    K --> M[Indexer, explorer, hub]
 ```
 
 The protocol moves package records through a small state machine:
@@ -168,122 +180,37 @@ The protocol moves package records through a small state machine:
 | --- | --- |
 | `UNKNOWN` | The node has no package record and no pending submission |
 | `pending` | The node admitted the package and it awaits validator finality |
-| `verified` | A validator quorum accepted the package and the local CREG chain stored it |
+| `verified` | A validator quorum accepted the package and the CREG chain stored it |
+| `quarantined` | A hard block with a reason and a deadline, used for findings that need more time; it cannot be overridden by `--unverified` |
+| `quarantine_expired` | A quarantine that reached its deadline without a verified release; permanent, like revoked |
 | `revoked` | Governance or the publisher revoked the package, or consensus rejected it |
 
-On the public alpha, "verified" means the queried CREG node's chain store has accepted the package after validator workflow. Users should set `CREG_NODE_URL` to a public or operator endpoint they trust and should read the Phase Scope documentation for current semantics.
+Clients block `revoked` packages, and an anti-rollback journal keeps them blocked even when the node is unreachable. The quarantine states and their client handling are in the source and arrive with the next CLI release **[BUILT]**. Users should set `CREG_NODE_URL` to a public or operator endpoint they trust.
 
 ### 5.2 Publish Path
 
 1. The publisher prepares a package artifact and manifest.
 2. The CLI computes a content hash and pins or uploads the artifact to IPFS.
-3. The publisher signs the canonical payload with an Ed25519 key generated by `creg keygen`.
+3. The publisher signs the canonical payload with an Ed25519 key from `creg keygen` or derived from their wallet through `creg login`. Publisher, namespace-controller and revocation signatures can also be hybrid (§9.9).
 4. The publisher's Ethereum EOA must have publisher stake in `Staking.sol`.
-5. The node verifies admission requirements, stores the package as pending, and exposes pending status.
+5. The node verifies admission requirements, stores the package as pending, and exposes pending status. Publisher-authorized packages are voted under the `creg-vote-v3` domain.
 
-### 5.2.1 Authoritative Namespace Ownership And Lifecycle
+### 5.2.1 Authoritative Namespace Ownership (CR-07)
 
-CR-07 separates upstream ecosystem verification from deterministic consensus:
+CR-07 replaces first-submitter ownership of npm and PyPI names with upstream-verified ownership, while keeping consensus deterministic:
 
-1. The controller signs a fresh intent binding chain ID, genesis hash, `claim`
-   or `recover` purpose, canonical npm/PyPI namespace, current and proposed
-   Ed25519/EVM controllers, durable nonce, issuance time, and expiry. The
-   intent excludes its enclosing artifact digest, avoiding a content-hash
-   fixed point.
-2. A new upstream release contains that exact intent. Protocol v2 receives an
-   official `evidence_url` and `artifact_url`, fetches both independently with
-   redirects disabled and separate size limits (16 MiB default and 64 MiB hard
-   maximum for artifacts), hashes evidence with SHA-256, and computes the
-   registry-native artifact identity: SHA-512 for npm or SHA-256 for PyPI.
-3. A validator-local, hash-pinned sidecar outside consensus verifies registry
-   signatures, signed-spec-pinned issuer/audience/workload policy and trust
-   material, native artifact identity, and exact intent inclusion. For npm,
-   provenance is not sufficient by itself: policy must require an official
-   signal that trusted-publisher authentication mode was used.
-   Its `verified_at` completion time is checked against the local validator
-   clock but excluded from the shared proof/statement, so independently timed
-   validators still sign byte-identical statement content.
-4. Each validator retains accepted evidence as
-   `creg-evidence:sha256:<digest>` and artifact bytes under
-   `CREG_DATA_DIR/authority-artifacts/<sha256|sha512>/<prefix>/<digest>.bin`,
-   then signs an authority statement bound to a recent canonical block and its
-   authenticated validator-set hash. Repository code applies shared byte and
-   entry quotas to the pair, protects it with one process-local mutation lock,
-   collects only oldest retention-eligible content under pressure, and fails
-   closed when capacity cannot be reclaimed. It does not coordinate multiple
-   processes on a shared filesystem or provide deployment capacity alerts,
-   backups/restore, disaster recovery, or legal-retention compliance.
-5. A caller assembles matching signatures from the preceding validator set.
-   The `floor(2n/3)+1` certificate is attached to the final v4 first claim or
-   recovery authorization. Consensus verifies its policy pins, validity,
-   controllers, native artifact digest, quorum, and fork anchor without
-   contacting npm or PyPI.
+1. The proposed controller signs a fresh intent binding chain ID, genesis hash, purpose (`claim` or `recover`), canonical namespace, current and proposed controllers, a durable nonce, and an expiry. The intent excludes its enclosing artifact digest.
+2. A new upstream release contains that exact intent. Each attesting validator independently fetches the official evidence and artifact (redirects disabled, bounded sizes), computes the registry-native artifact identity (SHA-512 for npm, SHA-256 for PyPI), and runs a hash-pinned verifier sidecar outside consensus to check registry signatures, pinned policy and trust material, and exact intent inclusion.
+3. Each validator retains the evidence and artifact under local quotas and signs an authority statement bound to a recent canonical block and its validator-set hash.
+4. A `floor(2n/3)+1` certificate from the preceding set is attached to the v4 first claim or recovery. Consensus verifies the certificate, policy pins, controllers and fork anchor without contacting npm or PyPI, so replay, restart and reorg remain deterministic.
 
-Authority statements and certificates have a maximum 15-minute validity
-window. Proof-retaining v4 publisher authorizations and v2 lifecycle events
-have a maximum 24-hour issuance-to-expiry window.
+After activation, `delegate`, `transfer` and `recover` lifecycle actions require the matching signatures and single-use nonces, and the same reducer runs at proposal, pre-prepare, insertion, rebuild, sync and reorg preflight. The private attestation routes require an operator API key in addition to validator signatures. Since ADR-017 Increment 5a/5c, authority certificates and controller signatures can be hybrid **[BUILT]**.
 
-The authority attestation and certificate-validation routes additionally
-require a high-entropy `CREG_OPERATOR_API_KEY` through `X-Operator-Key` or
-`Authorization: Bearer`. This service ACL does not replace controller or
-validator/quorum signatures. Attestation has a dedicated 2-per-source-IP per
-minute bucket; verifier concurrency defaults to 2 and has a hard maximum of 4.
-The key remains server-side operator material and is never embedded in browser
-code or injected by the public explorer proxy.
-An operator public key is verification material, not a secret; it cannot
-authenticate either private authority route.
-
-After activation, legacy first-claim and rotation paths cannot silently
-downgrade authority. `delegate` grants an expiring signed `publish` scope while
-retaining the root controller; `transfer` requires current-root and successor
-authorization; `recover` requires a fresh recovery-purpose v2 authority
-certificate. Lifecycle and publisher authorization nonces are durable and
-single-use. The same deterministic reducer runs during proposal, PBFT
-pre-prepare, insertion, restart/rebuild, sync, and isolated reorg preflight, so
-abandoned-branch controllers, delegations, certificates, and nonces do not
-poison the adopted branch.
-
-The node exposes a generic
-`POST /v1/publisher/namespaces/lifecycle` endpoint plus action-specific
-`/delegate`, `/transfer`, and `/recover` endpoints. Each action-specific route
-requires the signed body to name the matching action.
-
-Before activation, legacy CLI signing and legacy multisig are also fail-closed
-by default. They require
-`CREG_ALLOW_LEGACY_PUBLISHER_PROOF=true` on an explicitly non-production
-network and remain unavailable when `CREG_PRODUCTION=true`.
-
-The mechanism is implemented as a fail-closed protocol boundary, not a claim
-of production upstream authority. The signed activation-manifest gate passes
-11/11 while the checked-in manifest keeps every operational spec disabled.
-Cryptographic npm and PyPI verifier candidates are now checked in: the npm
-suite passes 20 tests with one external production fixture skipped, and the
-PyPI suite passes 29 tests with one external production fixture skipped.
-Same-target self-contained npm SEA and PyPI PyInstaller builds were reproduced
-byte-for-byte locally. Those results do not supply production trust.
-
-The npm verifier remains deliberately unable to return success because
-official npm evidence does not distinguish OIDC trusted publishing from a
-token-based publish that merely requested provenance. The frozen PyPI Windows
-candidate requires a fresh private per-invocation temp directory; the current
-cleared Rust child environment does not yet provide it. Reviewed production
-policy/root material, live positive fixtures, target-platform artifacts, a
-real production-signed activation manifest/spec, operator rehearsal, and
-independent security review are still required.
-
-Production deployment must also place each verifier in an unprivileged,
-network-denied, resource-bounded OS sandbox with immutable executable, policy,
-and trust mounts and close the hash-check-to-launch replacement window.
-Repository archive quota/retention/pressure-GC controls are implemented.
-Seven focused archive tests pass on Windows; the Unix-only symlink case was not
-exercised on that platform. The 2026-08-23 workspace snapshot (commit `5868401`)
-records CLI 49/49, node library 225/225, `creg-node` 227/227, node E2E 8/8,
-node integration 11/11, workspace all-target exit 0 (including sidecar launch 2/2), and `cargo fmt --check` exit 0. Shared-filesystem coordination, capacity alerts,
-backup/restore, disaster recovery, and legal-retention review remain external.
+**Status.** The mechanism is implemented as a fail-closed boundary, and its activation manifest is checked in **disabled** **[BUILT]**. It is not production upstream authority: official npm evidence does not distinguish trusted (OIDC) publishing from a token-based publish that requested provenance, so the npm verifier deliberately cannot return success; both ecosystems still need reviewed production policy and trust roots, positive production fixtures, a signed activation, an operator rehearsal, sandboxed verifier deployment, and independent review.
 
 ### 5.3 Validation Path
 
-Validators fetch the exact artifact bytes by CID, verify hashes, execute the security pipeline, produce a deterministic risk summary, sign a vote, and gossip it to the validator set. A vote is consensus-grade only when it includes complete bundle refs, a non-degraded scanner profile, and a non-empty evidence digest.
+Mandatory committee members fetch the exact artifact bytes by CID, verify hashes, unpack them with bounded decompression, execute the security pipeline, produce a deterministic risk summary, sign a vote, and gossip it. A vote is consensus-grade only when it includes complete bundle references, a non-degraded scanner profile, and a non-empty evidence digest.
 
 ### 5.4 Finality Path
 
@@ -291,60 +218,117 @@ CREG uses two related consensus layers:
 
 | Layer | Purpose | Signature domain |
 | --- | --- | --- |
-| Package vote accumulator | Decides whether a package can become verified | `creg-vote-v2` |
-| Block PBFT engine | Finalizes CREG chain blocks containing package records | `creg-pbft-v1` |
+| Package vote accumulator | Decides whether a package can become verified | `creg-vote-v2`, `creg-vote-v3` (publisher-authorized); `creg-vote-v4` after activation **[BUILT]** |
+| Block PBFT engine | Finalizes CREG chain blocks containing package records | `creg-pbft-v1`, plus view-change and re-proposal domains |
 
-Notation: **n** is the active validator-set size. **M** is the mandatory analysis-committee size (`M = n` when `n ≤ 50`, capped at 100 above that; the four identities described in the 2026-09-20 snapshot were non-voting observers, not the committee). Package evidence uses **M**. Block PBFT and validator-set certificates use **n**.
-
-For production-sized validator sets, **block PBFT** quorum is `floor(2n/3) + 1`. **Package evidence** quorum is `floor(2M/3) + 1` mandatory-committee approvals. Small coordinated testnet clusters use explicit configuration where documented; these testnet shortcuts are not mainnet assumptions.
+Notation: **n** is the active validator-set size. **M** is the mandatory analysis-committee size (`M = n` when `n ≤ 50`, capped at 100 above that). Package evidence uses **M**. Block PBFT and validator-set certificates use **n**. Block PBFT quorum is `floor(2n/3) + 1`; package evidence quorum is `floor(2M/3) + 1` mandatory-committee approvals. With R7's seven validators, both are 5.
 
 ### 5.5 Install And Verify Path
 
-Developers use the `creg` CLI to query package status before installation. The CLI and resolver can use light-client proof paths where available, including package records, Merkle proofs, and PBFT signatures. Package-manager shims are available, but the public docs recommend direct `creg install` for stricter policy.
+Developers query package status with the `creg` CLI before installation. The released CLI verifies light-client proofs (package record, Merkle proof and PBFT signatures), enforces install freshness and an anti-rollback journal, and its PATH shims fail closed **[LIVE]**. The current source goes further **[BUILT]**; the latest CLI release (`v0.4.9-testnet`) predates this work. In the source, the resolver runs one install-grade path for `install`, `audit`, `status` and `verify`:
+
+- It verifies `ProofBundleV2` (package record, Merkle proof, PBFT signatures and committee quorum certificate) against the validator set for that height, using the same committee QC verifier as the node.
+- It keeps an fsync'd anti-rollback journal (journal v2) so a node cannot roll a package back from revoked or quarantined to verified.
+- Positive cache entries live at most five minutes, and `UNKNOWN` is never cached.
+- Downloads go through a bounded verifying downloader: strict CID grammar, timeouts, streaming SHA-256, a 64 MiB default cap, and a private temporary directory.
+- Node-supplied text is sanitized before it reaches the terminal.
+- Package-manager shims fail closed, but direct `creg install` remains the strictest path.
 
 ## 6. System Architecture
 
 ```mermaid
 graph TD
     Publisher[Publisher CLI] --> IPFS[(IPFS)]
-    Publisher --> API[CREG Node API]
-    API --> Admission[Admission and rate limits]
+    Publisher --> GW[Zone 1: gateway / node API]
+    GW --> Admission[Admission and rate limits]
     Admission --> Pending[Pending pool]
-    Pending --> Pipeline[Validator pipeline]
-    Pipeline --> Static[Static analysis]
-    Pipeline --> Sandbox[Sandbox behavior]
-    Pipeline --> Diff[Version diff]
-    Pipeline --> Advisory[LLM advisory]
-    Pipeline --> PGP[PGP and reputation]
+    Pending --> Pipeline[Mandatory committee pipeline]
+    Pipeline --> Sandbox[Zone 3: kernel sandbox]
+    Pipeline --> Agent[Zone 4: AI agent runner]
     Pipeline --> Vote[Signed validator vote]
     Vote --> P2P[libp2p Gossipsub]
-    Vote --> Accumulator[Vote accumulator]
-    Accumulator --> PBFT[PBFT block engine]
-    PBFT --> Store[(RocksDB chain store)]
-    Store --> Indexer[PostgreSQL indexer]
-    Store --> Explorer[Explorer and public API]
-    Store --> Bridge[L1 bridge worker]
-    Bridge --> Gov[Governance.sol]
-    Gov --> Registry[Registry.sol]
-    Registry --> Staking[Staking.sol]
-    Registry --> Reputation[Reputation.sol]
+    P2P --> Consensus[Zone 2: PBFT, vote accumulator, signing keys]
+    Consensus --> Store[(RocksDB consensus store)]
+    Store --> View[registry-view read model]
+    View --> Resolver[Proof-carrying resolver and CLI]
+    View --> Indexer[Standalone indexer]
+    Indexer --> PG[(PostgreSQL operational store)]
+    View --> Explorer[Explorer, hub, Validator Console]
+    Consensus -->|validator set, staking, admission| L1[Sepolia contracts]
 ```
 
 ### 6.1 Implementation Stack
 
 | Layer | Current implementation |
 | --- | --- |
-| Node runtime | Rust, Tokio, axum, tonic |
-| Networking | libp2p Gossipsub and peer discovery |
-| Chain storage | RocksDB with package indexes |
-| Indexing | PostgreSQL via `db-sync` |
-| Consensus | PBFT block finality and package vote accumulator |
-| Signatures | Ed25519 for package/vote/PBFT paths; secp256k1 EOA for Ethereum contracts |
+| Node runtime | Rust (pinned toolchain), Tokio, axum, tonic |
+| Networking | libp2p 0.56 Gossipsub, Kademlia, Noise, Yamux |
+| Consensus storage | RocksDB, single writer, 19 column families |
+| Operational storage | PostgreSQL via `sqlx` for the faucet, relayer, L1 signer and indexer only |
+| Consensus | PBFT block finality with a durable signing journal; package vote accumulator |
+| Signatures | Ed25519 (strict verification) today; hybrid Ed25519 + ML-DSA-44 behind activation; secp256k1 for Ethereum |
 | Content addressing | IPFS CIDs and SHA-256 content hashes |
-| Contracts | Solidity on Sepolia: Registry, Staking, Governance, Reputation, CREG token, ZK verifier |
-| ZK | Groth16/Circom experiments for package attestations and double-sign evidence |
-| Observability | Prometheus, Grafana, alerts, health endpoints |
-| User tools | `creg` CLI, explorer, hub docs, testnet runbooks |
+| Contracts | Solidity on Sepolia: token, staking, governance, registry, reputation, appeal, validator rewards |
+| Sandbox | Firecracker + eBPF, hardened `nsjail` + seccomp, `wasmtime` 48 |
+| Observability | Prometheus metrics and alert rules, Grafana, health endpoints with build provenance |
+| User tools | `creg` CLI, explorer, hub, Validator Console, testnet runbooks |
+
+### 6.2 Validator Runtime: Four Zones (ADR-018)
+
+The original node was one process that terminated public traffic, held signing keys, executed untrusted packages and committed blocks. ADR-018 splits it into four zones, each with only the environment and capabilities it needs **[BUILT]**:
+
+```mermaid
+flowchart LR
+    Pub["Public HTTP / P2P"] --> Z1["Zone 1: creg-gateway"]
+    Z1 -->|zone-ipc| Z2["Zone 2: creg-consensusd (signing keys, PBFT, RocksDB)"]
+    Z2 -->|zone-ipc| Z4["Zone 4: creg-agent-runner (AI review)"]
+    Z4 -->|zone-ipc| Z3["Zone 3: creg-sandboxd (Firecracker / nsjail / wasmtime)"]
+    Sup["creg-node-supervisor"] -.->|spawns, contains, reports status| Z1
+    Sup -.-> Z2
+    Sup -.-> Z3
+    Sup -.-> Z4
+    Op["Operator tools"] -->|read-only operator role| Z1
+```
+
+| Zone | Process | Holds | Exposure |
+| --- | --- | --- | --- |
+| 1 | `creg-gateway` | No keys | Public HTTP and P2P ingress |
+| 2 | `creg-consensusd` | Validator signing keys, PBFT state, the consensus store | Internal IPC only |
+| 3 | `creg-sandboxd` | No keys | Executes untrusted packages inside the kernel sandbox |
+| 4 | `creg-agent-runner` | No validator keys; model credentials by reference | Calls operator-configured models through a proxy |
+
+Inter-zone frames are authenticated with HMAC under per-link keys derived by HKDF, carry replay windows, and the operator role is limited to read-only diagnostics. The supervisor contains its children (Job Objects on Windows, parent-death signals on Linux), publishes a versioned status file, and honours a graceful stop request.
+
+**Status.** The four-zone runtime is Linux-only, and Tier 1 needs KVM. The R7 fleet still runs the single-process node image with the Tier 2 `nsjail` sandbox.
+
+### 6.3 Shared Read Model And Clients (ADR-019)
+
+One versioned read model, `registry-view`, feeds the node API, indexer, resolver, CLI, explorer and Validator Console, so every surface interprets status the same way. ADR-019 delivered:
+
+- v4 read routes, SSE v2 and an OpenAPI description, with a per-package status index and `status_root`;
+- certified status transitions and `ProofBundleV2` with shared committee QC verification;
+- the proof-carrying resolver with journal v2 and the bounded downloader (§5.5);
+- CLI evidence panels and offline `creg evidence verify-witness`;
+- the standalone indexer serving `/v1/index/*` through the public edge **[LIVE]**;
+- L1 services and a supply-chain dependency burn-down;
+- explorer and hub hardening: strict security headers, Trusted Types and Sign-In with Ethereum hardening.
+
+The v4 wire additions are bundled into the same activation as hybrid signatures and are not active on R7 **[BUILT]**.
+
+### 6.4 Storage Boundary (ADR-020)
+
+RocksDB is the only source of truth for consensus state (blocks, packages, namespaces, transparency log, reorg journal, finalized work), opened single-writer by the node. PostgreSQL holds operational state only (faucet ledger, relayer, L1 nonce ledger and writer lease, indexer read model), and every table must be reconstructible from chain data or expendable. No crate on the consensus path links a PostgreSQL client. A database outage therefore degrades services such as the faucet but never blocks block production or finality **[LIVE]**.
+
+### 6.5 L1 Services
+
+- **Quorum reads.** Security-critical L1 reads (validator-set sync, staking, faucet reconciliation, the pinner) can require agreement across several configured RPC providers instead of trusting the first answer **[BUILT]**. How many independent providers each live node is configured with has not been verified.
+- **Single-writer L1 signer.** `l1-tx` allocates nonces from a durable ledger under a writer lease, so two signers can never reuse a nonce, and it fails closed when the ledger is unavailable **[BUILT]**.
+- **Project-run Sepolia nodes.** The project runs its own Sepolia execution and consensus clients (Geth with Lighthouse, Nethermind with Teku) **[LIVE]**. Moving every service off third-party RPC providers and onto them is still in progress.
+- **Bridge.** Legacy L1 checkpointing is disabled by the Phase 0 safety freeze **[RETIRED]**.
+
+### 6.6 Operator Tooling
+
+The **Validator Console** is a Tauri v2 desktop app for operators. It discovers local validators, shows health and a source-aware admission status, enrolls and manages validators through the CLI's browser-wallet flow (with an EIP-6963 multi-wallet picker), shows four-zone diagnostics, edits AI configuration with revision checks, streams logs and events, and shows evidence and the quarantine queue. The `v0.4.10-testnet` release carries Windows installers for console 0.1.0, which are not code-signed. The later remediated console, with a reproducible, self-identifying release pipeline and a matching bundled CLI, has not been released yet. The CLI adds `creg validator doctor`, evidence inspection commands, and a read-only check that warns when one host or operator holds too much voting power.
 
 ## 7. Package Record And Evidence Model
 
@@ -362,7 +346,7 @@ pypi:example@1.2.3
 cargo:example@1.2.3
 ```
 
-The current implementation uses package ids, content hashes, IPFS CIDs, publisher metadata, validator signatures, scanner profile digests, evidence digests, and chain metadata. The key invariant is that validator decisions are bound to exact artifact bytes and the evidence profile used to evaluate them.
+The key invariant is that validator decisions are bound to exact artifact bytes and the evidence profile used to evaluate them.
 
 | Field | Purpose |
 | --- | --- |
@@ -370,177 +354,151 @@ The current implementation uses package ids, content hashes, IPFS CIDs, publishe
 | Content hash | Binds the verdict to exact artifact bytes |
 | IPFS CID | Content-addressed retrieval path |
 | Manifest hash | Binds declared package metadata where available |
-| Publisher signature | Proves package submission authority under the publisher Ed25519 key |
+| Publisher signature | Proves submission authority under the publisher key |
 | Publisher EOA | Binds submission to on-chain stake |
-| Namespace authority certificate | Binds a v4 first claim or recovery to signed-spec-pinned npm/PyPI evidence, native artifact identity, controller intent, recent canonical anchor, and preceding-set quorum |
-| Scanner profile digest | Commits to rule/model/profile versions used by the validator |
+| Namespace authority certificate | Binds a v4 first claim or recovery to verified upstream evidence and a preceding-set quorum (§5.2.1) |
+| Scanner profile digest | Commits to rule, model and profile versions used by the validator |
 | Evidence digest | Commits to deterministic findings used in the vote |
 | Validator signature | Commits a validator's approval or rejection vote |
+| Analysis committee | Ordered members, seed, effective size and performance snapshot at finalization |
+| Quarantine fields | Reason, content hash and deadline for a quarantined record |
+| Trigger witness | A deterministic, replayable reproduction of a dangerous behavior (`creg-trigger-witness-v1`) **[BUILT]** |
 | PBFT signatures | Commit finalized blocks to validator consensus |
-| L1 references | Optional transaction hashes, contract addresses, and state roots |
 
 ## 8. Validator Security Pipeline
 
-CREG's validator pipeline is designed to make package approval hard to fake and easy to audit. At large validator set sizes, the expensive parts of the pipeline (IPFS fetch + sandbox execution + full evidence production) are performed only by a small, publicly verifiable **mandatory analysis committee**.
+CREG's validator pipeline is designed to make package approval hard to fake and easy to audit. At large validator set sizes, the expensive parts of the pipeline (IPFS fetch, sandbox execution and full evidence production) are performed only by the publicly verifiable **mandatory analysis committee**.
 
-### 8.1 Committee Selection (at admission time)
-- Computed deterministically the moment a submission passes admission (see `package_admission::compute_analysis_committee_at_admission`).
-- Base randomness comes from a recent finalized block’s `vrf_output` (VRF-seeded, re-using the same infrastructure used for block proposers) combined with package identity and chain tip.
-- The resulting ordered list is stake-weighted (higher on-chain stake produces smaller effective score → earlier position) and reputation-biased.
-- A hard per-`eth_address` cap (currently 4) prevents any single operator from dominating the mandatory core.
-- The resulting `AnalysisCommittee` (size, ordered member list, selection seed, effective size after any expansion) is attached to the pending entry and later written into the `ChainRecord`.
+### 8.1 Committee Selection
+
+- Computed deterministically at admission, persisted with the pending package, and reused by the pipeline; validators do not apply a second sampling step.
+- Seeded from a recent finalized block's `vrf_output` combined with package identity and chain tip.
+- Ordered by stake, reputation and performance, with a cap of four slots per `eth_address`.
+- Stored as an `AnalysisCommittee` in the pending entry and later in the `ChainRecord`.
 
 ### 8.2 Mandatory vs Voluntary
-- Only the primary mandatory core is required to produce consensus-grade evidence for the package-level quorum.
-- Any validator may voluntarily execute the full pipeline. Voluntary votes are recorded with `is_mandatory=false`, help during committee expansion on timeout, and are eligible for reputation/rewards. **Public-alpha node today:** only the mandatory committee analyzes and votes; `validator_pipeline` does not produce voluntary votes.
-- This hybrid approach is the target-scale bound (classroom example: 10,000 validators). Public-alpha `max_validators` is 50; the four identities described in the 2026-09-20 snapshot were non-voting observers.
+
+Only the mandatory core must produce consensus-grade evidence for the package quorum. The design lets any validator run the pipeline voluntarily and contribute recorded votes (`is_mandatory=false`) that help during committee expansion. On R7, only the mandatory committee analyzes and votes. R7's `max_validators` is 50, so today `M = n`.
 
 ### 8.3 Admission
-Validators fetch the exact artifact bytes by CID, verify hashes, execute the security pipeline, produce a deterministic risk summary, sign a vote, and gossip it to the validator set. A vote is consensus-grade only when it includes complete bundle refs, a non-degraded scanner profile, and a non-empty evidence digest. Only mandatory core members are obligated to do the heavy work; volunteers may participate freely.
-
-
 
 Before a package enters consensus, admission checks include:
 
-- Publisher signature verification.
-- On-chain publisher stake check.
+- Publisher signature verification and publisher authentication on every ingress path, including P2P submissions.
+- On-chain publisher stake.
 - Canonical id and content-hash validation.
-- IPFS fetchability checks.
+- IPFS fetchability.
+- Bounded unpacking (`creg-unpack`): decompression limits, path and manifest validation, and non-UTF-8 content that cannot silently blind scanners.
 - Rate limits and operator API controls.
 - Pre-mempool rule gates for high-risk patterns.
 
 ### 8.4 Static Analysis
 
-Static analysis examines package contents for dangerous APIs, install hooks, obfuscation, credential exfiltration patterns, typosquatting signals, ecosystem-specific files, high-entropy blobs, pinned vulnerability advisories, and scanner rule matches. Consensus-relevant analysis uses pinned or local data where possible so different validators can reproduce results.
+Static analysis examines package contents for dangerous APIs, install hooks, obfuscation, credential exfiltration patterns, typosquatting signals, ecosystem-specific files, high-entropy blobs, pinned vulnerability advisories, and YARA-X rule matches. Consensus-relevant analysis uses pinned or local data so different validators reproduce the same result.
 
 ### 8.5 Behavioral Sandbox
 
-The sandbox stage executes package behavior under controlled isolation. The preferred public profile uses `nsjail`; fallback engines include gVisor, Docker, and WASM where configured. The public alpha gate requires `CREG_DEV_SANDBOX=false` for public validators and health reporting of the active sandbox engine.
+The sandbox executes package behavior under kernel isolation, in three tiers:
 
-Sandbox evidence can include observed network hosts, filesystem writes, process spawns, timeouts, and manifest violations.
+| Tier | Engine | Host requirement | Status |
+| --- | --- | --- | --- |
+| 1 | Firecracker microVM with in-guest eBPF tracing | Linux with KVM | **[BUILT]** |
+| 2 | Hardened `nsjail` with seccomp-BPF and a digest-pinned Alpine rootfs | Linux | **[LIVE]** on R7 |
+| 3 | `wasmtime` with capability-gated WASI and resource limits | Any | **[BUILT]**; fallback |
+
+Sandboxes fail closed: an unmounted tarball, missing rootfs or degraded engine produces a degraded (non-consensus-grade) result rather than a clean one. `CREG_DEV_SANDBOX` bypass requires a testnet profile and is reported in health; the public R7 health endpoint reports `nsjail`, `dev_bypass: false` and `isolated: true`. Depending on the tier, sandbox evidence can include network hosts and TLS SNI, filesystem writes, process spawns, kernel-level evasion such as `memfd_create`, `ptrace` and `io_uring` (Tier 1 tracing), canary-secret access, timeouts and manifest violations.
 
 ### 8.6 Differential Analysis
 
-Validators compare a new version against prior verified behavior. A package update that adds a new network beacon, install script, filesystem write, or obfuscated code path can receive elevated risk even if each behavior is not independently conclusive.
+Validators compare a new version against prior verified behavior. An update that adds a network beacon, install script, filesystem write, or obfuscated code path can receive elevated risk even if each behavior is not independently conclusive.
 
 ### 8.7 Vulnerability And Malware Signals
 
-The validator stack supports YARA-style rules, threat-intel hashes, and OSV advisory data. Live external lookups are kept out of the deterministic consensus path unless they are pinned or otherwise made reproducible. This aligns with the principle that consensus should not depend on inconsistent third-party responses.
+The validator stack supports YARA-X rules, threat-intel hashes, and OSV advisory data. Live external lookups stay out of the deterministic consensus path unless they are pinned or otherwise made reproducible.
 
 ### 8.8 PGP, Reputation, And Publisher Context
 
-CREG can verify detached PGP signatures and track publisher/validator reputation. Reputation influences review context, but it does not replace package-specific evidence.
+CREG can verify detached PGP signatures and track publisher and validator reputation. Reputation influences review context and committee ordering, but it does not replace package-specific evidence.
 
-### 8.9 LLM-Assisted Review
+### 8.9 AI-Assisted Investigation
 
-LLM analysis can summarize semantic risk, explain suspicious files, and help human reviewers triage packages. It is advisory. LLM output is not the trust root for package approval, and public surfaces must label it separately from deterministic consensus findings.
+ADR-018 replaces the earlier one-shot LLM review with a contained investigator in Zone 4 **[BUILT]**:
+
+- Operators choose local models (Ollama, vLLM, llama.cpp, LM Studio) or API providers (Anthropic, Gemini, OpenAI, OpenRouter) in `validator-ai.toml`, with credentials held by reference.
+- The investigator follows a CaMeL-style split between control and data, so package content cannot issue instructions to the agent.
+- Its output is advisory. It never blends into the deterministic risk score.
+- When it finds a dangerous behavior, it compiles the finding into a `TriggerWitnessV1`: a small, signed, deterministic recipe that any peer can replay in its own sandbox with no LLM call (at most two replays per package). A replayed witness is consensus-grade evidence; the model's opinion is not.
+- Findings that cannot be turned into a witness can hold a package in **Class C quarantine** for at most 72 hours, after which it fails closed to revoked unless a verified release clears it.
+
+Witness voting, semantic votes and Class C holds use the `creg-vote-v4` wire format and activate with it. Public surfaces label AI output separately from deterministic findings.
 
 ## 9. Mechanical Consensus And Finality
 
-CREG uses "mechanical consensus" to mean deterministic, machine-checkable agreement over package status and validator membership. The protocol does not ask a trusted operator to decide that a package is safe or that a validator should join. Instead, validators evaluate explicit rules, sign bounded messages, and allow contracts or nodes to verify threshold agreement.
+CREG uses "mechanical consensus" to mean deterministic, machine-checkable agreement over package status and validator membership. Validators evaluate explicit rules, sign bounded, domain-separated messages, and let contracts or nodes verify threshold agreement.
 
-CREG currently has four consensus surfaces:
+CREG has four consensus surfaces:
 
 | Surface | What it decides | Primary verifier | Threshold |
 | --- | --- | --- | --- |
-| Validator admission consensus | Whether a pending validator applicant joins the active set | `Staking.approveByConsensus` | At least two thirds of active validators |
-| Package evidence consensus | Whether exact package bytes become verified or rejected | CREG vote accumulator | `floor(2M/3) + 1` mandatory-committee approvals |
-| Block PBFT finality | Whether a CREG block is finalized into the local chain | PBFT engine | `floor(2n/3) + 1` of the validator set, with strict small-cluster handling |
-| Optional L1 package finalization | Whether an L1 package record becomes verified | `Registry.finalizePackage` | Contract `quorumPct`, default 67% with a ceiling-derived quorum |
+| Validator admission | Whether a pending applicant joins the active set | `Staking.approveByConsensus`, then a certified transition | At least two thirds of active validators |
+| Package evidence | Whether exact package bytes become verified or rejected | CREG vote accumulator | `floor(2M/3) + 1` mandatory-committee approvals |
+| Block PBFT finality | Whether a CREG block is finalized | PBFT engine | `floor(2n/3) + 1` of the validator set |
+| Optional L1 package finalization | Whether an L1 package record becomes verified | `Registry.finalizePackage` | Contract `quorumPct`, default 67%; not used on R7 |
 
-Every canonical CREG child block must have a timestamp strictly later than its
-parent. Live PBFT proposals use whole Unix seconds and must be within 60 seconds
-of the receiving node's clock. Historical replay, sync, and reorg validation
-use deterministic parent-child monotonicity and do not reject a valid old block
-merely because its timestamp is far from the current wall clock.
+Every canonical child block must have a timestamp strictly later than its parent. Live PBFT proposals use whole Unix seconds and must be within 60 seconds of the receiving node's clock; replay, sync and reorg validation use parent-child monotonicity only.
 
-The key theme is evidence binding: consensus messages bind identities, package bytes, rule versions, scanner profiles, evidence digests, or block hashes so signatures cannot be reused in a different context.
+### 9.1 Validator Admission
 
-### 9.1 Validator Admission Mechanical Consensus
+Validator admission admits new operators without relying on one privileged key. On R7 it runs automatically **[LIVE]**:
 
-Validator admission is a mechanical consensus process for admitting new operators without relying on one privileged key.
+1. The applicant generates consensus keys, starts a node, approves the staking contract, and calls `applyToBeValidator` with at least 100 tCREG. The application is `Pending`.
+2. The operator registers the node identity with `POST /v1/validators/register`, proving control of the staking wallet (EIP-191) and of the consensus key (Ed25519), with a timestamped nonce. The registration also carries the validator's ML-DSA-44 key binding (`creg-pq-binding-v1`).
+3. Active validators independently evaluate the applicant against a versioned rule set (stake present, identity registered, cooldown respected, application not expired, rule-set version current) and sign an EIP-712 attestation over `(applicant, stake, nonce, ruleSetVersion, validatorSetEpoch)`.
+4. Any node holding attestations from at least two thirds of the active set submits the sorted bundle to `Staking.approveByConsensus`, which checks signer activity and ordering, signature recovery, nonce freshness, pending state, application timeout, epoch and quorum.
+5. After the activation is final on Sepolia (six blocks), the current validator set signs a certified validator-set transition effective at a fenced height (§1.2).
 
-The lifecycle is:
-
-1. An applicant stakes at least the validator minimum and enters `Pending`.
-2. Active validators independently evaluate the applicant against a deterministic rule set: stake present, identity registered, cooldown respected, application not expired, and rule-set version current.
-3. If the applicant passes, each active validator signs an EIP-712 admission attestation over `(applicant, stake, nonce, ruleSetVersion, validatorSetEpoch)`.
-4. Attestations are broadcast between nodes.
-5. Any node with at least two thirds of the active set can submit the sorted attestation bundle to `Staking.approveByConsensus`.
-6. The contract verifies signer activity, sorted unique signers, signature recovery, nonce freshness, pending state, application timeout, and quorum before activating the validator.
-
-On-chain invariants include:
+On-chain invariants:
 
 | Invariant | Purpose |
 | --- | --- |
 | Applicant must be `Pending` | Prevents re-approving active, rejected, withdrawn, or nonexistent accounts |
-| Applicant stake must meet `minValidatorStake` | Keeps validator admission economically bonded |
-| Application must be inside `APPLICATION_TIMEOUT` | Prevents stale approvals from being replayed later |
-| Nonce must be unused for the applicant | Prevents replay of an old quorum bundle |
-| Signed validator-set epoch must equal the live epoch | Invalidates a bundle after any active membership change, including a remove/add sequence that restores the same count |
-| Signers must be active validators | Prevents inactive or external accounts from counting |
-| Signers must be strictly sorted | Prevents duplicate signers in an O(n) contract check |
-| Each signature must recover to its declared signer | Prevents forged attestations |
-| `signerCount * 3 >= activeValidatorCount * 2` | Enforces at least two-thirds admission quorum |
+| Stake must meet `minValidatorStake` | Keeps admission economically bonded |
+| Application must be inside `APPLICATION_TIMEOUT` | Prevents stale approvals |
+| Nonce must be unused | Prevents replay of an old bundle |
+| Signed validator-set epoch must equal the live epoch | Invalidates a bundle after any membership change |
+| Signers must be active, strictly sorted, and recover correctly | Prevents duplicates and forgeries |
+| `signerCount * 3 >= activeValidatorCount * 2` | Enforces the two-thirds quorum |
 
-This admission path is intentionally "mechanical": the off-chain predicate is versioned by `RULE_SET_VERSION`, and the on-chain contract verifies the threshold. Governance retains an emergency approve/reject path while enabled, but it can be permanently disabled so admission becomes consensus-only.
+Governance keeps an emergency approve/reject path while enabled; it can be permanently disabled so admission becomes consensus-only. Admission telemetry reports conflicts when the wallet seen on L1 differs from the wallet a node reports.
 
-### 9.2 Package Evidence Vote Message
+### 9.2 Package Evidence Vote Messages
 
-Package votes are signed over a domain-separated Ed25519 message:
+Package votes are signed over domain-separated messages. The base format is:
 
 ```text
 creg-vote-v2|<canonical>|<content_hash>|<approved>|<validator_pubkey>|<scanner_profile_digest>|<evidence_digest>
 ```
 
-This design prevents a validator signature from being reused across a different package, content hash, evidence profile, or approval decision.
+Publisher-authorized votes use `creg-vote-v3`. After activation, `creg-vote-v4` envelopes add hybrid signatures, trigger witnesses and quantized semantic votes **[BUILT]**. The pre-activation formats are frozen by golden-vector tests and stay byte-identical until the activation height.
 
 ### 9.3 Consensus-Grade Package Votes
 
-A vote must be complete and non-degraded to count toward quorum. Votes missing evidence metadata may remain visible for transparency, but they should not satisfy package finality.
-
-Consensus-grade requirements include:
-
-- Known active validator.
-- Valid Ed25519 signature.
-- Non-empty evidence digest.
-- Complete analysis bundle references.
-- Scanner profile that is not in degraded/mock mode.
-- Agreement among quorum votes on the evidence/profile bundle.
-
-The package vote accumulator tracks PREPARE and COMMIT votes for a package. Degraded votes are stored for transparency but excluded from quorum. Duplicate validator votes do not count twice. Approval quorum verifies the package; enough rejections can make approval quorum impossible and reject the package.
-
-For an assigned validator set of size `n`, package quorum is:
-
-```text
-floor(2n / 3) + 1
-```
-
-Examples:
+A vote counts toward quorum only if it comes from a known active validator, carries a valid signature, a non-empty evidence digest, complete analysis bundle references, and a non-degraded scanner profile, and agrees with the quorum on the evidence/profile bundle. Degraded votes are stored for transparency but excluded. Duplicate votes do not count twice. Enough rejections make approval impossible and reject the package.
 
 | Assigned validators | Required quorum |
 | --- | --- |
-| 3 | 3 |
 | 4 | 3 |
 | 5 | 4 |
 | 7 | 5 |
 | 10 | 7 |
 
-CREG's package evidence consensus is therefore not just "validators voted yes." It is "enough active validators signed the same package content under the same consensus-grade scanner profile and evidence digest."
-
 ### 9.4 PBFT Block Finality
 
-Finalized package decisions become CREG chain transactions. The block-level PBFT engine runs PRE-PREPARE, PREPARE, and COMMIT phases with Ed25519 signatures under the `creg-pbft-v1` domain. Blocks include transaction roots, validator-set hashes, and PBFT signatures for light-client verification.
-
-The security assumption is standard for PBFT-style systems: safety depends on fewer than one third of validator voting power being Byzantine, plus network assumptions appropriate for timely view changes. CREG's alpha uses coordinated operators while the validator set expands.
-
-PBFT phase signatures bind the phase and block hash:
+Finalized package decisions become CREG chain transactions. The PBFT engine runs PRE-PREPARE, PREPARE and COMMIT with signatures under the `creg-pbft-v1` domain:
 
 ```text
 creg-pbft-v1:<phase>:<block_hash>
 ```
-
-The PBFT round has three main phases:
 
 | Phase | Mechanic | Failure handling |
 | --- | --- | --- |
@@ -548,354 +506,296 @@ The PBFT round has three main phases:
 | PREPARE | Validators verify and sign the block hash | Quorum moves the round to COMMIT |
 | COMMIT | Validators commit to the prepared block | Quorum finalizes and stores the block |
 
-For a PBFT validator set of `n = 3f + 1`, a replacement proposer must carry a new-view certificate with `2f + 1` signed view-change messages (3-of-4 when `n = 4`) and preserve the highest prepared value. The lower `f + 1` threshold can prompt another replica to send its own view-change message; it does not certify a new view or authorize backup leadership. A local timeout alone can only initiate a signed view-change vote.
+Safety properties:
 
-Small cluster behavior is intentionally conservative: a three-validator set requires unanimity for the usual PBFT safety model unless an explicit local/testnet flag opts into a 2-of-3 bootstrap quorum. That shortcut is not a mainnet security assumption.
+- **Durable signing journal.** Before signing, a validator records the vote in an fsync'd journal bound to its identity, so a crash and restart cannot make it sign a conflicting value **[LIVE]**.
+- **Certified view changes.** For `n = 3f + 1`, a replacement proposer must carry a new-view certificate with `2f + 1` signed view-change messages (`creg-pbft-view-change-v1`) and re-propose the highest prepared value (`creg-pbft-reproposal-v1`). A local timeout alone only starts a signed view-change vote.
+- **Strict verification.** Consensus signatures are verified with `verify_strict`, which rejects malleable encodings.
+- **Frozen formats.** Block hashing, canonical encoding and signed message formats are pinned by golden vectors.
+
+The security assumption is standard for PBFT: safety holds while fewer than one third of the validators are Byzantine, under network assumptions that allow timely view changes. A three-validator set requires unanimity unless an explicit local/testnet flag opts into a 2-of-3 bootstrap quorum; that shortcut is not a mainnet assumption. A durable-COMMIT crash-replay drill and chaos, partition and soak testing have not yet been run.
 
 ### 9.5 Optional L1 Package Finalization
 
-The upgraded Solidity `Registry.finalizePackage` source verifies EIP-712
-`PackageVerdict` signatures. Each signature binds the chain and Registry
-deployment, canonical package key, content hash, approve/reject decision,
-exact monotonic `Staking.validatorSetEpoch`, current `quorumPct`, and an
-`issuedAt`/`expiresAt` interval no longer than 15 minutes. The signer must
-remain active and the signed epoch/policy must still be current. This path is
-separate from the local Ed25519 package vote accumulator.
-
-The contract-level required approvals are:
-
-```text
-required = ceil(activeValidators * quorumPct / 100)
-```
-
-The current default `quorumPct` is 67, and governance can update the value
-within contract bounds. Because the policy value is signed, a governance
-change invalidates outstanding verdict bundles. This is a research-alpha ABI
-change: deployed bytecode, signers, and relayers require a coordinated reviewed
-upgrade before this source behavior exists on a network.
-
-Separately, `PinningRewards.sol` is deployed on Sepolia (`0x4621...D66b`) but its address is not pinned in the signed `chain-spec.sepolia.json` contract map; the §10 row is the deployment record until the spec is updated.
+The current Solidity `Registry.finalizePackage` source verifies EIP-712 `PackageVerdict` signatures that bind the chain and Registry deployment, canonical package key, content hash, decision, the exact `Staking.validatorSetEpoch`, the current `quorumPct`, and an issuance window of at most 15 minutes. Required approvals are `ceil(activeValidators * quorumPct / 100)`, with `quorumPct` defaulting to 67. This path is separate from the CREG vote accumulator and is not used on R7, whose deployed Registry predates the current source (§10).
 
 ### 9.6 Validator Set
 
-The signed chain spec contains bootstrap validator information, while validator admission and validator-set sync connect to L1 staking state. Validator admission can be approved by governance in emergency paths or by validator consensus under the staking contract's consensus admission rules.
+The signed chain spec contains the bootstrap validator set. After genesis, the validator set changes only through certified transitions driven by L1 staking state (§9.1, §1.2). On R7, the set grew from four to five at height 22 and six at height 23, and a transition to seven is certified for height 24 **[LIVE]**. Nodes verify historical blocks against the validator set certified for that height, and validator-set sync is chain-authoritative.
+
+### 9.7 Equivocation Evidence (ADR-016)
+
+A validator that signs two conflicting messages for the same slot equivocates. CREG's detector produces self-contained evidence that anyone can verify, for Ed25519 and hybrid votes, with `creg evidence verify-equivocation`. Detection is permissionless and can run on any node, including observers; on R7 it has run opt-in on one observer since 2026-11-15 **[LIVE]**.
+
+Penalties are **[PROPOSED]**. ADR-016 chooses governance-mediated penalties first, contract-enforced penalties with the next contract migration, and trustless on-chain proof only if mainnet requires it. Until a penalty path exists, equivocation is detectable and provable but costs the validator nothing.
+
+### 9.8 Liveness Signals (ADR-021)
+
+The chain produces blocks only when there is finalized work. That keeps an idle testnet quiet but makes an idle chain look like a stalled one. Validator liveness metrics derived from accepted signed messages, and alerts that only page when there is pending work, are **[BUILT]**. ADR-021 records four heartbeat options (metrics only, an operator canary transaction, periodic empty blocks behind an activation height, or signed liveness beacons under a `creg-liveness-v1` domain) **[PROPOSED]**; the choice is an open maintainer decision.
+
+### 9.9 Hybrid Post-Quantum Signatures (ADR-017)
+
+Every CREG-native signature is Ed25519 today. A large enough quantum computer could recover an Ed25519 private key from its public key, and every validator and publisher key is public. ADR-017 therefore moves CREG to a **hybrid** scheme, `hybrid-ed25519-mldsa44-v1`: each signature carries both an Ed25519 and an ML-DSA-44 (FIPS 204) signature, and both must verify. Ed25519 protects against a bug in young ML-DSA implementations; ML-DSA-44 protects against a quantum attacker. Forging a hybrid signature requires breaking both.
+
+| Increment | Scope | Status |
+| --- | --- | --- |
+| 1–2 | Scheme-agile crypto module; ML-DSA-44 and hybrid primitives; ACVP and malformed-input corpora; v2 key files; `creg keygen --scheme hybrid`; a JavaScript verifier with Rust/JS differential tests | **[BUILT]** |
+| 3, 3b, 3c | ML-DSA-44 keys bound to each validator's Ed25519 identity in the spec, registration, gossip and admission; quorum-certified enrollment for existing validators | **[BUILT]** |
+| 4a–4c | Height-gated hybrid PBFT, view-change, re-proposal and transition signatures; the activation mechanism; quorum-certified ML-DSA key rotation | **[BUILT]**; a local four-validator run crossed the activation height |
+| 5a–5c | Hybrid equivocation evidence and CR-07 certificates; dual-signed chain spec, transparency log, witnesses and checkpoints; publisher, namespace-controller, revocation and rotation signatures | **[BUILT]** |
+
+Consequences:
+
+- **Activation.** The switch happens at a signed `hybrid_signature_activation_height`. No R7 chain spec schedules it, and no hybrid spec-signing key exists yet.
+- **History.** Blocks before the activation height stay Ed25519-only and remain verifiable. They gain protection against a future quantum forger only through hybrid-signed checkpoints taken after activation.
+- **Size.** ML-DSA-44 public keys are 1,312 bytes and signatures 2,420 bytes; a hybrid signature is 2,484 bytes. Consensus messages grow by roughly 40 times.
+- **Custody.** Each validator holds a second secret, `CREG_VALIDATOR_PQ_KEY`, with the same custody as its Ed25519 key.
+- **Upgrades.** The ML-DSA library (RustCrypto `ml-dsa`, pinned exactly) is young; any upgrade becomes a consensus change.
 
 ## 10. Ethereum L1 Contracts
 
-CREG uses Ethereum Sepolia for the public testnet contract layer. The contract system provides staking, registry status, multi-signature governance, reputation, and verification reward distribution.
+R7 uses a fresh set of Sepolia contracts deployed for the network launch on 2026-09-26. The addresses below are pinned in the signed R7 chain spec, except where noted. On 2026-11-30 each deployed contract's runtime bytecode was compared, read-only, with a build of the current source (CBOR metadata stripped, constructor immutables masked).
 
-| Contract | Active Sepolia Address | Role |
-| --- | --- | --- |
-| `Staking.sol` (Staking Hub) | `0x30604Aa6f763fbde6aDCffbd8960af3031037331` | Publisher/validator stake, validator lifecycle, unbonding, slashing |
-| `CregToken.sol` (tCREG) | `0x167Ab975dc95b79727Ed76BD8AAb70463F6499E2` | ERC-20 testnet CREG token with hard cap and permit support |
-| `Governance.sol` | `0x122Bc2C704B966C74004506F98F13bf7b5F75b9D` | Canonical M-of-N multisig governing validator admission, proposals & emergency actions (deploy default threshold 2) |
-| `Registry.sol` | `0xD0F465ca185a99E268be0C4FF5A135Bdf89FAF3B` | L1 package lifecycle and EIP-712 finalize/revoke paths |
-| `Reputation.sol` | `0xeb4933741A59768027d5b4f86c6834350ADF3E06` | Validator/publisher scoring signals (0–100, new accounts start at 50) |
-| `ValidatorRewards.sol` | `0x11eb80abA89fb3fAB63d39900c2c644B5893a604` | Work-based incentives distribution |
-| `Appeal.sol` | `0x6A63d6b67e0b7d96B010ABb9CC4aF6AE378a0631` | Appeal bonds, panel votes, pull-payment refunds |
-| `VRF.sol` | `0xbfC05c7efD553922096ea632D9e75D8D10057ec4` | Chainlink VRF committee randomness (7 validators per package by default) |
-| `PinningRewards.sol` | `0x46212D928b9Fa1f793B197710d617a4f453eD66b` | Pinning incentives (deployed; not pinned in the signed chain spec) |
-| `ZKVerifier.sol` / `Groth16Verifier.sol` | Deployed reference | Retained experimental Groth16 verifier |
+| Contract | R7 Sepolia address | Deployed code vs current source | Role |
+| --- | --- | --- | --- |
+| `CregToken.sol` (tCREG) | `0xbC2a72107C6765364D0A822a88A6e6C61f30EAa6` | Matches | ERC-20 testnet token with a 42M cap and permit support |
+| `Governance.sol` | `0x0AB4Db22A9902B8Ef678aBd408889af22277d24E` | Matches `Governance.sol` (not `GovernanceV2`) | 2-of-3 multisig; owns the token and controls parameters |
+| `Staking.sol` | `0x61c00EBe7C46f0bcE63942F7E15Bcc434DFC9B7C` | **Differs** | Publisher and validator stake, admission, unbonding, slashing |
+| `Registry.sol` | `0x23c7FB8e6fd932C1078Ff76244470557E5e6bd99` | **Differs** | L1 package lifecycle and EIP-712 finalize/revoke paths |
+| `Reputation.sol` | `0x0106D8696B110aBbe0DFa7476b58104fF4c3e5f7` | Matches | Validator and publisher scoring (0–100; new accounts start at 50) |
+| `Appeal.sol` | `0x277958bcaEb9aE728755F9dA97861cab7d7D6611` | Matches | Appeal bonds, panel votes, pull-payment refunds |
+| `ValidatorRewards.sol` | `0xf616699ff68E2a310549fa4280475589B0EB0E49` | **Differs** | Work-based reward distribution (not dispatched; §11.7) |
+| `PinningRewards.sol` | `0xC35C52315492e5A062f3280829Ba714442216B46` | Not checked; not pinned in the signed spec | Pinning incentives (no funded pool; §11.9) |
+| `VRF.sol`, `ZKVerifier.sol` | Not deployed (zero address) | — | — |
 
-The active Sepolia addresses are enforced in `chain-spec.sepolia.json` and monitored by the runtime observer nodes, except `PinningRewards.sol`, which is deployed but not yet pinned in the spec.
+What the differences mean:
 
-### 10.1 Committee Randomness (VRF)
+- **Staking and Registry predate the 2026-11-14 contract fixes.** Those fixes (validator-list de-duplication, slash-pool share accounting across epochs, and release of self-revocation bonds) are in the source with proof-of-concept tests, but the R7 contracts were deployed before them and are not upgradeable in place. They apply only after a coordinated redeployment.
+- **Governance has no execution delay on R7.** `GovernanceV2` in the source adds a two-day `EXECUTION_DELAY`; the deployed contract is the original `Governance.sol`, so an approved proposal executes immediately once two of three signers approve.
+- **ValidatorRewards** differs from the current source; reward dispatch is not live in any case.
 
-`VRF.sol` requests Chainlink VRF random words and assigns a per-package committee with a Fisher-Yates shuffle over the active validator set. `validatorsPerPackage` defaults to 7 and is governance-adjustable from 3 to 50. Node block headers separately carry `vrf_output`/`vrf_proof` for proposer and committee seeding, so randomness is dual-stack: on-chain VRF plus node-side VRF-seeded selection.
+Other accounts: the treasury/deployer EOA is `0x3A3206D683441AA91cCA7CD5757B1F0ca463213A` and the faucet wallet is `0x721C8dBD8208CA9dBdcC12AE9339225458608B81`. The addresses of the retired `creg-testnet-1` network (beginning `0x3060`, `0x167A`, `0x122B`, `0x0fC1` and `0xD0F4`) must not be used.
+
+### 10.1 Committee Randomness
+
+`VRF.sol` (Chainlink VRF with a Fisher-Yates shuffle over the active set) exists in the source but is not deployed on R7. Committee randomness on R7 comes only from the node-side, block-header `vrf_output` used for proposer and committee seeding (§8.1). Replacing that construction with RFC 9381 ECVRF is an open ADR-017 decision.
 
 ### 10.2 Reputation Scoring
 
-`Reputation.sol` scores each account from 0 to 100 from recorded approvals, rejections, and weighted mistakes; new accounts start at 50. Scores feed committee weighting, slash-pool redistribution, and review context, but never replace package-specific evidence.
+`Reputation.sol` scores each account from 0 to 100 from recorded approvals, rejections and weighted mistakes; new accounts start at 50. Scores feed committee ordering, slash-pool redistribution and review context, but never replace package-specific evidence.
 
 ### 10.3 Appeals
 
-`Appeal.sol` lets a publisher bond 0.1 ETH to reopen a rejected package before a governance-approved panel. Panelists post 0.01 ETH per vote; 3 agreeing votes resolve the appeal within a 7-day window. Winning publishers and correct panelists withdraw via pull-payment; forfeited bonds go to governance.
+`Appeal.sol` lets a publisher bond 0.1 ETH to reopen a rejected package before a governance-approved panel. Panelists post 0.01 ETH per vote; three agreeing votes resolve the appeal within seven days. Winners withdraw via pull-payment; forfeited bonds go to governance.
 
 ## 11. Tokenomics And Incentive Design
 
-The CREG token is the economic coordination asset in the testnet contract system. It is used to bond publishers, bond validators, parameterize participation, slash misconduct, and fund future ecosystem growth. In public testnet, the token is testnet-facing (`tCREG` in user docs) and should not be treated as a finalized mainnet economic instrument.
+The CREG token is the economic coordination asset of the contract system: it bonds publishers and validators, parameterizes participation, can be slashed for misconduct, and can fund ecosystem programs. On the testnet it is `tCREG`, a token with no monetary value, and none of the parameters below are finalized mainnet economics.
 
 ### 11.1 Token Purpose
 
-CREG has four intended protocol functions:
+| Function | Explanation | R7 status |
+| --- | --- | --- |
+| Publisher stake | Publishers bond tCREG before submission so malicious packages can carry consequences | **[LIVE]** as a gate; never slashed |
+| Validator stake | Validators bond tCREG before joining consensus | **[LIVE]** as a gate; never slashed |
+| Slashing and redistribution | Penalties accumulate in a slash pool that can reward honest validators | Contract support only; no penalty path wired |
+| Governance-controlled growth | The unminted reserve can be released by governance for approved programs | No release decided |
 
-| Function | Explanation |
-| --- | --- |
-| Publisher stake | Publishers bond CREG before package submission so malicious or revoked packages can create economic consequences |
-| Validator stake | Validators bond CREG before joining consensus so dishonest behavior can be penalized |
-| Slashing and redistribution | Misconduct penalties accumulate in a slash pool that can reward honest active validators |
-| Governance-controlled growth | The capped reserve can be released by owner/governance for validator rewards, grants, ecosystem growth, or other approved programs |
-
-CREG is not used as gas on Ethereum Sepolia. Ethereum transactions still require Sepolia ETH. CREG is the protocol's staking and incentive token inside the CREG contract system.
+CREG is not gas. Sepolia transactions still require Sepolia ETH.
 
 ### 11.2 Supply Model
 
-The current `CregToken.sol` contract defines a hard-capped token supply:
-
-| Parameter | Current value |
+| Parameter | Value |
 | --- | --- |
-| Token name | `Chain Registry Token` |
-| Token symbol | `CREG` |
-| Decimals | 18 |
-| Maximum supply | 42,000,000 CREG |
-| Initial minted supply | 20,000,000 CREG |
-| Remaining mint capacity | Up to 22,000,000 CREG (governance-controlled) |
-| Mint authority | Contract owner/governance only |
-| Burn support | Token holders can burn their own CREG |
-| Permit support | EIP-712-style `permit` for allowance setting |
+| Token name / symbol / decimals | `Chain Registry Token` / `CREG` (tCREG on testnet) / 18 |
+| Maximum supply | 42,000,000 |
+| Minted at deployment | 20,000,000 |
+| Unminted capacity | Up to 22,000,000, by governance proposal only |
+| Mint authority | The Governance contract (owner) |
+| Burn | Holders can burn their own tokens |
+| Permit | EIP-712 `permit` for allowances |
 
-The hard cap means `totalSupply + mintAmount <= 42,000,000 CREG` must hold for any mint. Per-package verification incentives are set at extremely low levels (base 0.00001 CREG + 0.000005 correct-vote bonus) precisely so this fixed supply can support the network for a very long time, even with tens or hundreds of millions of packages. Treasury-funded rewards (governance mints) + emission counters + treasury address exposure in runtime config/metrics provide operational visibility into draw. The reserve is not automatically emitted. It can only enter circulation through explicit owner/governance mint calls.
+The cap is enforced as `totalSupply + mintAmount <= 42,000,000`. It is a cap on **outstanding** supply: burning tokens lowers `totalSupply` and reopens mint headroom. A cumulative-issuance cap would need a future token version. The reserve is never emitted automatically.
 
-### 11.3 Current Initial Allocation
+### 11.3 Initial Allocation And Custody
 
-The current token constructor mints 20,000,000 CREG:
+The token constructor accounts the 20,000,000 minted tokens in four buckets:
 
-| Allocation bucket | Amount | Percent of max supply | Notes |
-| --- | ---: | ---: | --- |
-| Team | 4,000,000 CREG | ~9.52% | Current constructor parameter bucket |
-| Investors | 3,000,000 CREG | ~7.14% | Current constructor parameter bucket |
-| Community | 5,000,000 CREG | ~11.90% | Community allocation bucket |
-| Treasury | 8,000,000 CREG | ~19.05% | Treasury and operations bucket (seed for rewards) |
-| Unminted capped reserve | 22,000,000 CREG | ~52.38% | Future governance-controlled capacity |
-| Maximum supply | 42,000,000 CREG | 100.00% | Absolute cap |
+| Allocation bucket | Amount | Percent of max supply |
+| --- | ---: | ---: |
+| Team | 4,000,000 | ~9.52% |
+| Investors | 3,000,000 | ~7.14% |
+| Community | 5,000,000 | ~11.90% |
+| Treasury | 8,000,000 | ~19.05% |
+| Unminted capped reserve | 22,000,000 | ~52.38% |
+| Maximum supply | 42,000,000 | 100.00% |
 
-Verification incentives are tiny (0.00001 CREG base + 0.000005 correct-vote bonus) precisely to make the entire 42M supply last a very long time. Emission counters (succeeded/failed), treasury address, `last_incentives_refresh` timestamp, total distributed, pool balance, and pending estimate are exposed in runtime config, profile incentives, and Prometheus metrics (`creg_*` gauges); a periodic background task (60s) + on-demand refresh keeps values current for treasury draw monitoring. See CREG_SYSTEM_WORKFLOW.md §9.12 and §15 for current formulas, points (25/10 base ×1.2 correct), performance decay (0.985 after >5), L1 hook, snapshots, and incentive integration.
+**Custody on R7.** The buckets are constructor accounting, not separate wallets. All four were minted to a single treasury account, which still holds nearly all of the supply apart from operational transfers such as the faucet float. There is no vesting, lockup or beneficiary reconciliation, and the bucket names describe intended categories only. These are testnet tokens; a real allocation, custody and vesting policy is a mainnet prerequisite (§11.11).
 
 ### 11.4 Staking Roles And Minimums
 
-CREG distinguishes publisher stake from validator stake:
-
-| Role | Current minimum | Contract path | Purpose |
+| Role | Minimum | Contract path | Purpose |
 | --- | ---: | --- | --- |
-| Publisher | 1 CREG / tCREG | `stakeAsPublisher` | Required before publishing packages |
-| Validator | 100 CREG / tCREG | `applyToBeValidator` | Required before validator admission |
-| Light validator | 50 CREG / tCREG | Contract constant present | Future or specialized role; not the main validator path |
+| Publisher | 1 tCREG | `stakeAsPublisher` | Required before publishing packages |
+| Validator | 100 tCREG | `applyToBeValidator` | Required before validator admission |
+| Light validator | 50 tCREG | Contract constant present | Future or specialized role; not used |
 
-Minimum stakes are configurable by governance through `updateMinStakes`. The current chain spec mirrors the 1 tCREG publisher minimum and 100 tCREG validator minimum.
-
-Publisher staking flow:
-
-1. Publisher approves the staking contract (`token.approve(stakingHub, amount)`).
-2. Publisher calls `stakeAsPublisher(amount)`.
-3. Registry admission checks `staking.stakedBalance(publisher) > 0`.
-4. Publisher can submit packages while stake remains bonded.
-5. Governance revocation of a malicious package can slash the publisher.
-
-Validator onboarding flow:
-
-1. Operator generates consensus Ed25519 keypair and starts node daemon (`creg-node`).
-2. Operator approves staking contract: `token.approve(0x3060..., 100 tCREG)`.
-3. Operator submits application: `staking.applyToBeValidator(100 tCREG)`. State becomes `Pending`.
-4. Governance Review: Multisig governance signs and executes `Staking.approveValidator(operatorAddress)`. State transitions to `Active`.
-5. Cryptographic Identity Binding: Operator executes `POST /v1/validators/register` with dual cryptographic signatures:
-   - EVM staker signature (EIP-191) proving stake ownership.
-   - Ed25519 signature proving node consensus key ownership.
-   - Timestamped nonce ensuring replay protection.
-6. The node sync worker observes active on-chain status and admits the validator into the live PBFT consensus set and package verification committees.
+Minimums are governance-configurable through `updateMinStakes`; the R7 spec mirrors the 1 and 100 tCREG values. The validator onboarding flow is described in §9.1.
 
 ### 11.5 Validator Lifecycle
-
-The staking contract models validator state explicitly:
 
 | State | Meaning |
 | --- | --- |
 | `None` | No validator record |
-| `Pending` | Stake escrowed; waiting for governance or mechanical consensus admission |
+| `Pending` | Stake escrowed; waiting for consensus (or emergency governance) admission |
 | `Active` | Validator can participate in consensus |
-| `Unbonding` | Validator has exited or been ejected; stake remains locked |
+| `Unbonding` | Validator has exited or been ejected; stake remains locked and slashable |
 | `Withdrawn` | Stake withdrawn after unbonding |
 | `Rejected` | Pending application rejected and stake refunded |
 | `Expired` | Pending application timed out and stake refunded |
 
-Lifecycle parameters:
-
-| Parameter | Current value | Purpose |
+| Parameter | Value | Purpose |
 | --- | ---: | --- |
-| `APPLICATION_TIMEOUT` | 7 days | Pending validator applications expire if not approved |
-| `UNBONDING_PERIOD` | 14 days | Validators cannot immediately withdraw after exit |
-| `RESTAKE_COOLDOWN` | 7 days | Ejected validators must wait before re-applying |
+| `APPLICATION_TIMEOUT` | 7 days | Pending applications expire if not approved |
+| `UNBONDING_PERIOD` | 14 days | Validators cannot withdraw immediately after exit |
+| `RESTAKE_COOLDOWN` | 7 days | Ejected validators wait before re-applying |
 | `MAX_SLASH_COUNT` | 3 | Repeated slashing can auto-eject a validator |
-
-The unbonding period is important: validators remain slashable during unbonding, reducing hit-and-run behavior where a validator misbehaves and immediately exits.
+| Publisher liability window | 30 days | Publisher stake stays at risk after a publish |
 
 ### 11.6 Slashing Model
 
-Slashing converts misconduct into economic loss. The current staking contract supports severity-based and exact-amount slashing.
-
-Severity tiers:
+The staking contract supports severity-based and exact-amount slashing:
 
 | Severity | Slash percentage | Example use |
 | --- | ---: | --- |
 | Low | 2% | Minor protocol or policy violation |
 | Medium | 10% | Serious operational or validation fault |
-| Critical | 30% | Malicious approval, severe misconduct, or high-impact incident |
+| Critical | 30% | Malicious approval, equivocation, or high-impact incident |
 
-Authorized slashers:
+Authorized slashers are the Registry (for publishers when governance revokes a malicious package), Governance, and governance-authorized slasher contracts. Active validator stake is slashed first, then publisher stake. Each validator slash increments `slashCount`; at three the validator is auto-ejected into unbonding.
 
-| Caller | Authority |
-| --- | --- |
-| Registry | Can slash publishers when governance revokes malicious packages |
-| Governance | Can slash for governance-confirmed misconduct |
-| Governance-authorized slasher contracts | Optional future modules such as insurance or slashing-evidence contracts |
+**Status.** No node, detector or governance procedure triggers a slash on R7. Equivocation evidence exists (§9.7), but the penalty decision is open, so stake is not yet at risk.
 
-Slash priority:
+### 11.7 Validator Rewards (Designed, Not Live)
 
-1. Active validator stake is slashed first when the account is an active validator.
-2. Publisher stake is slashed when there is no active validator stake.
-3. If neither balance alone covers the amount, remaining publisher and validator balances can be wiped.
+CREG's incentive design is work-based: no block rewards and no time-based issuance. The designed analysis reward, paid only on Verified finalization through `ValidatorRewards.distributeWorkRewards(..., isMandatory[])`, is:
 
-For validators, each successful validator-stake slash increments `slashCount`. When `slashCount >= MAX_SLASH_COUNT`, the validator is auto-ejected into unbonding.
+- a base of 0.00001 tCREG per package, plus 0.000005 for a correct vote and a reputation bonus (base × rep / 500, capped near 20%); incorrect votes take a tiny penalty (floor 0.000001);
+- reputation points of 25 (mandatory) or 10 (voluntary), ×1.2 if correct, ×(rep/100);
+- a performance score (participation, correctness, mandatory duty, timeliness, quality) as a moving average with ×0.985 decay after five contributions, clamped to 1–1000, snapshotted into the chain record at finalization.
 
-### 11.7 Validator Rewards And Incentive Mechanics
+**Status.** The node skips L1 reward dispatch until a durable, authorized finality path exists, and no tCREG has been paid. The formulas above are design parameters. Per-package amounts are deliberately tiny so the fixed cap can last at large package volumes.
 
-CREG uses strictly work-based incentives (no block rewards or time-based issuance). The two systems are:
-
-**Analysis / Verification Rewards (ValidatorRewards.sol + pipeline L1 hook)**
-
-- Only paid on Verified finalization (after committee snapshot).
-- `distributeWorkRewards(..., bool[] isMandatory)` called from the Rust pipeline on L1.
-- Base reward 0.00001 CREG per package. Correct vote +0.000005 + (base × rep / 500) (max ~20%). Incorrect applies tiny penalty (floor 0.000001).
-- Points for reputation/selection feedback: base 25 (mandatory) / 10 (voluntary), ×1.2 if correct, ×(rep/100).
-- `isMandatory` flag gives higher points base and +10 delta in performance update + L1 success boost.
-- Performance score: participation + correct + mandatory + timeliness + quality deltas, moving average by contribution count, ×0.985 decay after >5 contributions, clamp 1-1000. Snapshot `member_performance_at_finalization` captured at finalization into `ChainRecord.analysis_committee`.
-- Successful L1 emission gives +3 perf boost to mandatory participants.
-
-**Pinning / Storage Rewards (PinningRewards.sol)**
-
-- Separate system for IPFS availability.
-- Pinners register with ≥1000 CREG stake, registerPin(cid, size), reportAccess.
-- `calculateRewards`: (size_bytes × days × rate/1e9) × (access>1000 ? 2 : 1) × reliability (successful / total verifs).
-- Verifiers (oracles) call submitVerification; failures slash ~1% stake into pool.
-- Claim from rewardsPool (governance-funded or from slashes).
-
-Rewards are funded from treasury (governance mints/allocations). Emission counters, treasury address, `last_incentives_refresh`, total distributed, pool balance, and pending estimate are exposed (runtime config + profile + Prometheus gauges) with background + on-demand refresh for monitoring draw. Per-package amounts are deliberately tiny so the 42 M hard cap remains viable at scale.
-
-The whitepaper intentionally does not claim a finalized emission schedule or APY. Future changes require governance. See CREG_SYSTEM_WORKFLOW.md §9.12 for formulas, flows, and examples.
-
-### 11.8 Fees And Treasury Flows
-
-The current `Registry.sol` retains a legacy `zkValidationFee` storage value (constructor default 0; governance-adjustable) for
-ABI and migration analysis:
-
-| Fee | Current value | Asset |
-| --- | ---: | --- |
-| `zkValidationFee` | 0 | Legacy configured value; not an active public-alpha package fee |
-
-The package ZK qualification entry point now reverts and shipped chain
-specifications set `zk_validation:false`, so users cannot currently pay this
-fee to qualify a package. Any balance already held by the Registry remains
-subject to its governance withdrawal path. This legacy value is separate from
-CREG staking and does not define a general protocol fee model.
-
-Protocol fees and staking minima as deployed (`v0.4.8-testnet` contract sources):
+### 11.8 Fees
 
 | Item | Value | Notes |
 | --- | ---: | --- |
+| Package publish fee | None | No protocol fee on R7 |
+| `zkValidationFee` | 0 | Legacy storage value; the ZK qualification entry point reverts |
 | Batch operations | No protocol fee | `BatchOperations.sol`; max 50 items per call |
-| Publisher minimum stake | 1 CREG | `minPublisherStake` |
-| Validator minimum stake | 100 CREG | `minValidatorStake` |
-| Light validator minimum stake | 50 CREG | `minLightValidatorStake`; future/specialized role |
-| Appeal bond | 0.1 ETH | `MIN_APPEAL_BOND`; refunded on success |
-| Panelist vote bond | 0.01 ETH | `PANELIST_VOTE_BOND`; correct voters split losers' bonds |
-| Insurance base premium | 1% of coverage | 100 bps `basePremiumRate`, risk-adjusted; `insurance` flag disabled |
-| Pinning minimum stake | 1000 CREG | `PinningRewards.MIN_STAKE` |
-| Pinning reward rate | 0.01 CREG per GB per day | `rewardPerGBPerDay`, governance-adjustable |
-| Analysis reward base | 0.00001 CREG per package | Plus correct-vote bonus; see §11.7 |
+| Appeal bond | 0.1 ETH | Refunded on success |
+| Panelist vote bond | 0.01 ETH | Correct voters split losers' bonds |
+| Insurance base premium | 1% of coverage | `insurance` flag disabled |
+| Pinning minimum stake | 1,000 tCREG | `PinningRewards.MIN_STAKE` |
+| Pinning reward rate | 0.01 tCREG per GB per day | Governance-adjustable; no funded pool |
 
-The treasury allocation and unminted reserve are intended to support:
+Any production treasury policy must define approval processes, reporting, spend limits, multisig or DAO controls, and conflict-of-interest handling.
 
-- Validator rewards and bootstrap incentives.
-- Ecosystem grants.
-- Security audits and bug bounties.
-- Public goods around package availability and pinning.
-- Operations, infrastructure, and incident response.
+### 11.9 Pinning And Availability Incentives (Designed, Not Live)
 
-Any production treasury policy should define approval processes, reporting cadence, spend limits, multisig/DAO controls, and conflict-of-interest handling.
+`PinningRewards.sol` defines a separate availability market: pinners stake at least 1,000 tCREG, register pins, report access, and are verified by oracles; failures slash about 1% of stake into the pool. Rewards are `(size_bytes × days × rate / 1e9) × popularity multiplier × reliability`. The R7 pinning reward pool is empty and no payable pinning program has been announced. Availability on R7 relies on operator pinning (§13).
 
-### 11.9 Pinning And Availability Incentives
+### 11.10 Testnet Faucet
 
-Package availability is not guaranteed by IPFS content addressing alone. CREG therefore has a dedicated `PinningRewards.sol` contract (separate from analysis rewards).
+The R7 faucet distributes tCREG for testing from a reconciled ledger **[LIVE]**:
 
-Pinners register with MIN_STAKE (1000 CREG), call registerPin(cid, size), reportAccess on serve. Background verifiers call submitVerification; success updates last_verified and reliability, failure slashes stake into pool. `calculateRewards` = (size_bytes × days_since_claim × rewardPerGBPerDay / 1e9) × (accessCount > 1000 ? popular_multiplier : 1) × (successful_verifs / total_verifs).
+| Policy | Value |
+| --- | --- |
+| Claim size | 100 tCREG |
+| Cooldown | 24 hours |
+| Lifetime cap per address | 100 tCREG |
+| Recipient balance ceiling | A claim is refused if it would leave the recipient above 1,000 tCREG |
+| Daily program cap | 50,000 tCREG |
+| Hot-wallet float | At most 100,000 tCREG |
+| Sepolia ETH drip | None |
 
-Rewards paid from rewardsPool (governance-funded or slash proceeds). The ipfs-pinner sidecar provides basic status (`/status` when enabled) and can be run alongside validators. See CREG_SYSTEM_WORKFLOW.md §9.12 for formulas and sidecar integration.
+Statistics count only confirmed receipts and canonical logs; claims stop whenever the ledger cannot be reconciled with Sepolia.
 
-Public alpha uses operator pinning; the contract and sidecar mechanics are active for incentive experiments and availability hardening.
-
-### 11.10 Tokenomics Risks And Mainnet Requirements
+### 11.11 Tokenomics Risks And Mainnet Requirements
 
 Current tokenomics are alpha parameters. Before mainnet, CREG needs:
 
-- External audit of token, staking, registry, governance, slashing, and ZK verifier contracts.
-- Formal emissions and reserve-release policy.
-- Vesting and lockup disclosure for team, investor, treasury, and community allocations.
-- Validator reward modeling under realistic validator counts and package volume.
-- Slashing-process governance, evidence standards, and appeal rules.
-- Legal/compliance review for token distribution, public communications, and jurisdiction-specific obligations.
-- A public risk register that distinguishes utility, governance, staking, and speculative market risks.
+- External audit of token, staking, registry, governance and slashing contracts.
+- A formal issuance and reserve-release policy, including custody of the unminted 22,000,000.
+- Real allocation, custody, vesting and lockup disclosure for every bucket.
+- Validator reward modeling under realistic validator counts and package volume, and a durable dispatch path.
+- Penalty governance, evidence standards and appeal rules wired to the equivocation evidence.
+- Legal and compliance review for token distribution, public communications and jurisdiction-specific obligations.
+- A public risk register that distinguishes utility, governance, staking and speculative market risks.
 
-No section of this whitepaper should be read as a promise of profit, yield, listing, liquidity, or token price behavior.
+No section of this whitepaper should be read as a promise of profit, yield, listing, liquidity or token price behavior.
 
 ## 12. Governance
 
-CREG governance exists across off-chain protocol operations and on-chain administrative authority.
+On R7, on-chain authority is the deployed `Governance.sol`, a 2-of-3 multisig that owns the token and controls contract parameters. It has no execution delay (§10). Governance responsibilities include:
 
-Current governance responsibilities include:
-
-- Contract parameter updates.
-- Emergency pause and unpause flows.
+- Contract parameter updates and minting.
+- Emergency pause and unpause, with co-signing.
 - Relay allowlists where enforcement is enabled.
-- Validator admission emergency paths.
-- ZK verifier key rotation.
-- Security incident response.
-- Audit scope, remediation, and release gating.
+- The emergency validator admission path.
+- Security incident response, audit scope and release gating.
 
-The governance system uses M-of-N signer patterns and pause co-signing. Progressive decentralization should reduce maintainer concentration by expanding independent validators, formalizing public governance procedures, and publishing audit/remediation artifacts.
+ADR-012 separates emergency powers from ordinary governance. `GovernanceV2` adds a two-day timelock and is in the source, but adopting it requires a coordinated contract migration.
+
+### 12.1 Open Decisions
+
+These decisions shape what CREG can promise. None has been made; this whitepaper records them without committing to an outcome:
+
+| Decision | Where it is recorded |
+| --- | --- |
+| Which liveness heartbeat, if any, to adopt | ADR-021 |
+| Penalties for equivocation and who triggers them | ADR-016 §9 |
+| When to activate hybrid post-quantum signatures, and the replacement VRF | ADR-017 §9 |
+| Custody and release of the 22,000,000 unminted tCREG | Tokenomics implementation plan |
+| Faucet program ceiling, reward and pinning budgets | Tokenomics implementation plan |
+| Redeploying the fixed contracts and moving to timelocked governance | Contract migration plan |
+| Production policy and activation for npm/PyPI namespace authority | CR-07 activation manifest |
+
+Progressive decentralization should reduce maintainer concentration by expanding independent validators, formalizing public governance procedures, and publishing audit and remediation artifacts.
 
 ## 13. Availability And Data Retention
 
 CREG separates verdict integrity from content availability. The chain can prove that a package record was accepted, but developers still need the package bytes.
 
-IPFS provides content addressing, not automatic permanence. Package bytes remain available only if they are pinned or otherwise replicated. The public alpha readiness plan therefore includes:
+IPFS provides content addressing, not permanence. Package bytes remain available only while pinned or replicated. The public alpha therefore relies on:
 
 - Operator pinning of accepted package CIDs.
 - Scheduled CID availability checks.
-- Public API/explorer availability fields.
+- Availability fields in the API and explorer.
 - Publisher pinning guidance.
-- Future redundant pinning and pinning-reward design.
+- A pinning-reward design that is not yet funded (§11.9).
 
-This distinction is essential: a verified package can still become unavailable if nobody stores it.
+Validators also retain namespace-authority evidence under local byte and entry quotas with minimum retention and pressure-based collection that fails closed. Shared-filesystem coordination, capacity alerting, backup and restore, disaster recovery and legal retention remain deployment responsibilities. A node image upgrade that adds RocksDB column families is one-way, so upgrades require a verified snapshot (ADR-020).
+
+A verified package can still become unavailable if nobody stores it.
 
 ## 14. Privacy And Shielded Publish
 
-CREG includes experimental shielded publish and threshold-encryption scaffolding. In the current public alpha chain spec, cross-chain features and threshold encryption are disabled, and shielded publish is not a production privacy claim.
+CREG includes experimental shielded-publish and threshold-encryption code. In the R7 chain spec, `threshold_encryption` and `cross_chain` are disabled. `private_registries` is enabled as a flag, but without threshold encryption it is not a privacy feature, and shielded publish is not a production privacy claim.
 
-The intended future model is:
-
-- Publishers can submit encrypted packages for validator-only review.
-- Validators decrypt through threshold-controlled shares.
-- Public records reveal the final package verdict and required commitments, not unnecessary private content.
-
-This path requires additional implementation, audit, key-management design, and operational review before it can be represented as a production privacy feature.
+The intended model is that publishers submit encrypted packages for validator-only review, validators decrypt through threshold-controlled shares (hybrid-signed after activation), and public records reveal the verdict and required commitments, not private content. This needs further implementation, audit, key-management design and operational review.
 
 ## 15. ZK Research Surface
 
-The repository retains Groth16 proof infrastructure for research and migration
-analysis:
+The repository retains Groth16 proof infrastructure for research and migration analysis **[RETIRED]** from the live path:
 
 | Circuit / proof area | Intended role |
 | --- | --- |
 | Package validation attestations | Experimental circuit; not an active package-qualification path |
-| Double-sign evidence | Experimental proof design for conflicting validator votes |
+| Double-sign evidence | Experimental proof design; the live equivocation evidence (§9.7) does not use it |
 | Legacy batch proofing | Retired settlement experiment; not a state-transition validity proof |
 
-The current package circuit constrains its content and manifest hash limbs, but
-that fact does not prove malware safety or a CREG state transition. The
-Registry qualification and legacy checkpoint entry points revert, and every
-shipped chain specification disables ZK validation. ZK is therefore not a
-public-alpha trust root. Any future use requires a dedicated protocol decision,
-circuit and contract audit, trusted-setup and verification-key review,
-reproducible proving/verifying tests, and precise public-input semantics.
+The Registry qualification and legacy checkpoint entry points revert, every shipped chain spec sets `zk_validation: false`, and no ZK verifier is deployed on R7. ZK is not a trust root. Any future use requires a protocol decision, circuit and contract audit, trusted-setup and verification-key review, reproducible proving tests, and precise public-input semantics.
 
 ## 16. Security Model
 
@@ -904,47 +804,62 @@ reproducible proving/verifying tests, and precise public-input semantics.
 | Threat | Mitigation |
 | --- | --- |
 | Unstaked publisher submits a package | On-chain publisher stake check |
+| Unauthenticated submission or revocation over P2P | Publisher authentication on every ingress path |
 | Package bytes differ from reviewed bytes | Content hash and CID binding |
-| Fake validator vote | Active validator set plus Ed25519 signature verification |
+| Fake validator vote | Active validator set plus strict signature verification |
 | Degraded scanner participates in quorum | Consensus-grade vote filter |
-| LLM false positive or false negative | LLM output stays advisory |
-| Malicious package update | Static, sandbox, diff, and revocation workflows |
-| Validator double-signing | Evidence and slashing design |
-| Public API abuse | Rate limits, operator ACLs, monitoring |
-| Chain-spec substitution | Signed chain spec with pinned public key |
-| IPFS content loss | Pinning service, availability checks, future incentives |
-| First-submitter namespace takeover or forged recovery | Post-activation v4 first claims and recovery require a chain/genesis-bound, recent-anchor, preceding-set-quorum npm/PyPI authority certificate; lifecycle nonces are durable |
+| Decompression bombs or scanner-blinding input | Bounded `creg-unpack`; non-UTF-8 handling |
+| Evasive or conditional malware | Kernel-level sandbox, differential analysis, replayable trigger witnesses |
+| Prompt injection against AI review | CaMeL-style control/data split; AI output stays advisory; witnesses are deterministic |
+| Compromised parser or package reaching signing keys | Four-zone isolation with authenticated, least-privilege IPC **[BUILT]** |
+| Validator double-signing after a crash | Durable, identity-bound signing journal |
+| Validator equivocation | Verifiable evidence; penalties pending |
+| Forged validator-set change or long-range history | Certified transitions, transition fence, checkpoint-anchored history |
+| Rollback of a revoked or quarantined package | Client anti-rollback journal |
+| Lying or failing L1 RPC provider | Quorum reads across providers; project-run Sepolia nodes |
+| Public API and RPC abuse | Rate limits, operator ACLs, JSON-RPC method allowlist, body caps |
+| Chain-spec substitution | Signed chain spec with a pinned public key; dual-signed after activation |
+| Future quantum forgery of signatures | Hybrid Ed25519 + ML-DSA-44 **[BUILT]** |
+| First-submitter namespace takeover | CR-07 upstream-verified authority certificates **[BUILT]** |
+| IPFS content loss | Pinning and availability checks |
 
 ### 16.2 Threats Not Fully Solved
 
 | Threat | Current status |
 | --- | --- |
-| Validator cartel above quorum threshold | Reduced by staking, transparency, and diversity; not eliminated |
-| Novel malware missed by scanners | Reduced by defense in depth; not eliminated |
-| L1 contract bug before audit | SEC-401 external audit is open; targeted hardenings applied (ZK content-limb binding + assert, enforceFinalizeRelays default true, bridge parse robustness + safety, Batch notes) |
-| ZK circuit or trusted setup flaw | Foundry v1.7.1 `forge test` passed 129/129 locally on 2026-08-23 and the circuit binds content/manifest hashes, but dedicated ZK audit, immutable dependency pinning, reproducibly clean CI, and key-management review remain |
-| Long-range sync attacks | Signed transition history, exact checkpoint matching, canonical-anchor checks, fail-closed certified mode, and an 11/11-tested publication/verification gate are implemented in repository; a real independently verified checkpoint and live multi-operator long-range/reorg rehearsal remain required |
-| IPFS unavailability | Requires redundant pinning and monitoring; PinningRewards + sidecar status now active |
-| Upstream namespace-verifier compromise or ambiguous npm authentication mode | Protocol pins verifier/policy/trust hashes and quorum-certifies observations, but reviewed production artifacts remain required and the official npm trusted-publisher authentication-mode signal is externally unavailable |
-| Namespace-authority archive exhaustion or unsafe sharing | Repository byte/entry quotas, minimum retention, and pressure-GC fail closed locally; locking is process-local, while deployment sizing/alerts, backups/restore, disaster recovery, shared-filesystem coordination, and legal retention remain external |
-| Legal/regulatory uncertainty | Requires jurisdiction-specific review before token or mainnet programs |
+| Single operator and concentrated hosting | All validators are run by one party on few hosts; one host can halt finality. R7 is not independent BFT |
+| Validator cartel above the quorum threshold | Reduced by staking, transparency and diversity; not eliminated, and not yet economically deterred |
+| Equivocation without penalty | Detected and provable; no slashing path |
+| Novel malware missed by scanners | Reduced by defense in depth; not eliminated. Detection quality on real-world packages is not yet measured |
+| L1 contract bugs | No external audit; known fixes are not deployed on R7; governance has no timelock |
+| Post-quantum transition | Hybrid signatures are built but not activated; ML-DSA libraries are young and not externally reviewed |
+| Validator key exposure in one process | The four-zone runtime is not deployed on R7 |
+| Silent outage while idle | No heartbeat; idle and stalled look alike (ADR-021) |
+| Long-range sync attacks | Certified history and checkpoint tooling exist; no real checkpoint has been published, and no live multi-operator long-range or reorg rehearsal has run |
+| Untested failure modes | No chaos, partition, soak, load or durable-COMMIT crash drill yet |
+| Upstream namespace verifier gaps | npm does not expose an official trusted-publishing signal; production policy and review are outstanding |
+| IPFS unavailability | Needs redundant pinning and funded incentives |
+| Legal and regulatory uncertainty | Requires jurisdiction-specific review before any token or mainnet program |
 
 ## 17. Standards And Research Alignment
 
-CREG draws from blockchain, distributed systems, and software supply-chain security research.
+CREG draws from blockchain, distributed systems, cryptography and software supply-chain security research.
 
 | Source area | How CREG applies it |
 | --- | --- |
 | Bitcoin-style append-only ledgers | Hash-linked records and public verification of history |
-| Ethereum-style smart contracts | Stake, governance, registry, and verifier contracts |
-| PBFT and Tendermint-family consensus | Quorum finality among known validators |
-| NIST SSDF | Secure development, vulnerability handling, and release discipline |
-| SLSA | Provenance-minded thinking for artifact integrity and reproducibility |
+| Ethereum-style smart contracts | Stake, governance, registry and appeal contracts |
+| PBFT and Tendermint-family consensus | Quorum finality among known validators, certified view changes |
+| NIST FIPS 204 (ML-DSA) and RFC 8032 (Ed25519) | Hybrid post-quantum signatures |
+| NIST SSDF | Secure development, vulnerability handling and release discipline |
+| SLSA | Provenance and reproducibility for artifacts and releases |
 | The Update Framework | Threshold trust, metadata, and rollback/freeze awareness |
+| Certificate Transparency-style logs | Transparency log with witness co-signing |
+| CaMeL (prompt-injection defense by design) | Control/data separation for the AI investigator |
 | IPFS | Content addressing with explicit pinning requirements |
 | OSV and OpenSSF ecosystem work | Vulnerability intelligence and security-score signals |
-| Groth16 and Circom | Succinct proof experiments for package attestations and slashing evidence |
-| MiCA-style disclosure awareness | Clear risk disclosure for crypto-asset public communication where applicable |
+| Groth16 and Circom | Retained succinct-proof experiments |
+| MiCA-style disclosure awareness | Clear risk disclosure for crypto-asset communication where applicable |
 
 CREG does not claim conformance certification to these frameworks. They are design references and evaluation lenses.
 
@@ -952,128 +867,128 @@ CREG does not claim conformance certification to these frameworks. They are desi
 
 This section names the first-order technologies, protocols, standards, libraries, frameworks, and infrastructure platforms intentionally used in CREG development and operation. It is included for attribution, reader clarity, and anti-plagiarism hygiene. Product names, project names, trademarks, and standards remain the property of their respective owners. Mentioning a technology does not imply endorsement by that project or vendor.
 
-For exact dependency versions and transitive packages, consult the project manifests, dependency configurations, and packaging manifests. This section is not a substitute for a formal open-source license audit before a commercial or mainnet release.
+For exact dependency versions and transitive packages, consult the project manifests and lockfiles. This section is not a substitute for a formal open-source license audit before a commercial or mainnet release.
 
 ### 18.1 Core Language, Runtime, And Rust Application Stack
 
 | Technology | Where CREG uses it | Attribution |
 | --- | --- | --- |
-| [Rust](https://www.rust-lang.org/) | Node, CLI, consensus, validator, resolver, relayer, faucet, ZK/ML crates | Systems programming language |
+| [Rust](https://www.rust-lang.org/) | Node, CLI, consensus, validator zones, resolver, indexer, relayer, faucet, L1 signer | Systems programming language |
 | [Cargo](https://doc.rust-lang.org/cargo/) | Rust workspace build, package management, tests | Rust package manager and build tool |
 | [Tokio](https://tokio.rs/) | Async runtime for node, API, networking, background workers | Asynchronous Rust runtime |
-| [axum](https://docs.rs/axum/latest/axum/) | Node REST API, SSE/WebSocket surfaces | HTTP routing and request handling |
+| [axum](https://docs.rs/axum/latest/axum/) | Node, gateway, indexer, faucet and relayer HTTP APIs, SSE/WebSocket | HTTP routing and request handling |
 | [Tower](https://docs.rs/tower/latest/tower/) and [tower-http](https://docs.rs/tower-http/latest/tower_http/) | Middleware, CORS, service composition | Rust service/middleware ecosystem |
-| [tonic](https://docs.rs/tonic/latest/tonic/) | gRPC server/client paths | Rust gRPC implementation |
+| [tonic](https://docs.rs/tonic/latest/tonic/) | Node gRPC paths | Rust gRPC implementation |
 | [Protocol Buffers / prost](https://docs.rs/prost/latest/prost/) | Node protobuf messages | Rust protobuf implementation |
 | [Serde](https://serde.rs/) and `serde_json` | JSON serialization for chain specs, APIs, reports, configs | Rust serialization framework |
+| [sqlx](https://docs.rs/sqlx/latest/sqlx/) | PostgreSQL access for operational services only | Async SQL toolkit |
 | [clap](https://clap.rs/) | `creg` CLI argument parsing | Rust CLI argument parser |
 | [tracing](https://docs.rs/tracing/latest/tracing/) and `tracing-subscriber` | Structured logs and diagnostics | Rust instrumentation ecosystem |
 | [reqwest](https://docs.rs/reqwest/latest/reqwest/) | HTTP clients for IPFS, APIs, and integrations | Rust HTTP client |
 | `anyhow` and `thiserror` | Error handling across Rust crates | Rust error handling crates |
-| `chrono`, `uuid`, `hex`, `sha2`, `rand` | Time, IDs, encoding, hashing, randomness utilities | Rust ecosystem crates |
+| `chrono`, `uuid`, `hex`, `sha2`, `rand`, `hmac`, `hkdf` | Time, IDs, encoding, hashing, randomness, zone-IPC authentication | Rust ecosystem crates |
 
 ### 18.2 Networking, Storage, And Content Addressing
 
 | Technology | Where CREG uses it | Attribution |
 | --- | --- | --- |
-| [libp2p](https://libp2p.io/) | Peer discovery, Gossipsub votes, blocks, submissions, network messages | Modular peer-to-peer networking stack |
-| [IPFS](https://ipfs.tech/) / [Kubo](https://docs.ipfs.tech/install/command-line/) | Package artifact storage and retrieval by CID | Content-addressed distributed storage protocol and node implementation |
-| [RocksDB](https://rocksdb.org/) | Local CREG chain store and indexes | Embedded persistent key-value store |
-| [PostgreSQL](https://www.postgresql.org/docs/) | Indexer and hub API data paths | Relational database |
+| [libp2p](https://libp2p.io/) | Peer discovery, Gossipsub votes, blocks, submissions, transitions | Modular peer-to-peer networking stack |
+| [IPFS](https://ipfs.tech/) / [Kubo](https://docs.ipfs.tech/install/command-line/) | Package artifact storage and retrieval by CID | Content-addressed storage protocol and node implementation |
+| [RocksDB](https://rocksdb.org/) | Consensus chain store and indexes | Embedded persistent key-value store |
+| [PostgreSQL](https://www.postgresql.org/docs/) | Faucet, relayer, L1 nonce ledger and indexer read model | Relational database |
 | [SQLite](https://www.sqlite.org/docs.html) / [better-sqlite3](https://github.com/WiseLibs/better-sqlite3) | Hub API local database path | Embedded SQL database and Node.js binding |
-| [OpenAPI](https://www.openapis.org/) | API schema/type generation paths | API specification format |
+| [OpenAPI](https://www.openapis.org/) | API description and type generation | API specification format |
 | [JSON Schema](https://json-schema.org/) | Evidence bundle and scanner profile schemas | JSON validation standard |
 
 ### 18.3 Blockchain, EVM, Contracts, And Wallet Tooling
 
 | Technology | Where CREG uses it | Attribution |
 | --- | --- | --- |
-| [Ethereum](https://ethereum.org/developers/docs/) | L1 staking, registry, governance, token, finality anchoring | Public blockchain platform |
+| [Ethereum](https://ethereum.org/developers/docs/) | Staking, registry, governance, token | Public blockchain platform |
 | [Ethereum Sepolia](https://ethereum.org/developers/docs/networks/#sepolia) | Public alpha L1 test network | Ethereum test network |
-| [Solidity](https://docs.soliditylang.org/) | Smart contracts core library | EVM smart contract language |
+| [Geth](https://geth.ethereum.org/), [Nethermind](https://www.nethermind.io/), [Lighthouse](https://lighthouse.sigmaprime.io/), [Teku](https://consensys.io/teku) | Project-run Sepolia execution and consensus clients | Ethereum client implementations |
+| [Solidity](https://docs.soliditylang.org/) | Smart contracts | EVM smart contract language |
 | [Foundry](https://www.getfoundry.sh/) | Contract testing, deployment scripts, gas reports | Ethereum development framework |
 | [Alloy](https://docs.rs/alloy/latest/alloy/) | Rust EVM RPC, contract bindings, event sync | Rust Ethereum library suite |
-| [viem](https://viem.sh/) | TypeScript Ethereum client use in web surfaces | TypeScript Ethereum interface |
-| [SIWE](https://login.xyz/) | Hub API sign-in-with-Ethereum path | Sign-In with Ethereum standard/ecosystem |
-| [WalletConnect](https://www.walletconnect.network/) | Wallet provider support in explorer/waitlist surfaces | Wallet connectivity protocol |
-| [EIP-712](https://eips.ethereum.org/EIPS/eip-712) | Typed validator admission and permit-style signing assumptions | Ethereum typed structured data signing standard |
-| secp256k1 / ECDSA | Ethereum EOAs, contract signatures, staking wallets | Ethereum cryptographic signing primitive |
+| [viem](https://viem.sh/) | TypeScript Ethereum client in web surfaces | TypeScript Ethereum interface |
+| [SIWE](https://login.xyz/) | Hub API sign-in-with-Ethereum path | Sign-In with Ethereum standard |
+| [WalletConnect](https://www.walletconnect.network/) | Wallet provider support in explorer surfaces | Wallet connectivity protocol |
+| [EIP-712](https://eips.ethereum.org/EIPS/eip-712) | Typed admission attestations, verdicts and permits | Typed structured data signing standard |
+| [EIP-6963](https://eips.ethereum.org/EIPS/eip-6963) | Multi-wallet discovery in validator onboarding | Multi-injected provider discovery |
+| secp256k1 / ECDSA | Ethereum EOAs, contract signatures, staking wallets | Ethereum signing primitive |
 
 ### 18.4 Consensus And Cryptography
 
 | Technology / Standard | Where CREG uses it | Attribution |
 | --- | --- | --- |
-| [PBFT](https://pmg.csail.mit.edu/papers/osdi99.pdf) | CREG validator block finality and package quorum reasoning | Practical Byzantine Fault Tolerance research |
-| [Tendermint-family BFT concepts](https://docs.tendermint.com/master/spec/consensus/consensus.html) | Reference model for validator quorum and finality language | BFT consensus documentation |
-| [Ed25519](https://ed25519.cr.yp.to/) / [ed25519-dalek](https://docs.rs/ed25519-dalek/latest/ed25519_dalek/) | Package signatures, validator votes, PBFT phase signatures | Edwards-curve digital signatures and Rust implementation |
-| [SHA-2](https://csrc.nist.gov/projects/hash-functions) | Content and evidence hashing through `sha2` | NIST hash function family |
-| [Groth16](https://eprint.iacr.org/2016/260) | Retained experimental circuits for package attestations, double-sign evidence, and legacy checkpoint research | zk-SNARK proving system |
-| [BN254](https://eips.ethereum.org/EIPS/eip-196) | Ethereum-compatible pairing curve for Groth16 verifier paths | EVM precompile-supported pairing curve |
-| [arkworks](https://arkworks.rs/) | Rust Groth16, BN254, R1CS, serialization libraries | Rust zkSNARK ecosystem |
-| [Circom](https://docs.circom.io/) | Circuit sources for package and double-sign experiments | ZK circuit language |
-| [circomlib](https://github.com/iden3/circomlib) | Poseidon/EdDSA circuit components | Circom circuit library |
-| [snarkjs](https://github.com/iden3/snarkjs) | Circuit setup/proving/verifier export workflow | JavaScript zkSNARK tooling |
+| [PBFT](https://pmg.csail.mit.edu/papers/osdi99.pdf) | Validator block finality and package quorum reasoning | Practical Byzantine Fault Tolerance research |
+| [Tendermint-family BFT concepts](https://docs.tendermint.com/master/spec/consensus/consensus.html) | Reference model for quorum and finality language | BFT consensus documentation |
+| [Ed25519](https://ed25519.cr.yp.to/) / [ed25519-dalek](https://docs.rs/ed25519-dalek/latest/ed25519_dalek/) | Package, vote, PBFT and transition signatures | Edwards-curve signatures and Rust implementation |
+| [ML-DSA (FIPS 204)](https://csrc.nist.gov/pubs/fips/204/final) / [RustCrypto `ml-dsa`](https://docs.rs/ml-dsa/latest/ml_dsa/) | Post-quantum half of hybrid signatures | NIST module-lattice signature standard and Rust implementation |
+| [SHA-2](https://csrc.nist.gov/projects/hash-functions) | Content and evidence hashing | NIST hash function family |
+| [Groth16](https://eprint.iacr.org/2016/260) | Retained experimental circuits | zk-SNARK proving system |
+| [BN254](https://eips.ethereum.org/EIPS/eip-196) | Pairing curve for retained Groth16 verifier paths | EVM precompile-supported pairing curve |
+| [arkworks](https://arkworks.rs/) | Rust Groth16, BN254, R1CS libraries | Rust zkSNARK ecosystem |
+| [Circom](https://docs.circom.io/), [circomlib](https://github.com/iden3/circomlib), [snarkjs](https://github.com/iden3/snarkjs) | Retained circuit sources and tooling | ZK circuit language, library and tooling |
 | [Poseidon hash](https://eprint.iacr.org/2019/458) | ZK-friendly circuit hashing | Hash function research |
-| [OpenPGP](https://www.openpgp.org/) | Optional package signature checks and revocation context | OpenPGP ecosystem |
+| [OpenPGP](https://www.openpgp.org/) | Optional package signature checks | OpenPGP ecosystem |
 
 ### 18.5 Validation, Sandbox, And Security Analysis Tooling
 
 | Technology | Where CREG uses it | Attribution |
 | --- | --- | --- |
 | [YARA-X](https://virustotal.github.io/yara-x/) | Malware and supply-chain pattern scanning | VirusTotal rule-matching engine |
-| [OSV](https://google.github.io/osv.dev/) | Vulnerability advisory lookup and pinned snapshots | Open-source vulnerability database |
-| [Wasmtime](https://wasmtime.dev/) | WASM sandbox fallback and WASI execution paths | WebAssembly runtime |
-| [WASI](https://wasi.dev/) | WASM sandbox system interface model | WebAssembly System Interface |
-| [nsjail](https://github.com/google/nsjail) | Preferred Linux behavioral sandbox engine in public validator profiles | Process isolation/sandboxing tool |
-| [gVisor](https://gvisor.dev/) | Sandbox fallback/profile option | Application kernel sandbox |
-| [Docker](https://docs.docker.com/) | Validator, node, explorer, testnet, and sandbox packaging | Container tooling |
-| [ONNX](https://onnx.ai/) and [ONNX Runtime](https://onnxruntime.ai/) | Historical/optional ML model paths; current pipeline favors deterministic rule-based scanning | ML model format and runtime |
-| [tract](https://github.com/sonos/tract) | ONNX inference dependency present in the Rust workspace | Rust neural network inference library |
-| [Hugging Face Tokenizers](https://github.com/huggingface/tokenizers) | Tokenization dependency present in the Rust workspace | Tokenization library |
-| [Anthropic](https://docs.anthropic.com/), [OpenAI](https://platform.openai.com/docs/), [OpenRouter](https://openrouter.ai/docs), [Ollama](https://ollama.com/) | Optional LLM-assisted advisory review providers/runtimes | LLM provider/runtime ecosystems |
+| [OSV](https://google.github.io/osv.dev/) | Vulnerability advisories and pinned snapshots | Open-source vulnerability database |
+| [Firecracker](https://firecracker-microvm.github.io/) | Tier 1 microVM sandbox | Lightweight virtualization |
+| [eBPF](https://ebpf.io/) | In-guest kernel tracing for Tier 1 | Linux kernel instrumentation |
+| [nsjail](https://github.com/google/nsjail) and seccomp-BPF | Tier 2 hardened Linux sandbox (live on R7) | Process isolation and syscall filtering |
+| [Wasmtime](https://wasmtime.dev/) / [WASI](https://wasi.dev/) | Tier 3 sandbox with capability-gated WASI | WebAssembly runtime and system interface |
+| [gVisor](https://gvisor.dev/) | Legacy sandbox profile option | Application kernel sandbox |
+| [Docker](https://docs.docker.com/) | Validator, node, explorer and testnet packaging | Container tooling |
+| [ONNX](https://onnx.ai/), [ONNX Runtime](https://onnxruntime.ai/), [tract](https://github.com/sonos/tract), [Tokenizers](https://github.com/huggingface/tokenizers) | Optional feature-based ML scoring | ML model format, runtimes and tokenization |
+| [Anthropic](https://docs.anthropic.com/), [Google Gemini](https://ai.google.dev/), [OpenAI](https://platform.openai.com/docs/), [OpenRouter](https://openrouter.ai/docs) | Optional API model providers for advisory AI investigation | LLM provider ecosystems |
+| [Ollama](https://ollama.com/), [vLLM](https://docs.vllm.ai/), [llama.cpp](https://github.com/ggml-org/llama.cpp), [LM Studio](https://lmstudio.ai/) | Optional local model runtimes for advisory AI investigation | Local LLM runtimes |
 
-### 18.6 Infrastructure, Deployment, And Observability
+### 18.6 Infrastructure, Deployment, Supply Chain, And Observability
 
 | Technology | Where CREG uses it | Attribution |
 | --- | --- | --- |
-| [Docker Compose](https://docs.docker.com/compose/) | Local, testnet, validator, observability, and public-alpha stacks | Multi-container orchestration |
-| [Kubernetes](https://kubernetes.io/docs/home/) | K8s manifests for validator, ingress, monitoring, backup, and partition tests | Container orchestration platform |
-| [nginx](https://nginx.org/en/docs/) | Explorer and public reverse-proxy configs | Web server/reverse proxy |
-| [Caddy](https://caddyserver.com/docs/) | Public HTTPS edge configs | Web server with automatic HTTPS |
-| [Google Cloud](https://cloud.google.com/docs) / [Cloud Run](https://cloud.google.com/run/docs) | GCP hosting, hub API deployment, VM operations | Cloud infrastructure |
+| [Docker Compose](https://docs.docker.com/compose/) | Local, testnet, validator, observability and public-alpha stacks | Multi-container orchestration |
+| [Kubernetes](https://kubernetes.io/docs/home/) | Manifests for validator, ingress, monitoring, backup and partition tests | Container orchestration platform |
+| [nginx](https://nginx.org/en/docs/) and njs | Explorer and hub serving, JSON-RPC allowlist | Web server and scripting module |
+| [Caddy](https://caddyserver.com/docs/) | Public HTTPS edge | Web server with automatic HTTPS |
+| [Google Cloud](https://cloud.google.com/docs) / [Cloud Run](https://cloud.google.com/run/docs) | VM hosting for observers and validators, hub API deployment | Cloud infrastructure |
 | [Cloudflare](https://developers.cloudflare.com/) | DNS/TLS/public edge integration in runbooks | Internet edge and DNS platform |
-| [Firebase](https://firebase.google.com/docs) / [Firestore](https://firebase.google.com/docs/firestore) | Waitlist backend and rules | App backend and NoSQL document database |
-| [reCAPTCHA Enterprise](https://cloud.google.com/recaptcha-enterprise/docs) | Waitlist anti-abuse assessments | Google abuse-prevention service |
-| [Prometheus](https://prometheus.io/docs/introduction/overview/) | Metrics collection and alert rules | Monitoring system |
-| [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/) | Alert routing in observability stack | Prometheus alert manager |
-| [Grafana](https://grafana.com/docs/grafana/latest/) | Dashboards and visualization | Observability dashboard platform |
-| [Loki](https://grafana.com/docs/loki/latest/) | Log aggregation config | Grafana log aggregation system |
-| [Tempo](https://grafana.com/docs/tempo/latest/) | Trace backend config | Grafana tracing backend |
-| [OpenTelemetry](https://opentelemetry.io/docs/) | Collector configuration and telemetry pipeline | Observability standard/tooling |
+| [Firebase](https://firebase.google.com/docs) / [Firestore](https://firebase.google.com/docs/firestore) | Waitlist and Arena backends | App backend and NoSQL database |
+| [reCAPTCHA Enterprise](https://cloud.google.com/recaptcha-enterprise/docs) | Waitlist anti-abuse assessments | Abuse-prevention service |
+| [Sigstore cosign](https://docs.sigstore.dev/) | Signed release checksums | Software signing |
+| [cargo-deny](https://embarkstudios.github.io/cargo-deny/) and [Dependabot](https://docs.github.com/en/code-security/dependabot) | Dependency advisory, licence and source gates; update automation | Supply-chain tooling |
+| [Prometheus](https://prometheus.io/docs/introduction/overview/) and [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/) | Metrics, alert rules and routing | Monitoring system |
+| [Grafana](https://grafana.com/docs/grafana/latest/), [Loki](https://grafana.com/docs/loki/latest/), [Tempo](https://grafana.com/docs/tempo/latest/) | Dashboards, logs and traces | Observability platform |
+| [OpenTelemetry](https://opentelemetry.io/docs/) | Collector configuration and telemetry pipeline | Observability standard |
 
-### 18.7 Web, API, And Public Product Surfaces
+### 18.7 Web, API, Desktop, And Public Product Surfaces
 
 | Technology | Where CREG uses it | Attribution |
 | --- | --- | --- |
-| [TypeScript](https://www.typescriptlang.org/docs/) | Hub API, hub web, waitlist functions, frontend type checking | Typed JavaScript language |
-| [Node.js](https://nodejs.org/en/learn/getting-started/introduction-to-nodejs) | Web builds, Firebase functions, scripts | JavaScript runtime |
-| [React](https://react.dev/) and [React DOM](https://react.dev/reference/react-dom) | Explorer, hub web, waitlist UI | UI library |
+| [TypeScript](https://www.typescriptlang.org/docs/) | Hub API, hub web, Validator Console frontend, waitlist functions | Typed JavaScript language |
+| [Node.js](https://nodejs.org/en/learn/getting-started/introduction-to-nodejs) | Web builds, functions, scripts, desktop tests | JavaScript runtime |
+| [Tauri](https://tauri.app/) v2 | Validator Console desktop app | Desktop application framework |
+| [React](https://react.dev/) and [React DOM](https://react.dev/reference/react-dom) | Explorer, hub web, Validator Console, waitlist UI | UI library |
 | [React Router](https://reactrouter.com/) | Frontend routing | React routing library |
 | [Vite](https://vite.dev/guide/) | Frontend build tooling and dev servers | Web build tool |
-| [Tailwind CSS](https://tailwindcss.com/docs/installation/using-vite) | Waitlist styling integration | CSS utility framework |
-| [TanStack Query](https://tanstack.com/query/latest/docs/framework/react/overview) | Hub web data fetching/cache | Async state management for React |
+| [Tailwind CSS](https://tailwindcss.com/docs/installation/using-vite) | Waitlist styling | CSS utility framework |
+| [TanStack Query](https://tanstack.com/query/latest/docs/framework/react/overview) | Hub web data fetching | Async state management for React |
 | [Recharts](https://recharts.org/) | Explorer charts | React charting library |
-| [Lucide](https://lucide.dev/) | Waitlist icons | Icon library |
-| [Motion](https://motion.dev/) | Waitlist animation dependency | Animation library |
-| [lit-html](https://lit.dev/docs/libraries/standalone-templates/) | Waitlist template dependency | HTML templating library |
+| [Lucide](https://lucide.dev/), [Motion](https://motion.dev/), [lit-html](https://lit.dev/docs/libraries/standalone-templates/) | Waitlist icons, animation and templates | UI libraries |
 | [Hono](https://hono.dev/) | Hub API service framework | Web framework |
-| [Playwright](https://playwright.dev/) | Explorer end-to-end tests | Browser automation testing |
-| [Lighthouse](https://developer.chrome.com/docs/lighthouse/overview) | Explorer performance/accessibility audits | Web quality auditing tool |
-| [Workbox](https://developer.chrome.com/docs/workbox) | Explorer PWA integration dependency | Service worker/PWA toolkit |
+| [Playwright](https://playwright.dev/) | Explorer end-to-end and security-header tests | Browser automation testing |
+| [Lighthouse](https://developer.chrome.com/docs/lighthouse/overview) | Explorer performance and accessibility audits | Web quality auditing tool |
+| [Workbox](https://developer.chrome.com/docs/workbox) | Explorer PWA integration | Service worker toolkit |
 
 ### 18.8 Attribution Boundaries
 
-CREG is an original protocol implementation that composes open protocols, open-source libraries, public standards, and cloud services. The project should continue to:
+CREG is an original protocol implementation that composes open protocols, open-source libraries, public standards, and cloud services. The project is released under the MIT licence and should continue to:
 
 - Keep third-party project names and official links visible in public technical documents.
 - Preserve upstream copyright and license files where required.
@@ -1083,52 +998,61 @@ CREG is an original protocol implementation that composes open protocols, open-s
 
 ## 19. Public Alpha Status
 
-As of 2026-09-20, CREG is in public alpha testnet scope. (See CREG_SYSTEM_WORKFLOW.md §15 for the living architecture improvement log.)
+Observed on 2026-11-30 from the public API, faucet and explorer. See [CREG-COMPLETE-DOCUMENTATION.md](./CREG-COMPLETE-DOCUMENTATION.md) §17 for the maintained status and known limitations.
 
 | Area | Current public-alpha status |
 | --- | --- |
-| Public API | `https://api.testnet.cregnet.dev` is reachable and serves a fresh empty chain (tip 0, no peers, 0 validators, observed 2026-09-20) — not a live network. Historical fleet snapshot: `archive/TESTNET_STATUS.md` (2026-08-25) |
-| Network | `creg-testnet-1` on Sepolia |
-| Release binaries | `v0.4.8-testnet` (Windows, Linux, and macOS archives) |
-| Real sandbox | Public readiness gate passed with `nsjail` profile |
-| Malicious fixture suite | Public readiness gate passed |
-| IPFS availability checks | Public readiness gate passed |
-| Incident response runbook | Drafted and linked in docs |
-| External audit | SEC-401 scope ready; vendor/start date TBD |
-| Contract tests | Local Foundry run recorded 129/129 passing in 2026-08 (see `PROTOCOL_PROGRESS.md` verification snapshot); compiler warnings, immutable dependency pinning, and clean-checkout CI remain |
-| CR-07 namespace authority | Deterministic v4 lifecycle, v2 certificate boundary, local archive limits, real cryptographic verifier candidates, and a disabled-by-default 11/11-tested activation gate are implemented. The 2026-08-23 snapshot (commit `5868401`) records CLI 49/49, node lib 225/225, `creg-node` 227/227, E2E 8/8, and integration 11/11 with workspace all-target exit 0. npm lacks an official authentication-mode signal; PyPI private-temp launch is in-repo (rebuild, review, and activation remain); production trust/policy, positive fixtures, signed activation, rehearsal, deployment, and independent review remain gates |
-| Weak-subjectivity checkpoint | Publication/verification CLI, fail-closed template, operator procedure, and CI pass 11/11 synthetic adversarial/CLI tests; no real checkpoint/key, independent verification, fleet configuration, or deployment exists |
+| Network | R7, `creg-phase-c-testnet-2026-09-26-r7` on Sepolia; signed chain spec verified |
+| Chain | Finalized height 23 (blocks 21–23 produced 26–27 November); finalization lag 0; no new blocks while idle |
+| Validators | Seven active in the L1-synced set; certified transitions at heights 22, 23 and 24; all operated by the maintainer, with concentrated hosting |
+| Observers | Four non-voting observers; one serves the public API and one runs equivocation detection |
+| Packages | 11 records: 8 revoked (September), 3 verified (November); the verified packages are internal test packages |
+| Publishers | 4 |
+| L1 validator-set sync | Synced (chain-authoritative) |
+| Sandbox | Tier 2 `nsjail` with seccomp-BPF and a digest-pinned rootfs; no dev bypass |
+| Faucet | Open; ledger reconciled; 7 claims to 7 addresses |
+| Explorer, indexer | Explorer up; standalone indexer routed at `/v1/index/*` |
+| L1 checkpointing | Disabled (legacy path retired) |
+| Release binaries | `v0.4.9-testnet` R7-aware CLI; `v0.4.8-testnet` signed `creg`/`creg-node` archives for Windows, Linux and macOS; `v0.4.10-testnet` Windows Validator Console 0.1.0 installers (not code-signed) |
+| Hybrid post-quantum signatures | Built; not activated |
+| Four-zone runtime | Built; not deployed |
+| Slashing, rewards, fees | Not live |
+| Contracts | Staking, Registry and ValidatorRewards predate current source; governance has no timelock |
+| External audit | SEC-401 scoped; not started |
 | Mainnet | Not launched |
 
-The immediate public-alpha operating principle is simple: invite participation while keeping all public claims bounded by testnet status, known limitations, and audit state.
+The operating principle is unchanged: invite participation while keeping every public claim bounded by testnet status, known limitations and audit state.
 
 ## 20. Roadmap
 
 ### Phase A: Public Alpha Hardening
 
-- Complete SEC-401 external audit booking.
-- Maintain real sandbox enforcement on public validators.
-- Keep malicious fixture regression tests current.
-- Keep public endpoints, IPFS checks, and readiness gates green.
-- Publish clear whitepaper, docs, and external copy with alpha framing.
+- Spread validators across independent hosts so that no host holds a third or more of the voting power, then recruit independent operators.
+- Enforce the project's release gates automatically on every change.
+- Publish a signed Validator Console release paired with its CLI.
+- Decide the ADR-021 liveness signal and route alerts end to end.
+- Start a curated publishing program with invited publishers and real packages, measuring throughput and false positives.
+- Keep public status, the README and this whitepaper current.
 
 ### Phase B: Public Beta Candidate
 
-- Complete external audit and remediate critical/high findings.
-- Expand independent validator operators.
-- Improve validator reputation and vote transparency.
-- Exercise L1 bridge anchoring in soak conditions.
-- Strengthen governance API/indexing and monitoring.
-- Add redundant pinning and availability incentives.
+- At least three independent validator operators on their own hardware.
+- Governance-mediated penalties wired to equivocation evidence (ADR-016).
+- Redeploy the fixed Staking and Registry contracts and adopt timelocked governance; retire unused contracts from the deployment manifest.
+- Deploy the four-zone runtime on Linux/KVM validators.
+- Activate hybrid post-quantum signatures on a staging chain, then on the public testnet, after external review of the ML-DSA integration.
+- Run soak, chaos and partition tests, including the durable-COMMIT crash drill.
+- Publish a real, independently verified weak-subjectivity checkpoint and recruit independent witnesses.
+- Complete the SEC-401 external audit on a frozen tag.
 
 ### Phase C: Mainnet Candidate
 
-- Finalize token economics and governance model.
-- Publish audit report summary and residual risk register.
-- Harden key management through KMS/Vault/HSM-backed operations.
-- Complete ZK and contract deployment checklist.
-- Establish incident response, revocation, and communication processes.
-- Complete legal/compliance review for any token distribution or public offering.
+- Finalize token economics, custody, vesting and the governance model.
+- Publish the audit report summary and a residual risk register.
+- Harden key management with KMS, Vault or HSM-backed operations.
+- Activate CR-07 namespace authority with reviewed production policy.
+- Establish incident response, revocation and communication processes.
+- Complete legal and compliance review for any token distribution or public offering.
 
 ## 21. Risk Disclosure
 
@@ -1137,103 +1061,124 @@ CREG is security infrastructure. It should be evaluated with a conservative mind
 Key risks:
 
 - A package marked verified can still contain malicious behavior missed by validators.
-- A validator quorum can collude or make correlated mistakes.
+- A validator quorum can collude or make correlated mistakes. On R7 every validator is run by one party, so a verdict reflects that party's operation, not independent consensus.
+- Concentrated validator hosting means a single host failure can halt finality, and a single host compromise could affect consensus.
+- Stake is not at risk: slashing is not wired, and no rewards are paid.
 - Public alpha infrastructure can degrade, restart, or expose inconsistent pending state.
 - IPFS content must be pinned to remain retrievable.
-- L1 contract and ZK systems are not externally audited yet.
-- Authoritative npm/PyPI ownership is not production-ready until the pinned
-  verifier/trust/policy artifacts, a real production-signed activation
-  manifest/spec, operator rehearsal, and independent review are complete; the
-  official npm authentication-mode signal is externally unavailable.
-- Weak-subjectivity release tooling does not replace a real checkpoint,
-  independently controlled verification keys/canonical observations, or the
-  live multi-operator long-range/reorg rehearsal.
-- Namespace-authority archive limits are local repository controls, not
-  shared-filesystem coordination, capacity monitoring, backup/restore,
-  disaster recovery, legal-retention assurance, or deployment evidence.
-- Token parameters are alpha implementation details, not finalized mainnet economics.
-- Regulatory requirements may apply to any future token sale, public distribution, or mainnet launch.
+- The L1 contracts are not externally audited, known fixes are not deployed on R7, and governance has no timelock.
+- Hybrid post-quantum signatures are not active; until they are, every signature is classical Ed25519.
+- Authoritative npm/PyPI ownership is not production-ready, and the official npm authentication-mode signal is unavailable.
+- Weak-subjectivity tooling does not replace a real, independently verified checkpoint and a live multi-operator rehearsal.
+- Token parameters and allocations are testnet implementation details, not finalized mainnet economics.
+- Regulatory requirements may apply to any future token sale, public distribution or mainnet launch.
 
-Users should not treat alpha verification as proof that a package is safe. Validators, auditors, and developers should treat the current network as a live testbed for improving the protocol.
+Users should not treat alpha verification as proof that a package is safe. Validators, auditors and developers should treat the current network as a live testbed for improving the protocol.
 
 ## 22. Conclusion
 
-Chain Registry reframes package trust as a consensus and evidence problem. Instead of asking developers to trust only a publisher account or a centralized registry, CREG asks a network of staked validators to review exact package bytes, sign reproducible evidence, finalize the result, and expose the record for verification.
+Chain Registry reframes package trust as a consensus and evidence problem. Instead of asking developers to trust only a publisher account or a centralized registry, CREG asks a network of staked validators to review exact package bytes in isolation, sign reproducible evidence, finalize the result, and expose a record that clients verify for themselves.
 
-The public alpha is already more than a concept: it includes a Rust node, CLI, contracts, validator pipeline, PBFT finality, public testnet endpoints, IPFS integration, readiness gates, and security runbooks. The next step is not louder marketing; it is deeper assurance: external audit, independent validators, stronger operations, and continued discipline around honest public claims.
+Since 0.4.0 the protocol has gained a hybrid post-quantum signature path, a four-zone validator runtime with kernel sandboxing and contained AI review, proof-carrying clients, equivocation evidence, and automatic validator admission that has already grown the live set from four to seven. The engineering is ahead of the operation: R7 is still a single-operator network without economic penalties. The next steps are therefore not new features but independence and assurance: independent operators, enforced gates, penalties, activation of what is built, and an external audit, with continued discipline around honest public claims.
 
 ## Appendix A: Current Public Alpha Parameters
 
-| Parameter | Value |
-| --- | --- |
-| CREG chain id | `creg-testnet-1` |
-| L1 network | Ethereum Sepolia |
-| Sepolia chain id | `11155111` |
-| Block time target | 5 seconds |
-| Vote timeout | 10 seconds |
-| Quorum percentage | 67% with ceiling-derived quorum (`setQuorum` bounds 51–100); `enforceFinalizeRelays=true` by default |
-| Token max supply | 42,000,000 CREG (hard cap) |
-| Initial minted supply | 20,000,000 CREG |
-| Unminted capped reserve | Up to 22,000,000 CREG |
-| Publisher minimum stake | 1 tCREG |
-| Validator minimum stake | 100 tCREG |
-| Light validator minimum stake | 50 tCREG |
-| Mandatory committee target (large sets) | ~100 (M=100), VRF-seeded + stake/rep/performance weighted, per-eth cap=4 |
-| Validator application timeout | 7 days |
-| Validator unbonding | 14 days |
-| Validator restake cooldown | 7 days |
-| Max slash count before auto-ejection | 3 |
-| Slash low | 2% |
-| Slash medium | 10% |
-| Slash critical | 30% |
-| ZK validation flag | **Disabled in every shipped chain spec**; package qualification is retired |
-| ML validation flag | Enabled in current spec |
-| WASM sandbox flag | Enabled in current spec |
-| Private registries flag | Enabled in current spec |
-| Cross-chain flag | Disabled |
-| Insurance flag | Disabled |
-| Threshold encryption flag | Disabled |
-| Analysis reward base | 0.00001 CREG (correct-vote bonus 0.000005) |
-| Points base (mandatory / voluntary) | 25 / 10 ×1.2 correct ×(rep/100) |
-| Performance decay | 0.985 after >5 contributions (moving avg) |
-
-Source: Chain spec configurations.
+| Parameter | Value | Source |
+| --- | --- | --- |
+| CREG chain id | `creg-phase-c-testnet-2026-09-26-r7` | Signed spec |
+| Genesis hash | `0f2a3b109318f0979807f3d921f72775b2a37ce4eb28415a62d9f53b3766eed4` | Public API |
+| Spec signing algorithm | Ed25519 (hybrid dual signature after activation) | Signed spec |
+| L1 network | Ethereum Sepolia, chain id `11155111`, 6 finality blocks | Signed spec |
+| Consensus encoding | `creg-sorted-json-v1` | Signed spec |
+| Block time target | 5 seconds | Signed spec |
+| Vote timeout | 10,000 ms in the spec; the node floors it at 120 s | Spec, node config |
+| PBFT phase timeout / max view changes | 30 s / 3 | `pbft.rs` |
+| Live proposal clock window | 60 s | PBFT validation |
+| Max reorg depth | 64 blocks | `sync.rs` |
+| Forced-inclusion delay | 5 blocks | `forced_inclusion.rs` |
+| Max validators | 50 | Signed spec |
+| Block quorum / package quorum | `floor(2n/3)+1` / `floor(2M/3)+1` | `pbft.rs`, `vote_accumulator.rs` |
+| L1 quorum percentage | 67% (bounds 51–100) | Signed spec, `Registry.sol` |
+| Mandatory committee | `M = n` up to 50, capped at 100; 4 slots per EVM address | Committee selection |
+| Risk thresholds | Block 85 · review 55 · LLM 40 | `risk.rs` |
+| Class C quarantine | 72 hours, then revoked | `vote_v4.rs` **[BUILT]** |
+| Trigger witness replays | At most 2 per package | `vote_v4.rs` **[BUILT]** |
+| Client download cap | 64 MiB (`CREG_MAX_DOWNLOAD_BYTES`) | Resolver |
+| Hybrid signature activation height | Not scheduled | Signed spec |
+| Token max supply / minted | 42,000,000 / 20,000,000 | `CregToken.sol` |
+| Publisher / validator / light validator stake | 1 / 100 / 50 tCREG | `Staking.sol`, spec |
+| Application timeout / unbonding / restake cooldown | 7 / 14 / 7 days | `Staking.sol` |
+| Publisher liability window | 30 days | `Staking.sol` |
+| Slash tiers | 2% / 10% / 30%; eject at 3 | Spec, `Staking.sol` |
+| Faucet | 100 tCREG per claim, 24 h cooldown, 100 tCREG lifetime cap | Faucet |
+| Analysis reward base (designed, not paid) | 0.00001 tCREG + 0.000005 correct-vote bonus | `ValidatorRewards.sol` |
+| Points / performance decay (designed) | 25 / 10 ×1.2 correct ×(rep/100); ×0.985 after 5 | Node |
+| Pinning rate / stake (designed) | 0.01 tCREG per GB per day / 1,000 tCREG | `PinningRewards.sol` |
+| Feature flags | `zk_validation` false · `ml_validation` true · `wasm_sandbox` true · `private_registries` true · `cross_chain` false · `insurance` false · `threshold_encryption` false | Signed spec |
 
 ## Appendix B: Glossary
 
 | Term | Meaning |
 | --- | --- |
 | CREG | Chain Registry protocol and token symbol |
+| R7 | The current public testnet, `creg-phase-c-testnet-2026-09-26-r7` |
 | Canonical id | Stable package id such as `npm:name@1.0.0` |
 | CID | IPFS content identifier |
-| Consensus-grade vote | Vote with valid validator identity, signature, scanner profile, and evidence digest |
+| Consensus-grade vote | Vote with a valid validator identity, signature, scanner profile and evidence digest |
 | Mechanical consensus | Deterministic validator agreement over membership or package status, verified by node logic or contracts |
 | Evidence digest | Hash commitment to deterministic findings used by validators |
-| PBFT | Practical Byzantine Fault Tolerance; quorum-based finality protocol |
-| Publisher | Account that submits packages and stakes CREG/tCREG |
+| Certified transition | A validator-set change signed by a quorum of the preceding set |
+| Equivocation | A validator signing two conflicting messages for the same slot |
+| Hybrid signature | An Ed25519 and an ML-DSA-44 signature over the same message; both must verify |
+| ML-DSA-44 | NIST post-quantum signature scheme (FIPS 204, security category 2) |
+| Activation height | The block height at which a signed consensus change takes effect |
+| Four-zone validator | The ADR-018 split into gateway, consensus, sandbox and agent-runner processes |
+| Trigger witness | A deterministic, replayable reproduction of a dangerous package behavior |
+| Quarantine | A time-limited hard block on a package pending further evidence |
+| Weak-subjectivity checkpoint | A known-good signed validator set used as a trust anchor by new nodes |
+| Fail closed | On doubt or error, refuse rather than proceed |
+| PBFT | Practical Byzantine Fault Tolerance; quorum-based finality |
+| Publisher | Account that submits packages and stakes tCREG |
 | Validator | Staked operator that analyzes packages and signs votes |
-| Observer | Read-only node serving API/indexer use cases |
-| Slash pool | Accumulated slashed CREG that can be distributed to honest active validators |
-| tCREG | Testnet CREG token used on Sepolia |
+| Observer | Non-voting node that verifies the chain and serves APIs |
+| Slash pool | Accumulated slashed tokens that can be distributed to honest validators |
+| tCREG | Testnet CREG token on Sepolia, with no monetary value |
 | L1 | Ethereum Sepolia in the current alpha |
-| ZK | Zero-knowledge proof infrastructure, currently Groth16/Circom-based |
+| ZK | Retained Groth16/Circom proof research, not on the live path |
+
+## Appendix C: Document History
+
+| Version / date | Change |
+| --- | --- |
+| 0.5.0, 2026-11-30 | Rewritten for R7 and the November architecture: status tags; hybrid post-quantum signatures (ADR-017); four-zone validator, kernel sandbox tiers and AI investigation (ADR-018); read model and proof-carrying clients (ADR-019); storage boundary (ADR-020); automatic admission; equivocation evidence (ADR-016); liveness options (ADR-021); Validator Console. R7 contract table with an on-chain bytecode comparison; token custody and faucet disclosure; open-decisions register; updated status, roadmap, risks, parameters and stack. Earlier correction notices folded into the text. |
+| 2026-11-14 (corrections) | Reward dispatch and slashing were marked not live; `creg-testnet-1` addresses retired in favour of R7; the network was disclosed as single-operator. |
+| 2026-09-30 | Network changed to R7; R29 faucet with a reconciled ledger and bounded claims. |
+| 2026-09-25 (deployment note) | Acceptance target set to four validators on independent hosts plus four observers. |
+| 2026-09-21 | Governance, contract table, fee table and verification snapshot corrected on `creg-testnet-1`. |
+| 2026-09-20 | Status re-verified; document links repaired. |
+| 0.4.0, 2026-09-19 | External validator onboarding on Sepolia with dual EVM + Ed25519 identity proofs. |
 
 ## References
 
 ### Project References
 
-- **Public Testnet Quickstart Guide**
-- **Phase Scope definitions and parameters**
-- **Readiness gates tracker**
-- **CREG limitations public readiness implementation plan**
-- **Ethereum Smart Contract directory**
-- **ZK Circuit specification**
+- [CREG-COMPLETE-DOCUMENTATION.md](./CREG-COMPLETE-DOCUMENTATION.md): consolidated, status-tagged system description
+- [CREG_SYSTEM_WORKFLOW.md](./CREG_SYSTEM_WORKFLOW.md): implementation workflow and improvement log
+- [Architecture Decision Records](./adr/): ADR-001 to ADR-021 and ADR-KMS
+- Public Testnet Quickstart Guide
+- Signed R7 chain spec: `chain-registry/testnet/phase-c/r7/chain-spec.json`
+- Ethereum smart contract directory: `chain-registry/contracts/`
 
 ### External Research And Standards
 
 - Satoshi Nakamoto, "Bitcoin: A Peer-to-Peer Electronic Cash System": https://bitcoin.org/bitcoin.pdf
 - Gavin Wood, "Ethereum: A Secure Decentralised Generalised Transaction Ledger": https://ethereum.github.io/yellowpaper/paper.pdf
+- Miguel Castro and Barbara Liskov, "Practical Byzantine Fault Tolerance": https://pmg.csail.mit.edu/papers/osdi99.pdf
 - Tendermint consensus documentation: https://docs.tendermint.com/master/spec/consensus/consensus.html
+- NIST FIPS 204, Module-Lattice-Based Digital Signature Standard: https://csrc.nist.gov/pubs/fips/204/final
+- RFC 8032, Edwards-Curve Digital Signature Algorithm (EdDSA): https://www.rfc-editor.org/rfc/rfc8032
+- RFC 9381, Verifiable Random Functions (VRFs): https://www.rfc-editor.org/rfc/rfc9381
+- Debenedetti et al., "Defeating Prompt Injections by Design" (CaMeL): https://arxiv.org/abs/2503.18813
 - NIST SP 800-218, Secure Software Development Framework: https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf
 - SLSA specification v1.2: https://slsa.dev/spec/v1.2/
 - The Update Framework specification: https://theupdateframework.github.io/specification/latest/

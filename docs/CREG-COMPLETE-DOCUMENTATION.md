@@ -18,6 +18,8 @@ This is the single, end-to-end explanation of CREG: what it is, how it is built,
 > | **[RETIRED]** | Removed from the live path; kept only for history or research. |
 >
 > **Where the facts come from.** Numbers were checked against source code in this repository (Rust crates, Solidity contracts, the signed R7 chain spec) and against the 2026-11-14 deep-dive audit. When older documents disagree with the code, the code and the R7 spec win. Section 17 lists the known disagreements.
+>
+> **Newer material.** Architecture added after this document's date (ADR-016 to ADR-021: equivocation evidence, hybrid post-quantum signatures, the four-zone validator, the read model and proof-carrying clients, the storage boundary, liveness options) and the 2026-11-30 live status are described in the [v0.5.0 whitepaper](./WHITEPAPER.md).
 
 **Diagrams** use Mermaid, which renders on GitHub, GitLab, Obsidian and VS Code (with a Mermaid preview extension). The two most important diagrams also have plain-text versions.
 
@@ -1657,8 +1659,8 @@ The remaining sequence is: configure two full-history providers, confirm all thr
 | Contract addresses | Staking `0x3060…7331`, Token `0x167A…99E2`, Governance `0x0fC1…5D4E` / `0x122B…5b9D`, Registry `0xD0F4…AF3B` | Those belong to the retired `creg-testnet-1`. R7 addresses are in Appendix C. |
 | Chain ID and topology | `creg-testnet-1`, two or four validators | `creg-phase-c-testnet-2026-09-26-r7`, four validators and four observers |
 | "State root anchored on Sepolia" | Several workflow diagrams | **[RETIRED]**; `submitRollupBatch` reverts |
-| "Rewards distributed to validators" | Whitepaper §11.7, workflow §9.12 | Dispatch is disabled; zero paid |
-| "Validator admission by multisig" | Whitepaper and checklist | Mechanical `approveByConsensus` is the design; emergency path still on |
+| "Rewards distributed to validators" | Workflow §9.12 (whitepaper before v0.5.0) | Dispatch is disabled; zero paid. Whitepaper v0.5.0 §11.7 marks the formulas as designed, not live |
+| "Validator admission by multisig" | Checklist (whitepaper before v0.5.0) | Mechanical `approveByConsensus` is the design and runs automatically on R7; emergency path still on. Whitepaper v0.5.0 §9.1 describes it |
 | CLI flags | `--amount`, `--out`, `creg validator register` | Amount is positional; key path flag is `--key-path`; identity registration is `POST /v1/validators/register` or the helper script |
 | "AI deep scan" | Marketing language | Rule, advisory and hash engine; ML model retired |
 | Publisher minimum | "1 tCREG minimum" at admission | Contract enforces 1 tCREG at staking; the node gate checks non-zero stake |
