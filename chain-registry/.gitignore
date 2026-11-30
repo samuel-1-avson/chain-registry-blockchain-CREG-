@@ -55,6 +55,9 @@ secrets/
 !crates/secrets/**
 # ADR-019 ECA-13: argv secret-input guard (source only — matches *secret* above)
 !crates/cli/src/secret_input.rs
+# WP-2.3 R-03: staged-secret guard scripts (source only — matches *secret* above)
+!scripts/gates/check-staged-secrets.sh
+!scripts/gates/check-staged-secrets.cmd
 !.gitignore
 
 # =============================================================================
