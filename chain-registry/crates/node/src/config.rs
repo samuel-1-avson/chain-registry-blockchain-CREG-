@@ -1133,13 +1133,30 @@ impl NodeConfig {
         errors
     }
 
-    /// Reject unsafe development bypasses when `CREG_TESTNET` is not true.
+    /// Reject unsafe configuration. The wildcard-CORS check applies to
+    /// validators on any network; the remaining checks apply when
+    /// `CREG_TESTNET` is not true.
     pub fn validate_production_security(&self) -> Vec<String> {
-        if self.is_testnet {
-            return Vec::new();
+        let mut errors = Vec::new();
+
+        // A validator that answers any browser origin is reachable by any page
+        // the operator's browser loads. This applies on testnet too: the
+        // validator key is live there as well. Observers are unaffected.
+        let wildcard_cors = std::env::var("CREG_CORS_ALLOWED_ORIGINS")
+            .map(|raw| raw.split(',').any(|origin| origin.trim() == "*"))
+            .unwrap_or(false);
+        if self.is_validator && wildcard_cors && !common::parse_env_bool("CREG_ALLOW_WILDCARD_CORS")
+        {
+            errors.push(
+                "CREG_CORS_ALLOWED_ORIGINS=* on a validator is not allowed - any web page can call \
+                 the validator API. List explicit origins or set CREG_ALLOW_WILDCARD_CORS=true to accept it."
+                    .into(),
+            );
         }
 
-        let mut errors = Vec::new();
+        if self.is_testnet {
+            return errors;
+        }
 
         if common::parse_env_bool("CREG_DEV_SANDBOX") {
             errors.push(
@@ -1503,6 +1520,33 @@ mod tests {
             contribution_count: 0,
             pq_pubkey: None,
         }
+    }
+
+    #[test]
+    fn validator_wildcard_cors_is_rejected() {
+        let _env = env_guard();
+        std::env::set_var("CREG_CORS_ALLOWED_ORIGINS", "*");
+        std::env::remove_var("CREG_ALLOW_WILDCARD_CORS");
+
+        let mut validator = base_config();
+        validator.is_validator = true;
+        let errors = validator.validate_production_security();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("CREG_CORS_ALLOWED_ORIGINS")),
+            "{errors:?}"
+        );
+
+        std::env::set_var("CREG_ALLOW_WILDCARD_CORS", "true");
+        assert!(validator.validate_production_security().is_empty());
+        std::env::remove_var("CREG_ALLOW_WILDCARD_CORS");
+
+        let mut observer = base_config();
+        observer.is_validator = false;
+        assert!(observer.validate_production_security().is_empty());
+
+        std::env::remove_var("CREG_CORS_ALLOWED_ORIGINS");
     }
 
     #[test]

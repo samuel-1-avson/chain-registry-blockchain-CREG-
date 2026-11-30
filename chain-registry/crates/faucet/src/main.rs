@@ -2582,19 +2582,28 @@ fn admin_bind_address(raw: &str, allow_non_loopback: bool) -> anyhow::Result<Soc
 
 /// Exact-origin CORS for the public listener. Outside testnet an allowlist
 /// is mandatory (`ECA-32`).
-fn build_public_cors(allowed_origins: &[String], testnet: bool) -> anyhow::Result<CorsLayer> {
+fn build_public_cors(
+    allowed_origins: &[String],
+    testnet: bool,
+    allow_any_origin: bool,
+) -> anyhow::Result<CorsLayer> {
     let base = CorsLayer::new().allow_methods(Any).allow_headers(Any);
     let origins: Vec<HeaderValue> = allowed_origins
         .iter()
         .filter_map(|origin| origin.parse::<HeaderValue>().ok())
         .collect();
     if origins.is_empty() {
-        if !testnet {
+        // Outside testnet an allowlist is mandatory. Inside testnet, accepting
+        // any origin now needs an explicit opt-in (WP-3.4 / AUD-13).
+        if !testnet || !allow_any_origin {
             anyhow::bail!(
-                "FAUCET_ALLOWED_ORIGINS must list the allowed browser origins outside testnet"
+                "FAUCET_ALLOWED_ORIGINS must list the allowed browser origins; \
+                 set FAUCET_ALLOW_ANY_ORIGIN=true only on a testnet that accepts any origin"
             );
         }
-        warn!("FAUCET_ALLOWED_ORIGINS is empty; allowing any origin (testnet only)");
+        warn!(
+            "FAUCET_ALLOWED_ORIGINS is empty; allowing any origin (FAUCET_ALLOW_ANY_ORIGIN=true)"
+        );
         return Ok(base.allow_origin(Any));
     }
     Ok(base.allow_origin(AllowOrigin::list(origins)))
@@ -2699,7 +2708,11 @@ async fn main() -> anyhow::Result<()> {
         common::is_testnet_env(),
     );
     let testnet = common::is_testnet_env();
-    let cors = build_public_cors(&config.allowed_origins, testnet)?;
+    let cors = build_public_cors(
+        &config.allowed_origins,
+        testnet,
+        env_bool("FAUCET_ALLOW_ANY_ORIGIN", false)?,
+    )?;
     let admin_bind = admin_bind_address(
         &env_string("FAUCET_ADMIN_BIND", DEFAULT_ADMIN_BIND),
         env_bool("FAUCET_ADMIN_ALLOW_NON_LOOPBACK", false)?,
@@ -4657,10 +4670,13 @@ mod tests {
     }
 
     #[test]
-    fn public_cors_requires_an_allowlist_outside_testnet() {
-        assert!(build_public_cors(&[], false).is_err());
-        assert!(build_public_cors(&[], true).is_ok());
-        assert!(build_public_cors(&["https://faucet.example".to_string()], false).is_ok());
+    fn public_cors_requires_an_allowlist_or_explicit_any_origin() {
+        assert!(build_public_cors(&[], false, false).is_err());
+        assert!(build_public_cors(&[], true, false).is_err());
+        assert!(build_public_cors(&[], true, true).is_ok());
+        // The opt-in must not open a non-testnet listener.
+        assert!(build_public_cors(&[], false, true).is_err());
+        assert!(build_public_cors(&["https://faucet.example".to_string()], false, false).is_ok());
     }
 
     #[test]

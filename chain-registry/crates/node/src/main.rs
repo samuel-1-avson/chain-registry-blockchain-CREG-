@@ -46,6 +46,7 @@ mod proof;
 mod public_v4;
 mod publisher_index;
 mod rate_limit;
+mod redact;
 mod revocation_gossip;
 mod rpc_failover;
 mod state;
@@ -747,9 +748,9 @@ async fn main() -> Result<()> {
             tracing::error!("  âœ— {}", err);
         }
         anyhow::bail!(
-            "Cannot start node: unsafe environment for production (CREG_TESTNET=false). \
+            "Cannot start node: unsafe configuration (see the errors above). \
              Unset CREG_DEV_SANDBOX and CREG_PBFT_ALLOW_SMALL_CLUSTER_QUORUM, use CREG_SECRETS_BACKEND=vault for hot keys, \
-             or set CREG_TESTNET=true for local clusters."
+             list explicit CREG_CORS_ALLOWED_ORIGINS on validators, or set CREG_TESTNET=true for local clusters."
         );
     }
 
