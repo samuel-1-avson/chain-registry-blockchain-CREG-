@@ -850,9 +850,9 @@ dependencies = [
 
 [[package]]
 name = "arboard"
-version = "3.7.0"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
+checksum = "0348a1c054491f4bfe6ab86a7b6ab1e44e45d899005de92f58b3df180b36ddaf"
 dependencies = [
  "clipboard-win",
  "log",
@@ -861,7 +861,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
  "x11rb",
 ]
 
@@ -1535,7 +1535,7 @@ checksum = "90dbd31c98227229239363921e60fcf5e558e43ec69094d46fc4996f08d1d5bc"
 dependencies = [
  "bitcoin_hashes",
  "rand 0.8.8",
- "rand_core 0.5.1",
+ "rand_core 0.6.4",
  "serde",
  "unicode-normalization",
 ]
@@ -1885,7 +1885,7 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
- "hmac 0.13.0",
+ "hmac 0.12.1",
  "indicatif",
  "k256",
  "rand 0.8.8",
@@ -2921,7 +2921,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ab67060fc6b8ef687992d439ca0fa36e7ed17e9a0b16b25b601e8757df720de"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -3421,7 +3421,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3519,12 +3519,12 @@ dependencies = [
  "chrono",
  "common",
  "hex",
- "hmac 0.13.0",
+ "hmac 0.12.1",
  "ipnet",
  "l1-tx",
  "metrics",
  "metrics-exporter-prometheus",
- "rand 0.10.4",
+ "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
@@ -6098,7 +6098,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7830,7 +7830,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8923,7 +8923,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9009,7 +9009,7 @@ dependencies = [
 name = "threshold-encryption"
 version = "0.1.0"
 dependencies = [
- "aes 0.9.4",
+ "aes 0.8.4",
  "aes-gcm",
  "anyhow",
  "cipher 0.4.4",
@@ -9017,7 +9017,7 @@ dependencies = [
  "ed25519-dalek",
  "elliptic-curve",
  "hex",
- "hmac 0.13.0",
+ "hmac 0.12.1",
  "k256",
  "pbkdf2 0.12.2",
  "rand 0.8.8",
@@ -10408,7 +10408,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11146,7 +11146,7 @@ dependencies = [
  "anyhow",
  "hex",
  "hkdf",
- "hmac 0.13.0",
+ "hmac 0.12.1",
  "libc",
  "rand 0.8.8",
  "serde",
