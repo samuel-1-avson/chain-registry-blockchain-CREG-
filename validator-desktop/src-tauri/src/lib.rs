@@ -1,10 +1,12 @@
+pub mod admission;
 pub mod chain_client;
+pub mod http;
 pub mod runtime;
 pub mod zones;
 
 use ai_config::AiConfigCheckReportV1;
-use chain_client::{NodeOverview, PackageEvidenceBundle, SseStreamHandle};
-use registry_view::index::{CommitteeDiversityV1, QuarantineQueueV1};
+use chain_client::{NodeOverview, PackageEvidenceBundle, QuarantineQueueView, SseStreamHandle};
+use registry_view::index::CommitteeDiversityV1;
 use runtime::{EnvironmentInfo, R7RuntimeStatus, RuntimeMode, RuntimeState, RuntimeStatus};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -152,7 +154,7 @@ async fn fetch_node_overview(node_url: String) -> Result<NodeOverview, String> {
 async fn fetch_quarantine_queue(
     node_url: String,
     indexer_url: Option<String>,
-) -> Result<QuarantineQueueV1, String> {
+) -> Result<QuarantineQueueView, String> {
     chain_client::fetch_quarantine_queue(&node_url, indexer_url.as_deref())
         .await
         .map_err(|e| format!("{e:#}"))

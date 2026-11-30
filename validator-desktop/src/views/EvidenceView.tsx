@@ -1,19 +1,19 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   desktopApi,
   type CommitteeDiversityV1,
   type PackageEvidenceBundle,
-  type QuarantineQueueV1,
+  type QuarantineQueueView,
 } from "../api/tauri";
 import { UntrustedText } from "../components/UntrustedText";
-
-function formatRemaining(expiresAt: number, serverTime: number): string {
-  const diff = expiresAt - serverTime;
-  if (diff <= 0) return "Expired -> fails closed to REVOKED";
-  const h = Math.floor(diff / 3600);
-  const m = Math.floor((diff % 3600) / 60);
-  return `${h}h ${m}m remaining`;
-}
+import {
+  formatReading,
+  needsAuthoritativeRefresh,
+  readRemaining,
+  type QueueClock,
+} from "../model/quarantineClock.ts";
+import { formatAge } from "../model/admission.ts";
+import { parseEpoch } from "../model/evidence.ts";
 
 export function EvidenceView({
   nodeUrl,
@@ -22,26 +22,57 @@ export function EvidenceView({
   nodeUrl: string;
   indexerUrl: string;
 }) {
-  const [queue, setQueue] = useState<QuarantineQueueV1 | null>(null);
+  const [queue, setQueue] = useState<QuarantineQueueView | null>(null);
+  const [clock, setClock] = useState<QueueClock | null>(null);
+  const [, setTick] = useState(0);
+  const autoRefreshed = useRef(false);
   const [canonicalInput, setCanonicalInput] = useState("npm:left-pad@1.3.0");
   const [evidence, setEvidence] = useState<PackageEvidenceBundle | null>(null);
-  const [epoch, setEpoch] = useState(0);
+  const [epochInput, setEpochInput] = useState("");
   const [diversity, setDiversity] = useState<CommitteeDiversityV1 | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const loadQueue = async () => {
+  const loadQueue = async (auto = false) => {
+    if (!auto) autoRefreshed.current = false;
     setBusy(true);
     setErrorMsg(null);
     try {
       const q = await desktopApi.fetchQuarantineQueue(nodeUrl, indexerUrl || undefined);
       setQueue(q);
+      setClock({
+        authoritativeTimeUnix: q.authoritative_time_unix,
+        clockSource: q.clock_source,
+        receivedAtMonotonicMs: performance.now(),
+      });
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
       setBusy(false);
     }
   };
+
+  // Re-render once a second while a queue is shown so the countdown advances.
+  useEffect(() => {
+    if (!queue || queue.entries.length === 0) return;
+    const timer = window.setInterval(() => setTick((t) => t + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [queue]);
+
+  const readings =
+    queue && clock
+      ? queue.entries.map((entry) =>
+          readRemaining(entry.expires_at_unix, clock, performance.now(), Date.now()),
+        )
+      : [];
+
+  // Re-read the authoritative status once when an entry reaches expiry.
+  useEffect(() => {
+    if (!busy && !autoRefreshed.current && needsAuthoritativeRefresh(readings)) {
+      autoRefreshed.current = true;
+      void loadQueue(true);
+    }
+  });
 
   const inspectPackage = async () => {
     setBusy(true);
@@ -60,12 +91,13 @@ export function EvidenceView({
     }
   };
 
+  const epoch = parseEpoch(epochInput);
   const loadDiversity = async () => {
+    if (epoch == null || !indexerUrl.trim()) return;
     setBusy(true);
     setErrorMsg(null);
     try {
-      const res = await desktopApi.fetchCommitteeDiversity(indexerUrl || nodeUrl, epoch);
-      setDiversity(res);
+      setDiversity(await desktopApi.fetchCommitteeDiversity(indexerUrl, epoch));
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -81,39 +113,68 @@ export function EvidenceView({
         <div className="card-header">
           <div>
             <h2>72h Quarantine Escalation Queue</h2>
-            <p className="muted">Fails closed to REVOKED at expiry unless released by committee quorum.</p>
+            <p className="muted">Policy: a hold fails closed to REVOKED at expiry unless released by committee quorum.</p>
           </div>
-          <button type="button" className="btn btn-primary" disabled={busy} onClick={loadQueue}>
+          <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void loadQueue()}>
             Load Quarantine Queue
           </button>
         </div>
         {queue ? (
-          queue.entries.length === 0 ? (
-            <p className="muted">No packages currently quarantined.</p>
-          ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Package</th>
-                  <th>Category</th>
-                  <th>Remaining (Server Clock)</th>
-                  <th>Committee</th>
-                </tr>
-              </thead>
-              <tbody>
-                {queue.entries.map((entry, idx) => (
-                  <tr key={`${entry.canonical}-${idx}`}>
-                    <td><UntrustedText value={entry.canonical} maxGraphemes={96} /></td>
-                    <td><span className="pill pill-warn">{entry.reason_code}</span></td>
-                    <td className="mono">{formatRemaining(entry.expires_at_unix, queue.server_time_unix)}</td>
-                    <td className="mono small">
-                      +{entry.committee.approvals} / ?{entry.committee.quarantine_reviews} / -{entry.committee.rejections}
-                    </td>
+          <>
+            <div className="meta-strip small" role="status">
+              <span>
+                Source: <strong>{queue.source === "indexer" ? "Indexer" : "Node fallback"}</strong>{" "}
+                <code className="mono">{queue.endpoint}</code>
+              </span>
+              <span>
+                Clock: <strong>{queue.clock_source ?? "authoritative clock unavailable"}</strong>
+              </span>
+              {queue.tip_height != null && <span>Tip #{queue.tip_height}</span>}
+              <span>Observed {formatAge(Date.now() - queue.observed_at_unix_ms)}</span>
+            </div>
+            {queue.warnings.length > 0 && (
+              <div className="alert alert-warn small">
+                {queue.warnings.map((w, i) => <div key={i}>{w}</div>)}
+              </div>
+            )}
+            {queue.truncated && (
+              <div className="alert alert-warn small">
+                Truncated: more quarantined versions exist than this response lists.
+              </div>
+            )}
+            {queue.entries.length === 0 ? (
+              <p className="muted">No packages quarantined in this snapshot.</p>
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Package</th>
+                    <th>Category</th>
+                    <th>Time remaining</th>
+                    <th>Committee</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          )
+                </thead>
+                <tbody>
+                  {queue.entries.map((entry, idx) => {
+                    const shown = formatReading(readings[idx]);
+                    return (
+                      <tr key={`${entry.canonical}-${idx}`}>
+                        <td><UntrustedText value={entry.canonical} maxGraphemes={96} /></td>
+                        <td><span className="pill pill-warn">{entry.reason_code}</span></td>
+                        <td className="mono">
+                          {shown.text}
+                          <div className="small muted">{shown.detail}</div>
+                        </td>
+                        <td className="mono small">
+                          +{entry.committee.approvals} / ?{entry.committee.quarantine_reviews} / -{entry.committee.rejections}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </>
         ) : (
           <p className="muted">Click Load Quarantine Queue to fetch live Class C holds.</p>
         )}
@@ -124,7 +185,9 @@ export function EvidenceView({
           <h2>Package v4 Evidence &amp; Trigger Witness Inspector</h2>
         </div>
         <div className="toolbar">
+          <label className="sr-only" htmlFor="evidence-canonical">Package identifier</label>
           <input
+            id="evidence-canonical"
             type="text"
             className="input grow mono"
             value={canonicalInput}
@@ -138,6 +201,10 @@ export function EvidenceView({
 
         {evidence && (
           <div className="panel-stack" style={{ marginTop: 12 }}>
+            <div className="small muted">
+              Status and witnesses from node <code className="mono">{nodeUrl}</code>
+              {indexerUrl ? <> · history from indexer <code className="mono">{indexerUrl}</code></> : " · no indexer configured"}
+            </div>
             {evidence.warnings.length > 0 && (
               <div className="alert alert-warn">
                 {evidence.warnings.map((w, i) => <div key={i}>{w}</div>)}
@@ -152,13 +219,39 @@ export function EvidenceView({
                 )}
               </div>
             )}
+            {evidence.history && (
+              <div>
+                <h3>Evidence history ({evidence.history.entries.length})</h3>
+                {evidence.history.entries.length === 0 ? (
+                  <p className="muted small">The indexer holds no history for this package.</p>
+                ) : (
+                  <table className="table">
+                    <thead>
+                      <tr><th>Height</th><th>Transaction</th><th>Status</th><th>Reason</th></tr>
+                    </thead>
+                    <tbody>
+                      {evidence.history.entries.map((h) => (
+                        <tr key={`${h.height}-${h.tx_index}`}>
+                          <td className="mono">#{h.height}{h.tx_index >= 0 ? `.${h.tx_index}` : " (expiry)"}</td>
+                          <td className="mono small">{h.source_tx_type}</td>
+                          <td>{h.status ?? "—"}</td>
+                          <td className="small">{h.reason_code ?? ""} {h.reason ? <UntrustedText value={h.reason} maxGraphemes={96} /> : null}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
             {evidence.witnesses && evidence.witnesses.witnesses.length > 0 && (
               <div className="panel-stack">
                 {evidence.witnesses.witnesses.map((w) => (
                   <article key={w.digest} className="zone-card">
                     <div className="zone-card-head">
-                      <span className="pill pill-warn">{w.verification.kind}</span>
-                      <span className="mono small">creg evidence verify-witness {w.digest}</span>
+                      <span className="pill pill-warn" title="Reported by the node; not verified by this console">
+                        {w.verification.kind} (server-reported)
+                      </span>
+                      <span className="mono small">Verify locally: creg evidence verify-witness {w.digest}</span>
                     </div>
                     <div className="small">
                       <strong>Violations:</strong> {w.violations.map((v) => v.title).join(", ") || "none"}
@@ -181,21 +274,36 @@ export function EvidenceView({
         <div className="card-header">
           <h2>Committee Diversity Telemetry</h2>
           <div className="toolbar">
-            <input
-              type="number"
-              className="input"
-              style={{ width: 90 }}
-              min={0}
-              value={epoch}
-              onChange={(e) => setEpoch(Math.max(0, Number(e.target.value) || 0))}
-            />
-            <button type="button" className="btn" disabled={busy} onClick={loadDiversity}>
+            <label className="inline-label">
+              Epoch
+              <input
+                type="text"
+                inputMode="numeric"
+                className="input"
+                style={{ width: 110 }}
+                value={epochInput}
+                aria-invalid={epochInput !== "" && epoch == null}
+                onChange={(e) => setEpochInput(e.target.value)}
+                placeholder="e.g. 12"
+              />
+            </label>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || epoch == null || !indexerUrl.trim()}
+              onClick={loadDiversity}
+            >
               Load Epoch
             </button>
           </div>
         </div>
+        {!indexerUrl.trim() && <p className="muted small">Committee diversity needs an indexer URL (Settings).</p>}
+        {epochInput !== "" && epoch == null && (
+          <p className="small text-warn">Enter a whole, non-negative epoch number.</p>
+        )}
         {diversity && (
           <div className="meta-strip">
+            <span>Epoch <strong>{diversity.epoch}</strong> from {indexerUrl}</span>
             <span>Observations: <strong>{diversity.observations}</strong></span>
             <span>Hybrid/Classical: <strong>{diversity.hybrid_signers}/{diversity.classical_signers}</strong></span>
             <span>Families: {diversity.model_families.map((m) => `${m.model_family}(${m.votes})`).join(", ") || "none"}</span>

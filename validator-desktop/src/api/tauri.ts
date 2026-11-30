@@ -28,7 +28,21 @@ export type RuntimeStatus = {
   last_error: string | null;
 };
 
-export type R7AdmissionSummary = {
+export type AdmissionSource = "local_node" | "public_observer";
+
+export type SepoliaTx = {
+  hash: string;
+  status: string;
+  confirmed_block: number | null;
+};
+
+export type ApplicantSnapshot = {
+  key: {
+    chain_id: string | null;
+    node_id: string;
+    ed25519_pubkey: string;
+    wallet: string;
+  };
   stage: string;
   stage_reason: string;
   certified_member: boolean;
@@ -37,20 +51,69 @@ export type R7AdmissionSummary = {
   l1_approvals_required: number;
   transition_approvals_collected: number;
   transition_approvals_required: number;
-  l1_tx_status: string;
-  l1_tx_hash: string | null;
-  l1_confirmed_block: number | null;
+  l1_state: string;
+  sepolia_tx: SepoliaTx | null;
   voting_activation_height: number | null;
   first_finalized_vote_height: number | null;
-  missing_signer_setup: string[];
-  unavailable_reason: string | null;
+};
+
+export type ObservationOutcome =
+  | { kind: "applicant"; applicant: ApplicantSnapshot; other_matches: number }
+  | { kind: "no_application" }
+  | { kind: "identity_mismatch"; candidates: number }
+  | { kind: "ambiguous"; candidates: number }
+  | { kind: "unsupported"; http_status: number }
+  | { kind: "wrong_network"; reported_chain_id: string }
+  | { kind: "unavailable"; reason: string }
+  | { kind: "not_queried"; reason: string };
+
+export type AdmissionObservation = {
+  source: AdmissionSource;
+  endpoint: string;
+  observed_at_unix_ms: number;
+  chain_id: string | null;
+  tip_height: number | null;
+  finalized_height: number | null;
+  outcome: ObservationOutcome;
+};
+
+export type AdmissionState =
+  | "applicant"
+  | "no_application"
+  | "unsupported"
+  | "unavailable"
+  | "conflict";
+
+export type R7AdmissionView = {
+  target: {
+    chain_id: string;
+    node_id: string;
+    ed25519_pubkey: string | null;
+    wallet: string | null;
+  };
+  state: AdmissionState;
+  selected_source: AdmissionSource | null;
+  selected_observed_at_unix_ms: number | null;
+  selected: ApplicantSnapshot | null;
+  corroborating_tx: {
+    source: AdmissionSource;
+    observed_at_unix_ms: number;
+    tx: SepoliaTx;
+  } | null;
+  conflicts: string[];
+  notes: string[];
+  signer_setup: { is_validator: boolean; configured: boolean; issues: string[] } | null;
+  observations: AdmissionObservation[];
 };
 
 export type R7RuntimeStatus = {
   container_name: string;
   node_id: string;
   container_state: string;
+  label_pubkey: string | null;
   http_url: string | null;
+  observed_at_unix_ms: number;
+  health_error: string | null;
   health: {
     is_validator: boolean;
     chain_healthy: boolean;
@@ -65,7 +128,7 @@ export type R7RuntimeStatus = {
     evm_address: string;
     ed25519_pubkey: string;
   } | null;
-  admission: R7AdmissionSummary | null;
+  admission: R7AdmissionView | null;
 };
 
 export type ZoneCapabilitiesV1 =
@@ -197,18 +260,28 @@ export type CommitteeSummaryV1 = {
   classical_signers: number;
 };
 
-export type QuarantineQueueV1 = {
-  server_time_unix: number;
+export type QuarantineQueueEntry = {
+  canonical: string;
+  content_hash: string;
+  reason_code: string;
+  opened_height: number;
+  opened_at_unix: number;
+  expires_at_unix: number;
+  committee: CommitteeSummaryV1;
+};
+
+/** A quarantine queue with its source and clock provenance. */
+export type QuarantineQueueView = {
+  source: "indexer" | "node";
+  endpoint: string;
+  observed_at_unix_ms: number;
+  /** Server clock supplied with the queue; null means no authoritative clock. */
+  authoritative_time_unix: number | null;
+  clock_source: string | null;
+  tip_height: number | null;
   truncated: boolean;
-  entries: Array<{
-    canonical: string;
-    content_hash: string;
-    reason_code: string;
-    opened_height: number;
-    opened_at_unix: number;
-    expires_at_unix: number;
-    committee: CommitteeSummaryV1;
-  }>;
+  entries: QuarantineQueueEntry[];
+  warnings: string[];
 };
 
 export type CommitteeDiversityV1 = {
@@ -329,7 +402,7 @@ export const desktopApi = {
   fetchNodeOverview: (nodeUrl: string) =>
     invoke<NodeOverview>("fetch_node_overview", { nodeUrl }),
   fetchQuarantineQueue: (nodeUrl: string, indexerUrl?: string) =>
-    invoke<QuarantineQueueV1>("fetch_quarantine_queue", {
+    invoke<QuarantineQueueView>("fetch_quarantine_queue", {
       nodeUrl,
       indexerUrl,
     }),

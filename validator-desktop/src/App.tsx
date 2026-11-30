@@ -13,6 +13,8 @@ import { ZonesView } from "./views/ZonesView";
 import { AiConfigView } from "./views/AiConfigView";
 import { LogsStreamView } from "./views/LogsStreamView";
 import { EvidenceView } from "./views/EvidenceView";
+import { AdmissionCell } from "./components/AdmissionCell";
+import { formatAge } from "./model/admission.ts";
 
 type TabId = "zones" | "ai" | "logs" | "evidence" | "settings";
 
@@ -73,14 +75,18 @@ export function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [onboardingStatus, setOnboardingStatus] = useState<string | null>(null);
 
+  const [r7UpdatedAt, setR7UpdatedAt] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
   const refreshR7 = useCallback(async () => {
     if (!isTauriRuntime() || r7CheckInFlight.current) return;
     r7CheckInFlight.current = true;
     try {
       setR7Runtimes(await desktopApi.getR7RuntimeStatus());
+      setR7UpdatedAt(Date.now());
       setR7Error(null);
     } catch (error) {
-      setR7Runtimes(null);
+      // Keep the last good snapshot; its age and this error make it visibly stale.
       setR7Error(String(error));
     } finally {
       r7CheckInFlight.current = false;
@@ -93,6 +99,12 @@ export function App() {
     const timer = window.setInterval(refreshR7, 15000);
     return () => window.clearInterval(timer);
   }, [refreshR7]);
+
+  // Advance displayed ages without refetching.
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -138,8 +150,10 @@ export function App() {
   const inactiveR7 = r7Runtimes?.filter((node) => node.container_state !== "running") ?? [];
   const verifiedR7 = runningR7.filter((node) => node.health && node.http_url);
   let r7Label = "Checking…";
-  if (r7Error || !isTauriRuntime()) r7Label = "Status unavailable";
-  else if (r7Runtimes) r7Label = `${runningR7.length} running · ${inactiveR7.length} inactive`;
+  if (!isTauriRuntime()) r7Label = "Status unavailable";
+  else if (r7Runtimes) {
+    r7Label = `${runningR7.length} running · ${inactiveR7.length} inactive${r7Error ? " (stale)" : ""}`;
+  } else if (r7Error) r7Label = "Status unavailable";
 
   const selectNode = (url: string) => {
     setNodeUrl(url);
@@ -220,7 +234,12 @@ export function App() {
             <>
               <section className="card panel-stack">
                 <h2>Local R7 validators</h2>
-                {r7Error && <div className="alert alert-warn">{r7Error}</div>}
+                {r7Error && (
+                  <div className="alert alert-warn">
+                    Refresh failed: {r7Error}
+                    {r7UpdatedAt != null && ` · showing the snapshot from ${formatAge(nowMs - r7UpdatedAt)}`}
+                  </div>
+                )}
                 {onboardingStatus && <p role="status">{onboardingStatus}</p>}
                 {runningR7.length > 0 && (
                   <table className="table">
@@ -237,58 +256,25 @@ export function App() {
                     </thead>
                     <tbody>
                       {runningR7.map((node) => {
-                        const adm = node.admission;
-                        const txLabel = adm?.l1_tx_hash
-                          ? `${adm.l1_tx_status} (${adm.l1_tx_hash.slice(0, 10)}…${
-                              adm.l1_confirmed_block != null ? ` · #${adm.l1_confirmed_block}` : ""
-                            })`
-                          : (adm?.l1_tx_status ?? "—");
-                        const actLabel = adm
-                          ? [
-                              adm.voting_activation_height != null ? `Act #${adm.voting_activation_height}` : "Act pending",
-                              adm.first_finalized_vote_height != null ? `Vote #${adm.first_finalized_vote_height}` : "Vote pending",
-                            ].join(" · ")
-                          : "—";
-                        const approvalLabel = adm
-                          ? adm.l1_approvals_required > 0
-                            ? `L1 ${adm.l1_approvals_collected}/${adm.l1_approvals_required}` +
-                              (adm.transition_approvals_required > 0
-                                ? ` · R7 ${adm.transition_approvals_collected}/${adm.transition_approvals_required}`
-                                : "")
-                            : adm.unavailable_reason
-                              ? "Telemetry unavailable"
-                              : "Pending"
-                          : "—";
                         return (
                           <tr key={node.container_name}>
                             <td className="mono">{node.node_id}<div className="small muted">{node.http_url}</div></td>
-                            <td>{r7NodeLabel(node)}</td>
+                            <td>
+                              {r7NodeLabel(node)}
+                              {node.health_error && <div className="small text-warn">{node.health_error}</div>}
+                              <div className="small muted">checked {formatAge(nowMs - node.observed_at_unix_ms)}</div>
+                            </td>
                             <td>{node.health ? <>Tip <strong>#{node.health.tip_height}</strong><div className="small muted">
                               Finalized #{node.health.finalized_height} · {node.health.chain_healthy ? `${node.health.chain_lag_blocks} behind` : `Lagging by ${node.health.chain_lag_blocks}`}
                             </div></> : "—"}</td>
                             <td>{node.health?.peer_count ?? "—"}</td>
                             <td>{node.health?.sepolia_sync_state ?? "—"}</td>
                             <td>
-                              {(node.certified_identity || adm?.certified_member) && <div className="small">Certified voting member</div>}
-                              {adm ? (
-                                <div>
-                                  <strong>{adm.stage.replaceAll("_", " ")}</strong>
-                                  {adm.registration_conflict && <div className="small text-warn">Registration does not match the certified identity</div>}
-                                  <div className="small muted">{adm.stage_reason}</div>
-                                  <div className="small muted">{approvalLabel} · {txLabel}</div>
-                                  <div className="small muted">{actLabel}</div>
-                                  {adm.missing_signer_setup.length > 0 &&
-                                    (adm.stage === "active_voting" ? (
-                                      <div className="small muted">
-                                        Optional: configure CREG_VALIDATOR_ADMISSION_KEY to co-sign future applicants
-                                      </div>
-                                    ) : (
-                                      <div className="small text-warn">
-                                        Signer: {adm.missing_signer_setup.join("; ")}
-                                      </div>
-                                    ))}
-                                </div>
-                              ) : node.certified_identity ? null : "—"}
+                              <AdmissionCell
+                                view={node.admission}
+                                certifiedIdentity={Boolean(node.certified_identity)}
+                                nowMs={nowMs}
+                              />
                             </td>
                             <td>
                               {node.certified_identity && <details className="small">

@@ -20,6 +20,11 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 .muted { color: var(--muted); }
 .text-ok { color: var(--ok); }
 .text-warn { color: var(--warn); }
+.text-err { color: var(--err); }
+.compact-list { margin: 4px 0; padding-left: 18px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.table-wrap { overflow-x: auto; }
 
 .shell { display: grid; grid-template-columns: 230px 1fr; min-height: 100vh; }
 .sidebar { border-right: 1px solid var(--border); background: #090e1a; padding: 16px; display: flex; flex-direction: column; gap: 20px; }

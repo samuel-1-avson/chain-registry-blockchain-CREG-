@@ -12,10 +12,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
+use crate::admission::{fetch_admission_view, AdmissionTarget, R7AdmissionView};
 use crate::chain_client::{
-    fetch_r7_admission_status, fetch_r7_certified_identity, fetch_r7_health, R7AdmissionSummary,
-    R7CertifiedIdentity, R7NodeHealth,
+    fetch_r7_certified_identity, fetch_r7_health, R7CertifiedIdentity, R7NodeHealth,
 };
+use crate::http::now_unix_ms;
 use crate::zones::default_operator_key_file;
 
 const MAX_LOG_LINES: usize = 1_000;
@@ -69,13 +70,27 @@ pub struct R7RuntimeStatus {
     pub container_name: String,
     pub node_id: String,
     pub container_state: String,
+    /// Ed25519 key from the `dev.creg.validator` label, when the container has one.
+    pub label_pubkey: Option<String>,
     pub http_url: Option<String>,
+    /// Workstation time when this row's health was read.
+    pub observed_at_unix_ms: i64,
     pub health: Option<R7NodeHealth>,
+    pub health_error: Option<String>,
     pub certified_identity: Option<R7CertifiedIdentity>,
-    pub admission: Option<R7AdmissionSummary>,
+    pub admission: Option<R7AdmissionView>,
 }
 
-fn parse_r7_container(line: &str) -> Option<(&str, String, &str)> {
+/// One R7 container from the Docker inventory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct R7Container<'a> {
+    pub name: &'a str,
+    pub node_id: String,
+    pub state: &'a str,
+    pub label_pubkey: Option<String>,
+}
+
+fn parse_r7_container(line: &str) -> Option<R7Container<'_>> {
     let mut fields = line.split_whitespace();
     let name = fields.next()?;
     let state = fields.next()?;
@@ -87,19 +102,31 @@ fn parse_r7_container(line: &str) -> Option<(&str, String, &str)> {
             && chain_id == R7_CHAIN_ID
             && public_key.len() == 64
             && public_key.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| (name, node_id.to_owned(), state));
+        .then(|| R7Container {
+            name,
+            node_id: node_id.to_owned(),
+            state,
+            label_pubkey: Some(public_key.to_ascii_lowercase()),
+        });
     }
 
     let live_name = name.split_once("-before-").map_or(name, |(base, _)| base);
     if let Some(index) = live_name.strip_prefix("creg-phase-c-r7-v") {
-        return index
-            .parse::<u16>()
-            .ok()
-            .map(|index| (name, format!("validator-{index}"), state));
+        return index.parse::<u16>().ok().map(|index| R7Container {
+            name,
+            node_id: format!("validator-{index}"),
+            state,
+            label_pubkey: None,
+        });
     }
     let node_id = live_name.strip_prefix("creg-validator-")?;
     node_id.strip_prefix("ext-val-cli-")?.parse::<u16>().ok()?;
-    Some((name, node_id.to_owned(), state))
+    Some(R7Container {
+        name,
+        node_id: node_id.to_owned(),
+        state,
+        label_pubkey: None,
+    })
 }
 
 fn r7_loopback_port(output: &str) -> Option<u16> {
@@ -146,31 +173,80 @@ async fn r7_http_port(name: &str) -> Option<u16> {
     r7_loopback_port(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// The admission target for one validator, plus any disagreement between the
+/// container label and the node's certified identity.
+fn admission_target(
+    node_id: &str,
+    label_pubkey: Option<&str>,
+    certified: Option<&R7CertifiedIdentity>,
+) -> (AdmissionTarget, Vec<String>) {
+    let mut conflicts = Vec::new();
+    if let (Some(label), Some(cert)) = (label_pubkey, certified) {
+        if !label.eq_ignore_ascii_case(&cert.ed25519_pubkey) {
+            conflicts.push(
+                "the container label key differs from the node's certified identity key"
+                    .to_string(),
+            );
+        }
+    }
+    let target = AdmissionTarget {
+        chain_id: R7_CHAIN_ID.to_string(),
+        node_id: node_id.to_string(),
+        ed25519_pubkey: label_pubkey
+            .map(str::to_string)
+            .or_else(|| certified.map(|cert| cert.ed25519_pubkey.to_ascii_lowercase())),
+        wallet: certified.map(|cert| cert.evm_address.to_ascii_lowercase()),
+    };
+    (target, conflicts)
+}
+
 pub async fn get_r7_runtime_status() -> Result<Vec<R7RuntimeStatus>> {
     let stdout = r7_container_inventory().await?;
     let mut runtimes = join_all(stdout.lines().filter_map(parse_r7_container).map(
-        |(name, node_id, state)| async move {
+        |container| async move {
+            let R7Container {
+                name,
+                node_id,
+                state,
+                label_pubkey,
+            } = container;
             let mut local_port = None;
             let mut health = None;
+            let mut health_error = None;
             if state == "running" {
                 local_port = r7_http_port(name).await;
-                if let Some(port) = local_port {
-                    health = fetch_r7_health(port, &node_id, R7_CHAIN_ID).await.ok();
+                match local_port {
+                    Some(port) => match fetch_r7_health(port, &node_id, R7_CHAIN_ID).await {
+                        Ok(ok) => health = Some(ok),
+                        Err(err) => health_error = Some(format!("{err:#}")),
+                    },
+                    None => {
+                        health_error = Some("no loopback port is published for 8080/tcp".into())
+                    }
                 }
             }
-            let (admission, certified_identity) = match local_port.filter(|_| health.is_some()) {
-                Some(port) => tokio::join!(
-                    fetch_r7_admission_status(Some(port), &node_id),
-                    fetch_r7_certified_identity(port, &node_id),
-                ),
-                None => (None, None),
-            };
+            let observed_at_unix_ms = now_unix_ms();
+            let http_url = local_port.map(|port| format!("http://127.0.0.1:{port}"));
+            let (admission, certified_identity) =
+                match (local_port, health.is_some(), http_url.as_deref()) {
+                    (Some(port), true, Some(base)) => {
+                        let certified = fetch_r7_certified_identity(port, &node_id).await;
+                        let (target, conflicts) =
+                            admission_target(&node_id, label_pubkey.as_deref(), certified.as_ref());
+                        let view = fetch_admission_view(target, Some(base), conflicts).await;
+                        (Some(view), certified)
+                    }
+                    _ => (None, None),
+                };
             R7RuntimeStatus {
                 container_name: name.to_owned(),
                 node_id,
                 container_state: state.to_owned(),
-                http_url: local_port.map(|port| format!("http://127.0.0.1:{port}")),
+                label_pubkey,
+                http_url,
+                observed_at_unix_ms,
                 health,
+                health_error,
                 certified_identity,
                 admission,
             }
@@ -378,10 +454,10 @@ pub async fn open_validator_onboarding(container_name: Option<&str>) -> Result<(
         .stderr(Stdio::piped());
     if let Some(container_name) = container_name {
         let inventory = r7_container_inventory().await?;
-        let (name, node_id, _) = inventory
+        let R7Container { name, node_id, .. } = inventory
             .lines()
             .filter_map(parse_r7_container)
-            .find(|(name, _, state)| *name == container_name && *state == "running")
+            .find(|container| container.name == container_name && container.state == "running")
             .context("The selected R7 validator is no longer running")?;
         let port = r7_http_port(name)
             .await
@@ -571,8 +647,7 @@ pub async fn start_validator(
                 .or(env.compose_file)
                 .context("docker-compose.validator-v2.yml path not found")?;
             if cfg!(windows)
-                && std::fs::read_to_string(&compose)
-                    .is_ok_and(|raw| raw.contains("/dev/kvm"))
+                && std::fs::read_to_string(&compose).is_ok_and(|raw| raw.contains("/dev/kvm"))
             {
                 let msg = "The four-zone Docker Compose stack requires Linux KVM (/dev/kvm). Manage your testnet node in Local R7 validators.".to_string();
                 let mut mgr = state.inner.lock().await;
@@ -754,13 +829,33 @@ pub async fn get_runtime_logs(
 mod tests {
     use super::*;
 
+    fn container<'a>(
+        name: &'a str,
+        node_id: &str,
+        state: &'a str,
+        label_pubkey: Option<String>,
+    ) -> Option<R7Container<'a>> {
+        Some(R7Container {
+            name,
+            node_id: node_id.to_owned(),
+            state,
+            label_pubkey,
+        })
+    }
+
     #[test]
     fn r7_status_discovers_managed_and_manually_launched_r7_nodes() {
-        let public_key = "f".repeat(64);
+        let public_key = "F".repeat(64);
         let entry = format!("creg-validator-example running {R7_CHAIN_ID}/{public_key}");
+        // The label key is kept (normalized) so admission rows can be scoped to it.
         assert_eq!(
             parse_r7_container(&entry),
-            Some(("creg-validator-example", "example".to_owned(), "running"))
+            container(
+                "creg-validator-example",
+                "example",
+                "running",
+                Some("f".repeat(64))
+            )
         );
         assert!(
             parse_r7_container(&format!("creg-validator-example running old/{public_key}"))
@@ -768,15 +863,16 @@ mod tests {
         );
         assert_eq!(
             parse_r7_container("creg-phase-c-r7-v1 running"),
-            Some(("creg-phase-c-r7-v1", "validator-1".to_owned(), "running"))
+            container("creg-phase-c-r7-v1", "validator-1", "running", None)
         );
         assert_eq!(
             parse_r7_container("creg-validator-ext-val-cli-2 running"),
-            Some((
+            container(
                 "creg-validator-ext-val-cli-2",
-                "ext-val-cli-2".to_owned(),
-                "running"
-            ))
+                "ext-val-cli-2",
+                "running",
+                None
+            )
         );
         assert!(parse_r7_container("bench-v1 running").is_none());
         assert!(parse_r7_container("creg-validator-unlabeled running").is_none());
@@ -789,6 +885,61 @@ mod tests {
             Some(18084)
         );
         assert_eq!(r7_loopback_port("192.0.2.1:8080\n"), None);
+    }
+
+    #[test]
+    fn r7_inventory_lists_all_five_workstation_validators() {
+        // Shape of `docker container ls` on the audited workstation: two
+        // labeled enrollments, one legacy CLI node, and two fleet nodes.
+        // Unlabeled rows end with the empty label column.
+        let inventory = format!(
+            "creg-validator-ext-val-metamask-f4c0bdbb running {R7_CHAIN_ID}/8306578eb40500e18e78e901a72271b8ee254e4ff5c9e30b89a6e4c883722fcd\n\
+             creg-validator-ext-val-cli-2 running \n\
+             creg-validator-ext-val-7397213e390c833a5fc6 running {R7_CHAIN_ID}/7397213e390c833a5fc6ad7ecf26f0a244d4cba6b10207396495c3beab058a62\n\
+             creg-phase-c-r7-v2 running \n\
+             creg-phase-c-r7-v1 running \n\
+             creg-indexer running \n"
+        );
+        let nodes: Vec<String> = inventory
+            .lines()
+            .filter_map(parse_r7_container)
+            .map(|container| container.node_id)
+            .collect();
+        assert_eq!(
+            nodes,
+            vec![
+                "ext-val-metamask-f4c0bdbb",
+                "ext-val-cli-2",
+                "ext-val-7397213e390c833a5fc6",
+                "validator-2",
+                "validator-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn admission_target_prefers_label_key_and_flags_certified_mismatch() {
+        let certified = R7CertifiedIdentity {
+            node_id: "example".into(),
+            evm_address: "0xABCDEF0000000000000000000000000000000001".into(),
+            ed25519_pubkey: "B".repeat(64),
+        };
+        let label = "a".repeat(64);
+        let (target, conflicts) = admission_target("example", Some(&label), Some(&certified));
+        assert_eq!(target.ed25519_pubkey.as_deref(), Some(label.as_str()));
+        assert_eq!(
+            target.wallet.as_deref(),
+            Some("0xabcdef0000000000000000000000000000000001")
+        );
+        assert_eq!(conflicts.len(), 1);
+
+        let (target, conflicts) = admission_target("example", None, Some(&certified));
+        assert_eq!(target.ed25519_pubkey, Some("b".repeat(64)));
+        assert!(conflicts.is_empty());
+
+        let (target, conflicts) = admission_target("example", None, None);
+        assert!(target.ed25519_pubkey.is_none() && target.wallet.is_none());
+        assert!(conflicts.is_empty());
     }
 
     #[test]
