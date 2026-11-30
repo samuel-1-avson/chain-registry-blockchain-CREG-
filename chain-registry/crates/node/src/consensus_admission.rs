@@ -3215,10 +3215,27 @@ pub async fn build_admission_status_report(
             }
             .normalized()
         });
-        let registration_conflict = certified_identity
+        // A registration conflicts when the same identity is certified under a
+        // different wallet, or when the wallet is both registered and certified
+        // with a different identity (WP-3.1 / R-08).
+        let mut registration_conflict = certified_identity
             .as_ref()
             .zip(registered_identity.as_ref())
             .is_some_and(|(certified, registered)| certified != registered);
+        if !registration_conflict {
+            if let Some(registered) = registered_identity.as_ref() {
+                registration_conflict = certified_authority.as_ref().is_some_and(|authority| {
+                    authority.validators.iter().any(|validator| {
+                        common::validator_status_is_active(&validator.status)
+                            && (validator.id == registered.node_id
+                                || validator
+                                    .pubkey
+                                    .eq_ignore_ascii_case(&registered.ed25519_pubkey))
+                            && !validator.eth_address.eq_ignore_ascii_case(&key)
+                    })
+                });
+            }
+        }
         let Some(identity) = certified_identity.or(registered_identity) else {
             continue;
         };
@@ -3594,6 +3611,195 @@ mod tests {
             contribution_count: 0,
             pq_pubkey: None,
         }
+    }
+
+    fn admission_test_key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn admission_test_address(seed: u8) -> Address {
+        Address::from([seed; 20])
+    }
+
+    fn signed_admission_transition(
+        effective_from_height: u64,
+        previous: &common::ValidatorSet,
+        next: &common::ValidatorSet,
+        signing_keys: &[SigningKey],
+    ) -> common::AuthenticatedValidatorSetSnapshot {
+        let mut snapshot = common::AuthenticatedValidatorSetSnapshot {
+            schema_version: common::validator_snapshot::VALIDATOR_SNAPSHOT_SCHEMA_VERSION,
+            effective_from_height,
+            previous_block_hash: format!("{:064x}", effective_from_height.saturating_sub(1)),
+            previous_validator_set_hash: common::canonical_validator_set_hash(previous),
+            validators: next.clone(),
+            validator_set_hash: common::canonical_validator_set_hash(next),
+            transition_signatures: Vec::new(),
+        };
+        let message = common::validator_snapshot::validator_set_transition_message(&snapshot);
+        let quorum = (2 * previous.validators.len()) / 3 + 1;
+        for (validator, key) in previous.validators.iter().zip(signing_keys).take(quorum) {
+            snapshot
+                .transition_signatures
+                .push(common::ValidatorSetTransitionSignature {
+                    validator_id: validator.id.clone(),
+                    validator_pubkey: validator.pubkey.clone(),
+                    signature: hex::encode(key.sign(message.as_bytes()).to_bytes()),
+                    pq_signature: None,
+                });
+        }
+        snapshot
+    }
+
+    async fn admission_report_state(
+        registrations: Vec<(String, common::ValidatorIdentity)>,
+        previous: common::ValidatorSet,
+        next: common::ValidatorSet,
+        signing_keys: &[SigningKey],
+    ) -> anyhow::Result<(crate::state::SharedState, tempfile::TempDir)> {
+        let tempdir = tempfile::tempdir()?;
+        let data_dir = tempdir.path().to_path_buf();
+        let chain = crate::chain_store::ChainStore::open(&data_dir)?;
+        crate::validator_set_history::record_authenticated(
+            &data_dir,
+            signed_admission_transition(1, &previous, &next, signing_keys),
+            &previous,
+            None,
+        )
+        .map_err(|error| anyhow::anyhow!("record transition: {error:?}"))?;
+        let mut validator_registrations = HashMap::new();
+        for (wallet, identity) in registrations {
+            validator_registrations.insert(
+                wallet,
+                crate::state::ValidatorRegistrationStatus {
+                    alias: identity.node_id.clone(),
+                    identity,
+                    ..Default::default()
+                },
+            );
+        }
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(crate::state::NodeState {
+            chain,
+            pending_pool: crate::pending_pool::PendingPool::new(),
+            publisher_index: crate::publisher_index::PublisherIndex::new(),
+            validator_set_bootstrap: previous.clone(),
+            validator_set_snapshot: std::sync::Arc::new(crate::state::ArcSwap::from_pointee(
+                previous.clone(),
+            )),
+            validator_set: previous,
+            package_rounds: HashMap::new(),
+            package_committees: HashMap::new(),
+            config: crate::config::NodeConfig {
+                data_dir,
+                node_id: "local-node".into(),
+                chain_id: "creg-admission-test".into(),
+                ..Default::default()
+            },
+            p2p_status: crate::P2PStatus::default(),
+            bridge_status: crate::BridgeStatus::default(),
+            vrf_proofs: HashMap::new(),
+            decryption_shares: HashMap::new(),
+            validator_registrations,
+            validator_set_sync: crate::state::ValidatorSetSyncStatus::default(),
+            view_change_certs: HashMap::new(),
+            reorgs: Vec::new(),
+            pbft_engine: crate::state::PbftEngine::new(),
+            forced_inclusion_tracker: crate::state::ForcedInclusionTracker::new(),
+            sync_lag_blocks: 0,
+            sync_max_peer_tip: 0,
+            reward_emissions_succeeded: 0,
+            reward_emissions_failed: 0,
+            reward_emissions_skipped: 0,
+            treasury_balance: 0,
+            pending_rewards_estimate: 0,
+            total_rewards_distributed: 0,
+            rewards_pool_balance: 0,
+            last_incentives_refresh: None,
+            publisher_stake_cache: HashMap::new(),
+            equivocation: crate::equivocation_monitor::EquivocationMonitor::disabled(),
+        }));
+        Ok((state, tempdir))
+    }
+
+    #[tokio::test]
+    async fn a_registration_certified_under_another_wallet_reports_a_conflict() {
+        let previous_key = admission_test_key(1);
+        let previous =
+            common::ValidatorSet::new(vec![member("v0", &previous_key, admission_test_address(1))]);
+        let certified_key = admission_test_key(2);
+        let certified = member("node-n", &certified_key, admission_test_address(2));
+        let next = common::ValidatorSet::new(vec![certified.clone()]);
+        // Wallet A registers the certified node id and Ed25519 key.
+        let wallet_a = format!("0x{:040x}", admission_test_address(9));
+        let registered = common::ValidatorIdentity {
+            node_id: certified.id.clone(),
+            ed25519_pubkey: certified.pubkey.clone(),
+            evm_address: wallet_a.clone(),
+        };
+        let wallet_b = certified.eth_address.to_ascii_lowercase();
+        let (state, _tempdir) = admission_report_state(
+            vec![(wallet_a.clone(), registered)],
+            previous,
+            next,
+            &[previous_key],
+        )
+        .await
+        .expect("fixture");
+        let store = AttestationStore::new();
+        let report = build_admission_status_report(&state, &store, None, None).await;
+
+        let record_a = report
+            .applicants
+            .iter()
+            .find(|view| view.applicant == wallet_a)
+            .expect("record for wallet A");
+        let record_b = report
+            .applicants
+            .iter()
+            .find(|view| view.applicant == wallet_b)
+            .expect("record for wallet B");
+        assert!(record_b.certified_member);
+        assert!(
+            matches!(
+                record_b.stage.as_str(),
+                "active_voting" | "activated_awaiting_first_vote"
+            ),
+            "unexpected certified stage: {}",
+            record_b.stage
+        );
+        assert!(!record_b.registration_conflict);
+        assert!(record_a.registration_conflict);
+        assert!(!record_a.certified_member);
+    }
+
+    #[tokio::test]
+    async fn a_certified_validator_without_registration_is_reported_as_certified() {
+        let previous_key = admission_test_key(1);
+        let previous =
+            common::ValidatorSet::new(vec![member("v0", &previous_key, admission_test_address(1))]);
+        let certified_key = admission_test_key(2);
+        let certified = member("node-n", &certified_key, admission_test_address(2));
+        let next = common::ValidatorSet::new(vec![certified.clone()]);
+        let wallet_b = certified.eth_address.to_ascii_lowercase();
+        let (state, _tempdir) = admission_report_state(Vec::new(), previous, next, &[previous_key])
+            .await
+            .expect("fixture");
+        let store = AttestationStore::new();
+        let report = build_admission_status_report(&state, &store, None, None).await;
+
+        assert_eq!(report.applicants.len(), 1);
+        let record = &report.applicants[0];
+        assert_eq!(record.applicant, wallet_b);
+        assert!(record.certified_member);
+        assert!(!record.registration_conflict);
+        assert!(
+            matches!(
+                record.stage.as_str(),
+                "active_voting" | "activated_awaiting_first_vote"
+            ),
+            "unexpected certified stage: {}",
+            record.stage
+        );
     }
 
     #[test]
