@@ -1,0 +1,48 @@
+name: Hub Web CI
+
+# Ported from the dormant chain-registry/.github/workflows/ci.yml `hub-web`
+# job: GitHub never executes workflows outside the repository-root
+# .github/workflows/, so that copy never ran.
+
+on:
+  pull_request:
+    paths:
+      - "chain-registry/hub-web/**"
+      - ".github/workflows/hub-web-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "chain-registry/hub-web/**"
+      - ".github/workflows/hub-web-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hub-web:
+    name: Hub web (build)
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: chain-registry/hub-web
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: chain-registry/hub-web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps --install-strategy=nested --no-fund --no-audit
+
+      - name: Typecheck
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
