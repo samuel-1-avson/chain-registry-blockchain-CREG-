@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import {
   desktopApi,
   type DesktopDoctorReport,
@@ -6,25 +7,35 @@ import {
   type RuntimeStatus,
   type ZoneCapabilitiesV1,
 } from "../api/tauri";
+import {
+  LatestOnly,
+  draftMatches,
+  phaseLabel,
+  phaseTone,
+  runtimeActions,
+  statusForTarget,
+  type SelectedTarget,
+  type TargetDraft,
+} from "../model/runtimeTarget.ts";
+import { formatAge } from "../model/admission.ts";
 
 type Props = {
   env: EnvironmentInfo | null;
-  mode: RuntimeMode;
+  draft: TargetDraft;
   setMode: (mode: RuntimeMode) => void;
-  composeFile: string;
-  supervisorBinary: string;
-  operatorKeyFile: string;
-  aiConfigPath: string;
+  selected: SelectedTarget | null;
+  setSelected: (s: SelectedTarget | null) => void;
   runtimeStatus: RuntimeStatus | null;
-  setRuntimeStatus: (s: RuntimeStatus) => void;
+  setRuntimeStatus: (s: RuntimeStatus | null) => void;
+  aiConfigPath: string;
   doctor: DesktopDoctorReport | null;
   setDoctor: (d: DesktopDoctorReport) => void;
   busy: string | null;
   setBusy: (b: string | null) => void;
-  errorMsg: string | null;
-  setErrorMsg: (e: string | null) => void;
   hasActiveR7Node?: boolean;
 };
+
+const STATUS_POLL_MS = 10_000;
 
 function renderCapabilities(caps: ZoneCapabilitiesV1) {
   switch (caps.kind) {
@@ -76,6 +87,12 @@ function renderCapabilities(caps: ZoneCapabilitiesV1) {
           <dd>${caps.spent_today_usd.toFixed(2)} / ${caps.daily_budget_usd.toFixed(2)}</dd>
           <dt>Sandbox IPC / IPFS</dt>
           <dd>{caps.sandbox_ipc_configured ? "ok" : "off"} / {caps.ipfs_configured ? "ok" : "off"}</dd>
+          {caps.config_sha256 && (
+            <>
+              <dt>Loaded config</dt>
+              <dd className="mono">{caps.config_sha256.slice(0, 12)}…</dd>
+            </>
+          )}
         </dl>
       );
   }
@@ -84,67 +101,87 @@ function renderCapabilities(caps: ZoneCapabilitiesV1) {
 export function ZonesView(props: Props) {
   const {
     env,
-    mode,
+    draft,
     setMode,
-    composeFile,
-    supervisorBinary,
-    operatorKeyFile,
-    aiConfigPath,
+    selected,
+    setSelected,
     runtimeStatus,
     setRuntimeStatus,
+    aiConfigPath,
     doctor,
     setDoctor,
     busy,
     setBusy,
-    errorMsg,
-    setErrorMsg,
     hasActiveR7Node,
   } = props;
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [confirmTeardown, setConfirmTeardown] = useState(false);
+  const poller = useRef(new LatestOnly());
 
-  const isCollapsedForR7 = Boolean(hasActiveR7Node) && !runtimeStatus?.running;
-  const lastError =
-    runtimeStatus?.last_error && errorMsg !== runtimeStatus.last_error
-      ? runtimeStatus.last_error
-      : null;
+  const targetCurrent = draftMatches(selected, draft);
+  const target = targetCurrent ? selected!.target : null;
+  const status = target ? statusForTarget(selected, runtimeStatus) : null;
+  const actions = target ? runtimeActions(target, status, Boolean(busy)) : null;
+  const isCollapsedForR7 = Boolean(hasActiveR7Node) && !(status && status.phase !== "stopped");
 
-  const refreshRuntime = async () => {
-    setErrorMsg(null);
-    setBusy("Checking runtime status...");
+  const refreshStatus = async (targetId: string) => {
+    const token = poller.current.begin(targetId);
+    if (token == null) return;
     try {
-      const s = await desktopApi.getRuntimeStatus(mode, composeFile || undefined);
-      setRuntimeStatus(s);
+      const s = await desktopApi.getRuntimeStatus(targetId);
+      if (poller.current.finish(token)) setRuntimeStatus(s);
     } catch (err) {
-      setErrorMsg(String(err));
-    } finally {
-      setBusy(null);
+      if (poller.current.finish(token)) setErrorMsg(String(err));
     }
   };
 
-  const handleStart = async () => {
+  // Poll the selected target only; responses for other targets are dropped.
+  useEffect(() => {
+    if (!target) return;
+    void refreshStatus(target.id);
+    const timer = window.setInterval(() => void refreshStatus(target.id), STATUS_POLL_MS);
+    return () => {
+      window.clearInterval(timer);
+      poller.current.reset();
+    };
+  }, [target?.id]);
+
+  const selectTarget = async () => {
     setErrorMsg(null);
-    setBusy("Starting configured runtime...");
+    setConfirmTeardown(false);
+    setBusy("Resolving runtime target…");
     try {
-      const s = await desktopApi.startValidator({
-        mode,
-        composeFile: composeFile || undefined,
-        supervisorBinary: supervisorBinary || undefined,
+      const resolved = await desktopApi.resolveRuntimeTarget({
+        mode: draft.mode,
+        composeFile: draft.composeFile || undefined,
+        supervisorBinary: draft.supervisorBinary || undefined,
+        operatorKeyFile: draft.operatorKeyFile || undefined,
       });
-      setRuntimeStatus(s);
+      setRuntimeStatus(null);
+      setSelected({ target: resolved, from: { ...draft } });
     } catch (err) {
+      setSelected(null);
       setErrorMsg(String(err));
     } finally {
       setBusy(null);
     }
   };
 
-  const handleStop = async () => {
+  const runAction = async (
+    label: string,
+    action: (targetId: string) => Promise<RuntimeStatus>,
+  ) => {
+    if (!target) return;
     setErrorMsg(null);
-    setBusy("Stopping the four-zone runtime…");
+    setConfirmTeardown(false);
+    setBusy(label);
+    const targetId = target.id;
     try {
-      const s = await desktopApi.stopValidator(mode, composeFile || undefined);
-      setRuntimeStatus(s);
+      const s = await action(targetId);
+      if (s.target_id === targetId) setRuntimeStatus(s);
     } catch (err) {
       setErrorMsg(String(err));
+      void refreshStatus(targetId);
     } finally {
       setBusy(null);
     }
@@ -155,7 +192,7 @@ export function ZonesView(props: Props) {
     setBusy("Probing 4 validator zones over zone-ipc...");
     try {
       const report = await desktopApi.runValidatorDoctor(
-        operatorKeyFile || undefined,
+        draft.operatorKeyFile || undefined,
         aiConfigPath || undefined,
       );
       setDoctor(report);
@@ -166,82 +203,184 @@ export function ZonesView(props: Props) {
     }
   };
 
+  const spec = target?.spec;
   const panels = (
     <div className="panel-stack">
-      <section className="card">
+      <section className="card" aria-labelledby="runtime-heading">
         <div className="card-header">
           <div>
-            <h2>Advanced four-zone runtime</h2>
-            <p className="muted">
-              Manage a configured development stack or native supervisor.
-            </p>
+            <h2 id="runtime-heading">Advanced four-zone runtime</h2>
+            <p className="muted">Select a target first. Status, logs and actions apply only to that target.</p>
           </div>
-          <span className={`pill ${runtimeStatus?.running ? "pill-ok" : hasActiveR7Node ? "" : "pill-warn"}`}>
-            {runtimeStatus?.running ? "RUNNING" : hasActiveR7Node ? "NOT USED FOR R7" : "STOPPED"}
-          </span>
+          {status ? (
+            <span className={`pill pill-${phaseTone(status)}`} role="status">{phaseLabel(status)}</span>
+          ) : (
+            <span className="pill">{target ? "CHECKING" : "NO TARGET"}</span>
+          )}
         </div>
 
         <div className="toolbar">
           <label className="inline-label">
-            Mode
-            <select
-              value={mode}
-              onChange={(e) => setMode(e.target.value as RuntimeMode)}
-            >
-              <option value="docker_compose">Docker Compose (validator-v2)</option>
-              <option value="local_supervisor">Local Native Supervisor</option>
+            Backend
+            <select value={draft.mode} onChange={(e) => setMode(e.target.value as RuntimeMode)}>
+              <option value="docker_compose">Docker Compose project</option>
+              <option value="local_supervisor">Native creg-node-supervisor</option>
             </select>
           </label>
-          <button type="button" className="btn btn-primary" disabled={Boolean(busy)} onClick={handleStart}>
-            Start runtime
-          </button>
-          <button type="button" className="btn btn-danger" disabled={Boolean(busy)} onClick={handleStop}>
-            Stop runtime
-          </button>
-          <button type="button" className="btn" disabled={Boolean(busy)} onClick={refreshRuntime}>
-            Refresh Status
+          <code className="mono small">
+            {draft.mode === "docker_compose"
+              ? draft.composeFile || "no Compose file (Settings)"
+              : draft.supervisorBinary || "no supervisor binary (Settings)"}
+          </code>
+          <button type="button" className="btn" disabled={Boolean(busy)} onClick={selectTarget}>
+            {target ? "Re-check target" : "Select target"}
           </button>
         </div>
 
-        {errorMsg && <div className="alert alert-err">{errorMsg}</div>}
-        {lastError && <div className="alert alert-warn">{lastError}</div>}
+        {selected && !targetCurrent && (
+          <div className="alert alert-warn">
+            The backend or path changed since <strong>{selected.target.label}</strong> was selected. Select the target again before using status, logs or actions.
+          </div>
+        )}
+        {errorMsg && <div className="alert alert-err" role="alert">{errorMsg}</div>}
 
-        <div className="meta-strip">
-          <span>Docker CLI: <strong>{env?.docker_available ? "available" : "not detected"}</strong></span>
-          <span>Supervisor bin: <code className="mono">{supervisorBinary || env?.supervisor_binary || "none"}</code></span>
-          {runtimeStatus?.pid != null && <span>PID: <strong>{runtimeStatus.pid}</strong></span>}
-        </div>
+        {target && spec && (
+          <>
+            <dl className="kv-list">
+              <dt>Target</dt>
+              <dd className="mono">{target.id}</dd>
+              {spec.kind === "compose_project" ? (
+                <>
+                  <dt>Docker context</dt>
+                  <dd className="mono">{spec.docker_context}</dd>
+                  <dt>Project</dt>
+                  <dd className="mono">{spec.project}</dd>
+                  <dt>Compose file</dt>
+                  <dd className="mono">{spec.compose_file}</dd>
+                  <dt>Expected services</dt>
+                  <dd className="mono">{spec.services.join(", ")}</dd>
+                </>
+              ) : (
+                <>
+                  <dt>Binary</dt>
+                  <dd className="mono">{spec.binary}</dd>
+                  <dt>Operator key bundle</dt>
+                  <dd className="mono">{spec.operator_key_file}</dd>
+                  <dt>Status file</dt>
+                  <dd className="mono">{spec.status_file}</dd>
+                </>
+              )}
+            </dl>
+            {target.start_blockers.map((b, i) => (
+              <div key={i} className="alert alert-warn">{b}</div>
+            ))}
 
-        {runtimeStatus && runtimeStatus.containers.length > 0 && (
-          <table className="table">
-            <thead>
-              <tr>
-                <th>Container / Service</th>
-                <th>State</th>
-                <th>Details</th>
-              </tr>
-            </thead>
-            <tbody>
-              {runtimeStatus.containers.map((c) => (
-                <tr key={c.name}>
-                  <td className="mono">{c.name}</td>
-                  <td>
-                    <span className={`pill ${c.state === "running" ? "pill-ok" : "pill-warn"}`}>
-                      {c.state}
-                    </span>
-                  </td>
-                  <td className="muted">{c.status}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+            <div className="toolbar">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!actions?.canStart}
+                onClick={() => void runAction("Starting runtime…", desktopApi.startRuntime)}
+              >
+                Start
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!actions?.canStop}
+                title="Stops services and keeps containers, networks and volumes"
+                onClick={() => void runAction("Stopping runtime…", desktopApi.stopRuntime)}
+              >
+                Stop
+              </button>
+              {spec.kind === "compose_project" && (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={!actions?.canTeardown}
+                  onClick={() => setConfirmTeardown(true)}
+                >
+                  Tear down…
+                </button>
+              )}
+              <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void refreshStatus(target.id)}>
+                Refresh status
+              </button>
+            </div>
+            {actions?.reason && <p className="small muted">{actions.reason}</p>}
+
+            {confirmTeardown && spec.kind === "compose_project" && (
+              <div className="alert alert-err" role="alertdialog" aria-labelledby="teardown-title">
+                <strong id="teardown-title">Tear down Compose project “{spec.project}”?</strong>
+                <p>
+                  Runs <code>docker compose down</code> on context <code>{spec.docker_context}</code> with{" "}
+                  <code>{spec.compose_file}</code>. It removes the containers and networks of{" "}
+                  {spec.services.join(", ")}. Named volumes are kept.
+                </p>
+                <div className="toolbar">
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() =>
+                      void runAction("Tearing down project…", (id) => desktopApi.teardownRuntime(id, spec.project))
+                    }
+                  >
+                    Tear down {spec.project}
+                  </button>
+                  <button type="button" className="btn" onClick={() => setConfirmTeardown(false)}>Cancel</button>
+                </div>
+              </div>
+            )}
+
+            {status && (
+              <>
+                <div className="meta-strip small">
+                  <span>Owner: <strong>{status.ownership}</strong></span>
+                  {status.pid != null && <span>PID <strong>{status.pid}</strong></span>}
+                  {status.operation && <span className="pill pill-warn">{status.operation.kind} in progress</span>}
+                  <span>Checked {formatAge(Date.now() - status.observed_at_unix_ms)}</span>
+                  <span>Docker CLI: {env?.docker_available ? "available" : "not detected"}</span>
+                </div>
+                {status.last_error && <div className="alert alert-warn">{status.last_error}</div>}
+                {status.notes.map((n, i) => <p key={i} className="small muted">{n}</p>)}
+                {status.services.length > 0 && (
+                  <div className="table-wrap">
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>Service / zone</th>
+                          <th>State</th>
+                          <th>Ready</th>
+                          <th>Details</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {status.services.map((s) => (
+                          <tr key={s.name}>
+                            <td className="mono">{s.name}{!s.expected && <span className="small muted"> (not in project)</span>}</td>
+                            <td>
+                              <span className={`pill ${s.ready ? "pill-ok" : "pill-warn"}`}>
+                                {s.state}{s.health ? ` · ${s.health}` : ""}
+                              </span>
+                            </td>
+                            <td>{s.ready ? "yes" : "no"}</td>
+                            <td className="muted">{s.detail}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            )}
+          </>
         )}
       </section>
 
-      <section className="card">
+      <section className="card" aria-labelledby="doctor-heading">
         <div className="card-header">
           <div>
-            <h2>Four-Zone Health (`creg validator doctor`)</h2>
+            <h2 id="doctor-heading">Four-Zone Health (`creg validator doctor`)</h2>
             <p className="muted">
               Authenticated per-link HKDF IPC diagnostics over <code>ZoneId::Operator</code>. Signing keys stay isolated inside Zone 2.
             </p>
@@ -253,6 +392,15 @@ export function ZonesView(props: Props) {
 
         {doctor ? (
           <>
+            <div className="meta-strip">
+              <span className={`pill ${doctor.ok ? "pill-ok" : "pill-err"}`}>{doctor.ok ? "ALL CHECKS PASS" : "CHECKS FAILED"}</span>
+              <span className="small muted">Key bundle <code className="mono">{doctor.operator_key_file}</code></span>
+            </div>
+            {doctor.errors.length > 0 && (
+              <div className="alert alert-err">
+                {doctor.errors.map((e, i) => <div key={i}>{e}</div>)}
+              </div>
+            )}
             <div className="zone-grid">
               {doctor.zones.map((z) => (
                 <article key={z.zone} className="zone-card">
@@ -279,7 +427,7 @@ export function ZonesView(props: Props) {
         ) : (
           <p className="muted">
             Click <strong>Run 4-Zone Doctor</strong> to probe Gateway, Consensus, Sandbox, and Agent Runner via{" "}
-            <code className="mono">{operatorKeyFile || env?.default_operator_key_file || "operator-ipc-keys.json"}</code>.
+            <code className="mono">{draft.operatorKeyFile || env?.default_operator_key_file || "operator-ipc-keys.json"}</code>.
           </p>
         )}
       </section>
@@ -290,7 +438,7 @@ export function ZonesView(props: Props) {
     return (
       <details className="card">
         <summary className="muted" style={{ cursor: "pointer", fontWeight: 600 }}>
-          Advanced four-zone development stack (Linux KVM — not needed for your running R7 validator)
+          Advanced four-zone development stack (not needed for your running R7 validators)
         </summary>
         {panels}
       </details>

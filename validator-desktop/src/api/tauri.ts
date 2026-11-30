@@ -13,22 +13,90 @@ export type EnvironmentInfo = {
   default_ai_config_path: string;
 };
 
-export type RuntimeContainerStatus = {
+export type TargetSpec =
+  | {
+      kind: "compose_project";
+      compose_file: string;
+      project: string;
+      docker_context: string;
+      services: string[];
+    }
+  | {
+      kind: "native_supervisor";
+      binary: string;
+      working_dir: string | null;
+      operator_key_file: string;
+      status_file: string;
+    };
+
+/** A resolved runtime with an immutable ID; every operation names this ID. */
+export type RuntimeTarget = {
+  id: string;
+  mode: RuntimeMode;
+  label: string;
+  spec: TargetSpec;
+  start_blockers: string[];
+  resolved_at_unix_ms: number;
+};
+
+export type RuntimePhase =
+  | "stopped"
+  | "starting"
+  | "partial"
+  | "running"
+  | "stopping"
+  | "exited"
+  | "unknown";
+
+export type ServiceStatus = {
   name: string;
   state: string;
-  status: string;
+  health: string | null;
+  detail: string;
+  ready: boolean;
+  expected: boolean;
 };
 
 export type RuntimeStatus = {
+  target_id: string;
   mode: RuntimeMode;
-  running: boolean;
+  phase: RuntimePhase;
+  ownership: "docker" | "console" | "supervisor" | "none";
+  expected_services: number;
+  ready_services: number;
+  services: ServiceStatus[];
   pid: number | null;
-  started_at_unix: number | null;
-  containers: RuntimeContainerStatus[];
+  started_at_unix_ms: number | null;
+  observed_at_unix_ms: number;
+  operation: { id: number; kind: string; started_at_unix_ms: number } | null;
   last_error: string | null;
+  notes: string[];
 };
 
-export type R7AdmissionSummary = {
+export type LogSnapshot = {
+  target_id: string;
+  source: string;
+  lines: string[];
+  truncated: boolean;
+  observed_at_unix_ms: number;
+  instance_started_at_unix_ms: number | null;
+};
+
+export type AdmissionSource = "local_node" | "public_observer";
+
+export type SepoliaTx = {
+  hash: string;
+  status: string;
+  confirmed_block: number | null;
+};
+
+export type ApplicantSnapshot = {
+  key: {
+    chain_id: string | null;
+    node_id: string;
+    ed25519_pubkey: string;
+    wallet: string;
+  };
   stage: string;
   stage_reason: string;
   certified_member: boolean;
@@ -37,20 +105,75 @@ export type R7AdmissionSummary = {
   l1_approvals_required: number;
   transition_approvals_collected: number;
   transition_approvals_required: number;
-  l1_tx_status: string;
-  l1_tx_hash: string | null;
-  l1_confirmed_block: number | null;
+  l1_state: string;
+  sepolia_tx: SepoliaTx | null;
   voting_activation_height: number | null;
   first_finalized_vote_height: number | null;
-  missing_signer_setup: string[];
-  unavailable_reason: string | null;
+};
+
+export type ObservationOutcome =
+  | {
+      kind: "applicant";
+      applicant: ApplicantSnapshot;
+      other_matches: number;
+      /** The record carries the validator's key but not its known wallet. */
+      wallet_mismatch: { expected: string; registered: string } | null;
+    }
+  | { kind: "no_application" }
+  | { kind: "identity_mismatch"; candidates: number }
+  | { kind: "ambiguous"; candidates: number }
+  | { kind: "unsupported"; http_status: number }
+  | { kind: "wrong_network"; reported_chain_id: string }
+  | { kind: "unavailable"; reason: string }
+  | { kind: "not_queried"; reason: string };
+
+export type AdmissionObservation = {
+  source: AdmissionSource;
+  endpoint: string;
+  observed_at_unix_ms: number;
+  chain_id: string | null;
+  tip_height: number | null;
+  finalized_height: number | null;
+  outcome: ObservationOutcome;
+};
+
+export type AdmissionState =
+  | "applicant"
+  | "no_application"
+  | "unsupported"
+  | "unavailable"
+  | "conflict";
+
+export type R7AdmissionView = {
+  target: {
+    chain_id: string;
+    node_id: string;
+    ed25519_pubkey: string | null;
+    wallet: string | null;
+  };
+  state: AdmissionState;
+  selected_source: AdmissionSource | null;
+  selected_observed_at_unix_ms: number | null;
+  selected: ApplicantSnapshot | null;
+  corroborating_tx: {
+    source: AdmissionSource;
+    observed_at_unix_ms: number;
+    tx: SepoliaTx;
+  } | null;
+  conflicts: string[];
+  notes: string[];
+  signer_setup: { is_validator: boolean; configured: boolean; issues: string[] } | null;
+  observations: AdmissionObservation[];
 };
 
 export type R7RuntimeStatus = {
   container_name: string;
   node_id: string;
   container_state: string;
+  label_pubkey: string | null;
   http_url: string | null;
+  observed_at_unix_ms: number;
+  health_error: string | null;
   health: {
     is_validator: boolean;
     chain_healthy: boolean;
@@ -60,12 +183,43 @@ export type R7RuntimeStatus = {
     peer_count: number;
     sepolia_sync_state: string;
   } | null;
-  certified_identity: {
-    node_id: string;
-    evm_address: string;
-    ed25519_pubkey: string;
-  } | null;
-  admission: R7AdmissionSummary | null;
+};
+
+export type R7CertifiedIdentity = {
+  node_id: string;
+  evm_address: string;
+  ed25519_pubkey: string;
+};
+
+/** Admission for one running validator, fetched on its own cadence. */
+export type R7AdmissionRow = {
+  container_name: string;
+  node_id: string;
+  certified_identity: R7CertifiedIdentity | null;
+  admission: R7AdmissionView | null;
+  error: string | null;
+  observed_at_unix_ms: number;
+};
+
+export type SseState = "idle" | "connecting" | "connected" | "live" | "retrying" | "failed";
+
+export type SseStatus = {
+  state: SseState;
+  endpoint: string | null;
+  generation: number;
+  attempt: number;
+  retry_in_ms: number | null;
+  message: string | null;
+  last_event_id: string | null;
+  events_received: number;
+  duplicates_dropped: number;
+};
+
+export type SseEventPayload = {
+  endpoint: string;
+  generation: number;
+  key: string;
+  envelope: SseEnvelopeV2;
 };
 
 export type ZoneCapabilitiesV1 =
@@ -106,6 +260,9 @@ export type ZoneCapabilitiesV1 =
       spent_today_usd: number;
       ipfs_configured: boolean;
       sandbox_ipc_configured: boolean;
+      /** SHA-256 of the validator-ai.toml bytes the running agent loaded. */
+      config_sha256?: string | null;
+      config_path?: string | null;
     };
 
 export type ZoneCapabilityReportV1 = {
@@ -148,6 +305,23 @@ export type AiConfigCheckReportV1 = {
   providers: AiProviderCheckV1[];
   errors: string[];
   warnings: string[];
+};
+
+/** An AI config file with the revision a later save must match. */
+export type AiConfigDocument = {
+  path: string;
+  exists: boolean;
+  text: string | null;
+  revision: string | null;
+  size_bytes: number | null;
+  modified_unix_ms: number | null;
+  report: AiConfigCheckReportV1 | null;
+};
+
+export type AgentConfigRevision = {
+  config_sha256: string | null;
+  config_path: string | null;
+  reported: boolean;
 };
 
 export type DesktopDoctorReport = {
@@ -197,18 +371,28 @@ export type CommitteeSummaryV1 = {
   classical_signers: number;
 };
 
-export type QuarantineQueueV1 = {
-  server_time_unix: number;
+export type QuarantineQueueEntry = {
+  canonical: string;
+  content_hash: string;
+  reason_code: string;
+  opened_height: number;
+  opened_at_unix: number;
+  expires_at_unix: number;
+  committee: CommitteeSummaryV1;
+};
+
+/** A quarantine queue with its source and clock provenance. */
+export type QuarantineQueueView = {
+  source: "indexer" | "node";
+  endpoint: string;
+  observed_at_unix_ms: number;
+  /** Server clock supplied with the queue; null means no authoritative clock. */
+  authoritative_time_unix: number | null;
+  clock_source: string | null;
+  tip_height: number | null;
   truncated: boolean;
-  entries: Array<{
-    canonical: string;
-    content_hash: string;
-    reason_code: string;
-    opened_height: number;
-    opened_at_unix: number;
-    expires_at_unix: number;
-    committee: CommitteeSummaryV1;
-  }>;
+  entries: QuarantineQueueEntry[];
+  warnings: string[];
 };
 
 export type CommitteeDiversityV1 = {
@@ -289,27 +473,52 @@ export type SseEnvelopeV2 = {
   data: unknown;
 };
 
+export type BuildInfo = {
+  app_version: string;
+  release_version: string | null;
+  git_revision: string;
+  git_dirty: string;
+  rustc_version: string;
+  target: string;
+  profile: string;
+  executable: string | null;
+  cli: {
+    path: string | null;
+    version: string | null;
+    bundled: boolean;
+    matches_app: boolean | null;
+    error: string | null;
+  };
+};
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
 export const desktopApi = {
   detectEnvironment: () => invoke<EnvironmentInfo>("detect_environment"),
+  getBuildInfo: () => invoke<BuildInfo>("get_build_info"),
+  getDiagnostics: () => invoke<unknown>("get_diagnostics"),
   openValidatorOnboarding: (containerName?: string) =>
     invoke<void>("open_validator_onboarding", { containerName }),
   getR7RuntimeStatus: () => invoke<R7RuntimeStatus[]>("get_r7_runtime_status"),
-  getRuntimeStatus: (mode?: RuntimeMode, composeFile?: string) =>
-    invoke<RuntimeStatus>("get_runtime_status", { mode, composeFile }),
-  startValidator: (args: {
+  getR7Admission: () => invoke<R7AdmissionRow[]>("get_r7_admission"),
+  resolveRuntimeTarget: (args: {
     mode: RuntimeMode;
     composeFile?: string;
     supervisorBinary?: string;
-    args?: string[];
-  }) => invoke<RuntimeStatus>("start_validator", args),
-  stopValidator: (mode: RuntimeMode, composeFile?: string) =>
-    invoke<RuntimeStatus>("stop_validator", { mode, composeFile }),
-  getRuntimeLogs: (mode: RuntimeMode, composeFile?: string, tail = 200) =>
-    invoke<string[]>("get_runtime_logs", { mode, composeFile, tail }),
+    operatorKeyFile?: string;
+  }) => invoke<RuntimeTarget>("resolve_runtime_target", args),
+  getRuntimeStatus: (targetId: string) =>
+    invoke<RuntimeStatus>("get_runtime_status", { targetId }),
+  startRuntime: (targetId: string) => invoke<RuntimeStatus>("start_runtime", { targetId }),
+  stopRuntime: (targetId: string) => invoke<RuntimeStatus>("stop_runtime", { targetId }),
+  teardownRuntime: (targetId: string, confirmProject: string) =>
+    invoke<RuntimeStatus>("teardown_runtime", { targetId, confirmProject }),
+  getRuntimeLogs: (targetId: string, tail = 200) =>
+    invoke<LogSnapshot>("get_runtime_logs", { targetId, tail }),
+  getR7Logs: (containerName: string, tail = 200) =>
+    invoke<LogSnapshot>("get_r7_logs", { containerName, tail }),
   runValidatorDoctor: (operatorKeyFile?: string, aiConfigPath?: string) =>
     invoke<DesktopDoctorReport>("run_validator_doctor", {
       operatorKeyFile,
@@ -317,10 +526,22 @@ export const desktopApi = {
     }),
   checkAiConfig: (configPath?: string, tomlText?: string) =>
     invoke<AiConfigCheckReportV1>("check_ai_config", { configPath, tomlText }),
-  readAiConfig: (configPath: string) =>
-    invoke<string>("read_ai_config", { configPath }),
-  saveAiConfig: (configPath: string, tomlText: string) =>
-    invoke<AiConfigCheckReportV1>("save_ai_config", { configPath, tomlText }),
+  loadAiConfig: (configPath: string) =>
+    invoke<AiConfigDocument>("load_ai_config", { configPath }),
+  saveAiConfig: (
+    configPath: string,
+    tomlText: string,
+    expectedRevision: string | null,
+    createNew: boolean,
+  ) =>
+    invoke<AiConfigDocument>("save_ai_config", {
+      configPath,
+      tomlText,
+      expectedRevision,
+      createNew,
+    }),
+  getAgentConfigRevision: (operatorKeyFile?: string) =>
+    invoke<AgentConfigRevision>("get_agent_config_revision", { operatorKeyFile }),
   probeAiProviders: (operatorKeyFile?: string, provider?: string) =>
     invoke<ProviderProbeReportV1>("probe_ai_providers", {
       operatorKeyFile,
@@ -329,7 +550,7 @@ export const desktopApi = {
   fetchNodeOverview: (nodeUrl: string) =>
     invoke<NodeOverview>("fetch_node_overview", { nodeUrl }),
   fetchQuarantineQueue: (nodeUrl: string, indexerUrl?: string) =>
-    invoke<QuarantineQueueV1>("fetch_quarantine_queue", {
+    invoke<QuarantineQueueView>("fetch_quarantine_queue", {
       nodeUrl,
       indexerUrl,
     }),
@@ -349,10 +570,11 @@ export const desktopApi = {
       canonical,
     }),
   startSseStream: (streamUrl: string) =>
-    invoke<void>("start_sse_stream", { streamUrl }),
-  stopSseStream: () => invoke<void>("stop_sse_stream"),
-  onSseEvent: (cb: (env: SseEnvelopeV2) => void): Promise<UnlistenFn> =>
-    listen<SseEnvelopeV2>("creg://sse-event", (e) => cb(e.payload)),
-  onSseState: (cb: (state: string) => void): Promise<UnlistenFn> =>
-    listen<string>("creg://sse-state", (e) => cb(e.payload)),
+    invoke<SseStatus>("start_sse_stream", { streamUrl }),
+  stopSseStream: () => invoke<SseStatus>("stop_sse_stream"),
+  getSseStatus: () => invoke<SseStatus>("get_sse_status"),
+  onSseEvent: (cb: (event: SseEventPayload) => void): Promise<UnlistenFn> =>
+    listen<SseEventPayload>("creg://sse-event", (e) => cb(e.payload)),
+  onSseState: (cb: (status: SseStatus) => void): Promise<UnlistenFn> =>
+    listen<SseStatus>("creg://sse-state", (e) => cb(e.payload)),
 };

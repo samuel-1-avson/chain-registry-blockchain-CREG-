@@ -54,6 +54,14 @@ pub enum ZoneCapabilitiesV1 {
         spent_today_usd: f64,
         ipfs_configured: bool,
         sandbox_ipc_configured: bool,
+        /// SHA-256 (hex) of the `validator-ai.toml` bytes loaded at startup;
+        /// `None` when the configuration came from environment variables or
+        /// the agent predates this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_sha256: Option<String>,
+        /// Path of that file (`CREG_AI_CONFIG`) as the agent saw it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_path: Option<String>,
     },
 }
 

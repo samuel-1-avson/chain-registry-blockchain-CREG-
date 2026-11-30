@@ -4,19 +4,27 @@ import {
   isTauriRuntime,
   type DesktopDoctorReport,
   type EnvironmentInfo,
+  type R7AdmissionRow,
   type R7RuntimeStatus,
   type RuntimeMode,
   type RuntimeStatus,
-  type SseEnvelopeV2,
 } from "./api/tauri";
+import { applyEvent, applyStatus, initialSseView, stateLabel, type SseView } from "./model/sseModel.ts";
 import { ZonesView } from "./views/ZonesView";
 import { AiConfigView } from "./views/AiConfigView";
-import { LogsStreamView } from "./views/LogsStreamView";
+import { LogsStreamView, type LogTarget } from "./views/LogsStreamView";
 import { EvidenceView } from "./views/EvidenceView";
+import { AdmissionCell } from "./components/AdmissionCell";
+import { AboutPanel } from "./components/AboutPanel";
+import { formatAge } from "./model/admission.ts";
+import { draftMatches, type SelectedTarget, type TargetDraft } from "./model/runtimeTarget.ts";
+import { initialAiEditor, isDirty, type AiEditorState } from "./model/aiEditor.ts";
 
 type TabId = "zones" | "ai" | "logs" | "evidence" | "settings";
 
 const PUBLIC_R7_URL = "https://api.testnet.cregnet.dev";
+const HEALTH_POLL_MS = 15_000;
+const ADMISSION_POLL_MS = 60_000;
 const NODE_URL_SETTING = "creg.node-http-url";
 
 function savedNodeUrl(): string {
@@ -62,25 +70,35 @@ export function App() {
   const [indexerUrl, setIndexerUrl] = useState("http://127.0.0.1:8090");
   const [sseUrl, setSseUrl] = useState("http://127.0.0.1:8090/v1/index/events");
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
+  const [selectedTarget, setSelectedTarget] = useState<SelectedTarget | null>(null);
+  // The AI editor draft lives here so switching tabs never discards it.
+  const [aiEditor, setAiEditor] = useState<AiEditorState>(initialAiEditor);
+  const [logTarget, setLogTarget] = useState<LogTarget | null>(null);
   const [r7Runtimes, setR7Runtimes] = useState<R7RuntimeStatus[] | null>(null);
   const [r7Error, setR7Error] = useState<string | null>(null);
   const r7CheckInFlight = useRef(false);
   const [doctor, setDoctor] = useState<DesktopDoctorReport | null>(null);
   const [overview, setOverview] = useState<string | null>(null);
-  const [events, setEvents] = useState<SseEnvelopeV2[]>([]);
-  const [sseState, setSseState] = useState("idle");
+  const [sseView, setSseView] = useState<SseView>(initialSseView);
+  const [admissionRows, setAdmissionRows] = useState<Record<string, R7AdmissionRow>>({});
+  const [admissionError, setAdmissionError] = useState<string | null>(null);
+  const admissionInFlight = useRef(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [onboardingStatus, setOnboardingStatus] = useState<string | null>(null);
+  const [envError, setEnvError] = useState<string | null>(null);
+
+  const [r7UpdatedAt, setR7UpdatedAt] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const refreshR7 = useCallback(async () => {
     if (!isTauriRuntime() || r7CheckInFlight.current) return;
     r7CheckInFlight.current = true;
     try {
       setR7Runtimes(await desktopApi.getR7RuntimeStatus());
+      setR7UpdatedAt(Date.now());
       setR7Error(null);
     } catch (error) {
-      setR7Runtimes(null);
+      // Keep the last good snapshot; its age and this error make it visibly stale.
       setR7Error(String(error));
     } finally {
       r7CheckInFlight.current = false;
@@ -90,33 +108,66 @@ export function App() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void refreshR7();
-    const timer = window.setInterval(refreshR7, 15000);
+    const timer = window.setInterval(refreshR7, HEALTH_POLL_MS);
     return () => window.clearInterval(timer);
   }, [refreshR7]);
 
+  // Admission queries the public observer too, so it runs on a slower cadence
+  // and never delays the local health view (audit finding 10).
+  const refreshAdmission = useCallback(async () => {
+    if (!isTauriRuntime() || admissionInFlight.current) return;
+    admissionInFlight.current = true;
+    try {
+      const rows = await desktopApi.getR7Admission();
+      setAdmissionRows((prev) => {
+        const next = { ...prev };
+        for (const row of rows) next[row.container_name] = row;
+        return next;
+      });
+      setAdmissionError(null);
+    } catch (error) {
+      setAdmissionError(String(error));
+    } finally {
+      admissionInFlight.current = false;
+    }
+  }, []);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    desktopApi.detectEnvironment().then((info) => {
-      setEnv(info);
-      setComposeFile(info.compose_file ?? "");
-      setSupervisorBinary(info.supervisor_binary ?? "");
-      setOperatorKeyFile(info.default_operator_key_file);
-      setAiConfigPath(info.default_ai_config_path);
-      desktopApi
-        .getRuntimeStatus(
-          info.compose_file ? "docker_compose" : "local_supervisor",
-          info.compose_file ?? undefined,
-        )
-        .then(setRuntimeStatus)
-        .catch(() => {});
-    });
+    void refreshAdmission();
+    const timer = window.setInterval(refreshAdmission, ADMISSION_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [refreshAdmission]);
+
+  // Advance displayed ages without refetching.
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    desktopApi
+      .detectEnvironment()
+      .then((info) => {
+        setEnv(info);
+        // Detected defaults only fill fields the operator has not edited yet.
+        setComposeFile((prev) => prev || (info.compose_file ?? ""));
+        setSupervisorBinary((prev) => prev || (info.supervisor_binary ?? ""));
+        setOperatorKeyFile((prev) => prev || info.default_operator_key_file);
+        setAiConfigPath((prev) => prev || info.default_ai_config_path);
+      })
+      .catch((err) => setEnvError(String(err)));
 
     const unlistenPromises = [
-      desktopApi.onSseEvent((ev) => {
-        setEvents((prev) => [ev, ...prev].slice(0, 250));
-      }),
-      desktopApi.onSseState(setSseState),
+      desktopApi.onSseEvent((payload) => setSseView((v) => applyEvent(v, payload))),
+      desktopApi.onSseState((status) => setSseView((v) => applyStatus(v, status))),
     ];
+    // Pick up a connection that outlived a WebView reload.
+    desktopApi
+      .getSseStatus()
+      .then((status) => setSseView((v) => applyStatus(v, status)))
+      .catch(() => {});
     return () => {
       Promise.all(unlistenPromises).then((fns) => fns.forEach((fn) => fn()));
     };
@@ -138,8 +189,27 @@ export function App() {
   const inactiveR7 = r7Runtimes?.filter((node) => node.container_state !== "running") ?? [];
   const verifiedR7 = runningR7.filter((node) => node.health && node.http_url);
   let r7Label = "Checking…";
-  if (r7Error || !isTauriRuntime()) r7Label = "Status unavailable";
-  else if (r7Runtimes) r7Label = `${runningR7.length} running · ${inactiveR7.length} inactive`;
+  if (!isTauriRuntime()) r7Label = "Status unavailable";
+  else if (r7Runtimes) {
+    r7Label = `${runningR7.length} running · ${inactiveR7.length} inactive${r7Error ? " (stale)" : ""}`;
+  } else if (r7Error) r7Label = "Status unavailable";
+
+  const draft: TargetDraft = { mode, composeFile, supervisorBinary, operatorKeyFile };
+  const logTargets: LogTarget[] = [
+    ...(selectedTarget && draftMatches(selectedTarget, draft)
+      ? [{ kind: "runtime" as const, id: selectedTarget.target.id, label: `Advanced runtime · ${selectedTarget.target.label}` }]
+      : []),
+    ...runningR7.map((node) => ({
+      kind: "r7" as const,
+      id: node.container_name,
+      label: `R7 ${node.node_id} (${node.container_name})`,
+    })),
+  ];
+
+  const showValidatorLogs = (node: R7RuntimeStatus) => {
+    setLogTarget({ kind: "r7", id: node.container_name, label: `R7 ${node.node_id} (${node.container_name})` });
+    setTab("logs");
+  };
 
   const selectNode = (url: string) => {
     setNodeUrl(url);
@@ -184,9 +254,11 @@ export function App() {
               key={id}
               type="button"
               className={`nav-btn ${tab === id ? "nav-btn-active" : ""}`}
+              aria-current={tab === id ? "page" : undefined}
               onClick={() => setTab(id)}
             >
               {label}
+              {id === "ai" && isDirty(aiEditor) && <span className="pill pill-warn small" style={{ marginLeft: 6 }}>unsaved</span>}
             </button>
           ))}
         </nav>
@@ -199,16 +271,22 @@ export function App() {
               R7 nodes <strong className={runningR7.length > 0 ? "text-ok" : "text-warn"}>{r7Label}</strong>
             </span>
             <span>
-              SSE: <strong>{sseState}</strong>
+              SSE: <strong>{stateLabel(sseView.status)}</strong>
             </span>
             {busy && <span className="pill">{busy}</span>}
           </div>
-          <button type="button" className="btn" disabled={!isTauriRuntime()} onClick={refreshR7}>
-            Refresh R7 status
-          </button>
+          <div className="toolbar">
+            <button type="button" className="btn" disabled={!isTauriRuntime()} onClick={refreshR7}>
+              Refresh health
+            </button>
+            <button type="button" className="btn" disabled={!isTauriRuntime()} onClick={refreshAdmission}>
+              Refresh admission
+            </button>
+          </div>
         </header>
 
         <main className="main">
+          {envError && <div className="alert alert-warn">Environment detection failed: {envError}</div>}
           {!isTauriRuntime() && (
             <div className="alert alert-warn">
               Running outside the Tauri desktop shell (browser preview mode). IPC commands require launching via{" "}
@@ -220,9 +298,16 @@ export function App() {
             <>
               <section className="card panel-stack">
                 <h2>Local R7 validators</h2>
-                {r7Error && <div className="alert alert-warn">{r7Error}</div>}
+                {r7Error && (
+                  <div className="alert alert-warn">
+                    Refresh failed: {r7Error}
+                    {r7UpdatedAt != null && ` · showing the snapshot from ${formatAge(nowMs - r7UpdatedAt)}`}
+                  </div>
+                )}
                 {onboardingStatus && <p role="status">{onboardingStatus}</p>}
+                {admissionError && <div className="alert alert-warn">Admission refresh failed: {admissionError}</div>}
                 {runningR7.length > 0 && (
+                  <div className="table-wrap">
                   <table className="table">
                     <thead>
                       <tr>
@@ -237,76 +322,53 @@ export function App() {
                     </thead>
                     <tbody>
                       {runningR7.map((node) => {
-                        const adm = node.admission;
-                        const txLabel = adm?.l1_tx_hash
-                          ? `${adm.l1_tx_status} (${adm.l1_tx_hash.slice(0, 10)}…${
-                              adm.l1_confirmed_block != null ? ` · #${adm.l1_confirmed_block}` : ""
-                            })`
-                          : (adm?.l1_tx_status ?? "—");
-                        const actLabel = adm
-                          ? [
-                              adm.voting_activation_height != null ? `Act #${adm.voting_activation_height}` : "Act pending",
-                              adm.first_finalized_vote_height != null ? `Vote #${adm.first_finalized_vote_height}` : "Vote pending",
-                            ].join(" · ")
-                          : "—";
-                        const approvalLabel = adm
-                          ? adm.l1_approvals_required > 0
-                            ? `L1 ${adm.l1_approvals_collected}/${adm.l1_approvals_required}` +
-                              (adm.transition_approvals_required > 0
-                                ? ` · R7 ${adm.transition_approvals_collected}/${adm.transition_approvals_required}`
-                                : "")
-                            : adm.unavailable_reason
-                              ? "Telemetry unavailable"
-                              : "Pending"
-                          : "—";
+                        const adm = admissionRows[node.container_name];
+                        const certified = adm?.certified_identity ?? null;
                         return (
                           <tr key={node.container_name}>
                             <td className="mono">{node.node_id}<div className="small muted">{node.http_url}</div></td>
-                            <td>{r7NodeLabel(node)}</td>
+                            <td>
+                              {r7NodeLabel(node)}
+                              {node.health_error && <div className="small text-warn">{node.health_error}</div>}
+                              <div className="small muted">checked {formatAge(nowMs - node.observed_at_unix_ms)}</div>
+                            </td>
                             <td>{node.health ? <>Tip <strong>#{node.health.tip_height}</strong><div className="small muted">
                               Finalized #{node.health.finalized_height} · {node.health.chain_healthy ? `${node.health.chain_lag_blocks} behind` : `Lagging by ${node.health.chain_lag_blocks}`}
                             </div></> : "—"}</td>
                             <td>{node.health?.peer_count ?? "—"}</td>
                             <td>{node.health?.sepolia_sync_state ?? "—"}</td>
                             <td>
-                              {(node.certified_identity || adm?.certified_member) && <div className="small">Certified voting member</div>}
-                              {adm ? (
-                                <div>
-                                  <strong>{adm.stage.replaceAll("_", " ")}</strong>
-                                  {adm.registration_conflict && <div className="small text-warn">Registration does not match the certified identity</div>}
-                                  <div className="small muted">{adm.stage_reason}</div>
-                                  <div className="small muted">{approvalLabel} · {txLabel}</div>
-                                  <div className="small muted">{actLabel}</div>
-                                  {adm.missing_signer_setup.length > 0 &&
-                                    (adm.stage === "active_voting" ? (
-                                      <div className="small muted">
-                                        Optional: configure CREG_VALIDATOR_ADMISSION_KEY to co-sign future applicants
-                                      </div>
-                                    ) : (
-                                      <div className="small text-warn">
-                                        Signer: {adm.missing_signer_setup.join("; ")}
-                                      </div>
-                                    ))}
-                                </div>
-                              ) : node.certified_identity ? null : "—"}
+                              <AdmissionCell
+                                view={adm?.admission ?? null}
+                                certifiedIdentity={Boolean(certified)}
+                                nowMs={nowMs}
+                              />
+                              {adm?.error && <div className="small text-warn">{adm.error}</div>}
                             </td>
                             <td>
-                              {node.certified_identity && <details className="small">
+                              {certified && <details className="small">
                                 <summary>Certified identity</summary>
-                                <div>Wallet <code className="r7-identity-value">{node.certified_identity.evm_address}</code></div>
-                                <div>Public key <code className="r7-identity-value">{node.certified_identity.ed25519_pubkey}</code></div>
+                                <div>Wallet <code className="r7-identity-value">{certified.evm_address}</code></div>
+                                <div>Public key <code className="r7-identity-value">{certified.ed25519_pubkey}</code></div>
                               </details>}
-                              <button type="button" className="btn"
-                              disabled={!node.health || Boolean(busy)}
-                              onClick={() => void openOnboarding(node.container_name)}>
-                              Manage existing validator
-                              </button>
+                              <div className="toolbar">
+                                <button type="button" className="btn"
+                                  disabled={!node.health || Boolean(busy)}
+                                  onClick={() => void openOnboarding(node.container_name)}>
+                                  Manage existing validator
+                                </button>
+                                <button type="button" className="btn" onClick={() => showValidatorLogs(node)}
+                                  aria-label={`Show logs for ${node.node_id}`}>
+                                  Logs
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );
                       })}
                     </tbody>
                   </table>
+                  </div>
                 )}
                 {inactiveR7.length > 0 && (
                   <details>
@@ -329,20 +391,17 @@ export function App() {
               </section>
               <ZonesView
                 env={env}
-                mode={mode}
+                draft={draft}
                 setMode={setMode}
-                composeFile={composeFile}
-                supervisorBinary={supervisorBinary}
-                operatorKeyFile={operatorKeyFile}
-                aiConfigPath={aiConfigPath}
+                selected={selectedTarget}
+                setSelected={setSelectedTarget}
                 runtimeStatus={runtimeStatus}
                 setRuntimeStatus={setRuntimeStatus}
+                aiConfigPath={aiConfigPath}
                 doctor={doctor}
                 setDoctor={setDoctor}
                 busy={busy}
                 setBusy={setBusy}
-                errorMsg={errorMsg}
-                setErrorMsg={setErrorMsg}
                 hasActiveR7Node={Boolean(r7Runtimes?.some((n) => n.container_state === "running"))}
               />
             </>
@@ -353,15 +412,17 @@ export function App() {
               aiConfigPath={aiConfigPath}
               setAiConfigPath={setAiConfigPath}
               operatorKeyFile={operatorKeyFile}
+              editor={aiEditor}
+              setEditor={setAiEditor}
             />
           )}
 
           {tab === "logs" && (
             <LogsStreamView
-              mode={mode}
-              composeFile={composeFile}
-              events={events}
-              sseState={sseState}
+              logTargets={logTargets}
+              logTarget={logTarget}
+              setLogTarget={setLogTarget}
+              sseView={sseView}
               sseUrl={sseUrl}
               setSseUrl={setSseUrl}
             />
@@ -406,11 +467,15 @@ export function App() {
                 <input className="input mono" value={composeFile} onChange={(e) => setComposeFile(e.target.value)} />
               </label>
               <label className="field">
-                Local Supervisor / Node Binary
+                Native supervisor binary (`creg-node-supervisor`)
                 <input className="input mono" value={supervisorBinary} onChange={(e) => setSupervisorBinary(e.target.value)} />
               </label>
+              <p className="small muted">
+                Changing the Compose file, supervisor binary or key bundle invalidates the selected advanced runtime target until it is selected again.
+              </p>
             </section>
           )}
+          {tab === "settings" && <AboutPanel />}
         </main>
       </div>
     </div>

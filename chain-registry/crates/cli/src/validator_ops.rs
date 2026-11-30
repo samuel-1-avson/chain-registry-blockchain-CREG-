@@ -342,9 +342,14 @@ fn format_zone_capabilities_summary(caps: &ZoneCapabilitiesV1) -> String {
             spent_today_usd,
             ipfs_configured,
             sandbox_ipc_configured,
+            config_sha256,
+            config_path: _,
         } => format!(
-            "ai_mode={ai_mode} providers=[{}] families={distinct_model_families} spend=${spent_today_usd:.2}/${daily_budget_usd:.2} ipfs={ipfs_configured} sandbox_ipc={sandbox_ipc_configured}",
-            configured_providers.join(",")
+            "ai_mode={ai_mode} providers=[{}] families={distinct_model_families} spend=${spent_today_usd:.2}/${daily_budget_usd:.2} ipfs={ipfs_configured} sandbox_ipc={sandbox_ipc_configured} config={}",
+            configured_providers.join(","),
+            config_sha256
+                .as_deref()
+                .map_or("env", |sha| sha.get(..12).unwrap_or(sha))
         ),
     }
 }
@@ -483,6 +488,8 @@ mod tests {
                 spent_today_usd: 1.5,
                 ipfs_configured: true,
                 sandbox_ipc_configured: true,
+                config_sha256: None,
+                config_path: None,
             },
             ZoneId::Operator => unreachable!("operator is not a target zone"),
         }

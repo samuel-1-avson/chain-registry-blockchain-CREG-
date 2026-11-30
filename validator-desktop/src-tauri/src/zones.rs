@@ -213,6 +213,66 @@ async fn probe_single_zone(bundle: &OperatorIpcKeyBundleV1, zone: ZoneId) -> Zon
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ZoneHealth {
+    pub zone: String,
+    pub ready: bool,
+    pub detail: String,
+}
+
+/// Authenticated `Health` probe of all four zones, concurrently, with a short
+/// deadline. Used to report native supervisor readiness (audit finding 4).
+pub async fn quick_zone_health(operator_key_file: &Path) -> Vec<ZoneHealth> {
+    const DEADLINE: Duration = Duration::from_millis(1500);
+    let bundle = match OperatorIpcKeyBundleV1::read_owner_only(operator_key_file) {
+        Ok(bundle) => bundle,
+        Err(err) => {
+            let detail = format!("operator key bundle unavailable: {err:#}");
+            return VALIDATOR_ZONES_ORDER
+                .iter()
+                .map(|zone| ZoneHealth {
+                    zone: zone.to_string(),
+                    ready: false,
+                    detail: detail.clone(),
+                })
+                .collect();
+        }
+    };
+    let probes = VALIDATOR_ZONES_ORDER.iter().map(|&zone| {
+        let bundle = &bundle;
+        async move {
+            let result = match bundle.client_for(zone) {
+                Ok(client) => {
+                    match tokio::time::timeout(DEADLINE, client.call(1, &ZoneRequest::Health {}))
+                        .await
+                    {
+                        Ok(Ok(ZoneResponse::Health { status, .. })) => {
+                            let ok = matches!(
+                                status.trim().to_ascii_lowercase().as_str(),
+                                "ok" | "healthy" | "ready"
+                            );
+                            (ok, format!("health: {status}"))
+                        }
+                        Ok(Ok(ZoneResponse::Error { code, message })) => {
+                            (false, format!("zone error {code}: {message}"))
+                        }
+                        Ok(Ok(_)) => (false, "unexpected IPC response".to_string()),
+                        Ok(Err(err)) => (false, format!("{err:#}")),
+                        Err(_) => (false, "no answer within 1.5s".to_string()),
+                    }
+                }
+                Err(err) => (false, format!("{err:#}")),
+            };
+            ZoneHealth {
+                zone: zone.to_string(),
+                ready: result.0,
+                detail: result.1,
+            }
+        }
+    });
+    futures_util::future::join_all(probes).await
+}
+
 pub async fn probe_all_zones(
     operator_key_file: Option<&Path>,
     ai_config_path: Option<&Path>,
@@ -316,21 +376,194 @@ pub fn check_ai_config_toml_str(
     Ok(check_ai_config(&cfg, label, false))
 }
 
-pub fn read_ai_config_text(path: &Path) -> Result<String> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("failed to stat AI config file '{}'", path.display()))?;
-    if meta.len() > MAX_AI_CONFIG_BYTES {
-        bail!(
-            "AI config file exceeds {} byte safety cap",
-            MAX_AI_CONFIG_BYTES
-        );
-    }
-    std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read AI config file '{}'", path.display()))
+/// An AI config file as loaded by the editor (audit finding 5).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AiConfigDocument {
+    pub path: String,
+    pub exists: bool,
+    pub text: Option<String>,
+    /// SHA-256 (hex) of the file bytes; the save precondition.
+    pub revision: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub modified_unix_ms: Option<i64>,
+    pub report: Option<AiConfigCheckReportV1>,
 }
 
-pub fn save_ai_config_text(path: &Path, toml_text: &str) -> Result<AiConfigCheckReportV1> {
-    let cfg = ValidatorAiConfig::from_toml_str(toml_text)
+/// Prefix for save errors caused by a concurrent change, so the UI can offer
+/// a reload instead of a generic failure.
+pub const AI_CONFIG_CONFLICT_PREFIX: &str = "conflict: ";
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn check_ai_config_path(path: &Path) -> Result<()> {
+    if !path.is_absolute() {
+        bail!("the AI config path must be absolute");
+    }
+    let is_toml = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    if !is_toml {
+        bail!("the AI config must be a .toml file");
+    }
+    Ok(())
+}
+
+/// Read the current bytes, or `None` when the file does not exist. Rejects
+/// directories, symlinks, oversized files and non-UTF-8 content.
+fn read_ai_config_bytes(path: &Path) -> Result<Option<(Vec<u8>, std::fs::Metadata)>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect '{}'", path.display()))
+        }
+    };
+    if !meta.file_type().is_file() {
+        bail!(
+            "'{}' is not a regular file (directories and links are not opened)",
+            path.display()
+        );
+    }
+    if meta.len() > MAX_AI_CONFIG_BYTES {
+        bail!("the AI config file exceeds the {MAX_AI_CONFIG_BYTES}-byte limit");
+    }
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to read '{}'", path.display()))?;
+    if bytes.len() as u64 > MAX_AI_CONFIG_BYTES {
+        bail!("the AI config file exceeds the {MAX_AI_CONFIG_BYTES}-byte limit");
+    }
+    Ok(Some((bytes, meta)))
+}
+
+/// Decide whether file text may be shown in the WebView. The structure must
+/// parse as `validator-ai.toml`, and every `api_key_secret_ref` must be a
+/// reference, so a wrong file or an inline secret is never displayed. Error
+/// text never quotes the file content.
+fn displayable_ai_config(text: &str) -> Result<ValidatorAiConfig> {
+    let cfg: ValidatorAiConfig = toml::from_str(text).map_err(|err| {
+        let line = err.span().map(|span| {
+            text.get(..span.start)
+                .map_or(1, |before| before.matches('\n').count() + 1)
+        });
+        match line {
+            Some(line) => anyhow::anyhow!(
+                "the file is not a valid validator-ai.toml (parse error near line {line}); it was not displayed"
+            ),
+            None => anyhow::anyhow!("the file is not a valid validator-ai.toml; it was not displayed"),
+        }
+    })?;
+    for (name, provider) in &cfg.providers {
+        if let Some(reference) = &provider.api_key_secret_ref {
+            if ai_config::parse_secret_ref(reference).is_err() {
+                bail!(
+                    "provider '{name}' has an api_key_secret_ref that is not an env:, vault: or file: reference. The console does not display this file because it may contain a plaintext secret; correct it in a text editor."
+                );
+            }
+        }
+    }
+    Ok(cfg)
+}
+
+pub fn load_ai_config_document(path: &Path) -> Result<AiConfigDocument> {
+    check_ai_config_path(path)?;
+    let Some((bytes, meta)) = read_ai_config_bytes(path)? else {
+        return Ok(AiConfigDocument {
+            path: path.display().to_string(),
+            exists: false,
+            text: None,
+            revision: None,
+            size_bytes: None,
+            modified_unix_ms: None,
+            report: None,
+        });
+    };
+    let text = String::from_utf8(bytes.clone()).map_err(|_| {
+        anyhow::anyhow!("the AI config file is not UTF-8 text; it was not displayed")
+    })?;
+    let cfg = displayable_ai_config(&text)?;
+    let report = check_ai_config(&cfg, Some(path.display().to_string()), false);
+    Ok(AiConfigDocument {
+        path: path.display().to_string(),
+        exists: true,
+        revision: Some(sha256_hex(&bytes)),
+        size_bytes: Some(meta.len()),
+        modified_unix_ms: meta.modified().ok().and_then(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_millis() as i64)
+        }),
+        text: Some(text),
+        report: Some(report),
+    })
+}
+
+fn current_revision(path: &Path) -> Result<Option<String>> {
+    Ok(read_ai_config_bytes(path)?.map(|(bytes, _)| sha256_hex(&bytes)))
+}
+
+fn require_revision(path: &Path, expected: Option<&str>, create_new: bool) -> Result<()> {
+    match (current_revision(path)?, expected, create_new) {
+        (None, None, true) => Ok(()),
+        (Some(_), _, true) => bail!(
+            "{AI_CONFIG_CONFLICT_PREFIX}'{}' already exists; load it before saving",
+            path.display()
+        ),
+        (None, Some(_), _) => bail!(
+            "{AI_CONFIG_CONFLICT_PREFIX}'{}' was removed after it was loaded",
+            path.display()
+        ),
+        (None, None, false) => bail!(
+            "'{}' does not exist; choose Create new file to write it",
+            path.display()
+        ),
+        (Some(_), None, false) => bail!("load '{}' before saving over it", path.display()),
+        (Some(found), Some(expected), false) if found != expected => bail!(
+            "{AI_CONFIG_CONFLICT_PREFIX}'{}' changed on disk after it was loaded (loaded {}, now {}); reload it before saving",
+            path.display(),
+            expected.chars().take(12).collect::<String>(),
+            found.chars().take(12).collect::<String>()
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn staging_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("validator-ai.toml");
+    path.with_file_name(format!(
+        ".{name}.{}.{nanos}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Validate and save. `expected_revision` must match the file on disk;
+/// `create_new` writes only when no file exists. The new content is staged in
+/// a uniquely named file in the same directory, given the existing file's
+/// permissions, and moved into place after a final revision check.
+pub fn save_ai_config_document(
+    path: &Path,
+    toml_text: &str,
+    expected_revision: Option<&str>,
+    create_new: bool,
+) -> Result<AiConfigDocument> {
+    check_ai_config_path(path)?;
+    let normalized = toml_text.replace("\r\n", "\n");
+    if normalized.len() as u64 > MAX_AI_CONFIG_BYTES {
+        bail!("the AI config exceeds the {MAX_AI_CONFIG_BYTES}-byte limit");
+    }
+    let cfg = ValidatorAiConfig::from_toml_str(&normalized)
         .context("validator-ai.toml failed schema/validation checks")?;
     let report = check_ai_config(&cfg, Some(path.display().to_string()), false);
     if !report.ok {
@@ -339,29 +572,110 @@ pub fn save_ai_config_text(path: &Path, toml_text: &str) -> Result<AiConfigCheck
             report.errors.join("; ")
         );
     }
+    require_revision(path, expected_revision, create_new)?;
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create parent directory '{}'", parent.display())
-            })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("the AI config path needs a parent directory")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create '{}'", parent.display()))?;
+    let existing_permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
+
+    let staged = staging_path(path);
+    let write = || -> Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts
+            .open(&staged)
+            .with_context(|| format!("failed to create '{}'", staged.display()))?;
+        file.write_all(normalized.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if let Some(perms) = existing_permissions {
+            std::fs::set_permissions(&staged, perms)
+                .context("failed to copy the existing file's permissions")?;
+        }
+        // Narrow the window for a concurrent writer before replacing.
+        require_revision(path, expected_revision, create_new)?;
+        if create_new {
+            // A hard link fails if another process created the file meanwhile.
+            match std::fs::hard_link(&staged, path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&staged);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => bail!(
+                    "{AI_CONFIG_CONFLICT_PREFIX}'{}' was created by another process",
+                    path.display()
+                ),
+                Err(_) => std::fs::rename(&staged, path)
+                    .with_context(|| format!("failed to create '{}'", path.display()))?,
+            }
+        } else {
+            std::fs::rename(&staged, path)
+                .with_context(|| format!("failed to replace '{}'", path.display()))?;
+        }
+        Ok(())
+    };
+    if let Err(err) = write() {
+        let _ = std::fs::remove_file(&staged);
+        return Err(err);
     }
+    load_ai_config_document(path)
+}
 
-    let tmp_path = path.with_extension("toml.tmp");
-    let normalized = toml_text.replace("\r\n", "\n");
-    std::fs::write(&tmp_path, normalized.as_bytes()).with_context(|| {
+/// Which config revision the running Zone 4 agent loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentConfigRevision {
+    pub config_sha256: Option<String>,
+    pub config_path: Option<String>,
+    /// The agent answered but predates config revision reporting.
+    pub reported: bool,
+}
+
+pub fn agent_config_revision_from_report(
+    report: &ZoneCapabilityReportV1,
+) -> Result<AgentConfigRevision> {
+    match &report.capabilities {
+        ZoneCapabilitiesV1::AgentRunner {
+            config_sha256,
+            config_path,
+            ..
+        } => Ok(AgentConfigRevision {
+            reported: config_sha256.is_some() || config_path.is_some(),
+            config_sha256: config_sha256.clone(),
+            config_path: config_path.clone(),
+        }),
+        _ => bail!("the agent_runner endpoint returned another zone's capabilities"),
+    }
+}
+
+pub async fn running_agent_config_revision(
+    operator_key_file: Option<&Path>,
+) -> Result<AgentConfigRevision> {
+    let key_path = operator_key_file
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_operator_key_file);
+    let bundle = OperatorIpcKeyBundleV1::read_owner_only(&key_path).with_context(|| {
         format!(
-            "failed to write temporary AI config '{}'",
-            tmp_path.display()
+            "failed to load operator IPC key bundle '{}'",
+            key_path.display()
         )
     })?;
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("failed to replace '{}'", path.display()));
+    let probe = probe_single_zone(&bundle, ZoneId::AgentRunner).await;
+    if let Some(err) = probe.error.filter(|_| probe.capabilities.is_none()) {
+        bail!("Zone 4 agent did not report its capabilities: {err}");
     }
-
-    Ok(report)
+    let report = probe
+        .capabilities
+        .context("Zone 4 agent did not report its capabilities")?;
+    agent_config_revision_from_report(&report)
 }
 
 pub async fn probe_ai_providers(
@@ -418,27 +732,20 @@ mod tests {
         assert!(!report.errors.is_empty());
     }
 
-    #[test]
-    fn save_ai_config_text_rejects_inline_secret_and_writes_valid_config() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("validator-ai.toml");
-
-        let inline_secret_toml = r#"
+    const INLINE_SECRET_TOML: &str = r#"
 [agent]
 mode = "triage_only"
 
 [providers.cloud]
-kind = "openai"
+kind = "open_ai"
 model = "gpt-4o-mini"
 api_key_secret_ref = "sk-live-secret-not-a-ref"
 
 [routing]
 tier_fast = "cloud"
 "#;
-        assert!(save_ai_config_text(&path, inline_secret_toml).is_err());
-        assert!(!path.exists());
 
-        let valid_toml = r#"
+    const VALID_TOML: &str = r#"
 [agent]
 mode = "triage_only"
 
@@ -450,10 +757,142 @@ base_url = "http://127.0.0.1:11434"
 [routing]
 tier_fast = "local_ollama"
 "#;
-        let report = save_ai_config_text(&path, valid_toml).expect("valid config saves cleanly");
-        assert!(report.ok);
-        assert!(path.exists());
-        let reread = read_ai_config_text(&path).expect("reread saved config");
-        assert!(reread.contains("local_ollama"));
+
+    fn no_staging_files(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+    }
+
+    #[test]
+    fn missing_file_requires_explicit_creation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("validator-ai.toml");
+
+        let doc = load_ai_config_document(&path).expect("missing file loads as absent");
+        assert!(!doc.exists && doc.text.is_none() && doc.revision.is_none());
+
+        let err = save_ai_config_document(&path, VALID_TOML, None, false).unwrap_err();
+        assert!(err.to_string().contains("Create new file"), "{err:#}");
+        assert!(!path.exists());
+
+        assert!(save_ai_config_document(&path, INLINE_SECRET_TOML, None, true).is_err());
+        assert!(!path.exists());
+
+        let saved = save_ai_config_document(&path, VALID_TOML, None, true).expect("create");
+        assert!(saved.exists);
+        assert_eq!(
+            saved.revision.as_deref(),
+            Some(sha256_hex(VALID_TOML.as_bytes()).as_str())
+        );
+        assert!(saved.report.as_ref().unwrap().ok);
+        assert!(no_staging_files(dir.path()));
+
+        // Creating again over the existing file is refused.
+        let err = save_ai_config_document(&path, VALID_TOML, None, true).unwrap_err();
+        assert!(err.to_string().starts_with(AI_CONFIG_CONFLICT_PREFIX));
+    }
+
+    #[test]
+    fn overwrite_requires_the_loaded_revision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("validator-ai.toml");
+        std::fs::write(&path, VALID_TOML).unwrap();
+        let loaded = load_ai_config_document(&path).unwrap();
+        let revision = loaded.revision.clone().unwrap();
+
+        // Saving without loading first is refused.
+        let edited = VALID_TOML.replace("qwen2.5:7b", "llama3.1:8b");
+        assert!(save_ai_config_document(&path, &edited, None, false).is_err());
+
+        // Another writer changes the file after it was loaded.
+        let concurrent = VALID_TOML.replace("qwen2.5:7b", "mistral:7b");
+        std::fs::write(&path, &concurrent).unwrap();
+        let err = save_ai_config_document(&path, &edited, Some(&revision), false).unwrap_err();
+        assert!(
+            err.to_string().starts_with(AI_CONFIG_CONFLICT_PREFIX),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), concurrent);
+
+        // With the current revision the save succeeds and reports the new one.
+        let current = load_ai_config_document(&path).unwrap().revision.unwrap();
+        let saved = save_ai_config_document(&path, &edited, Some(&current), false).unwrap();
+        assert!(saved.text.unwrap().contains("llama3.1:8b"));
+        assert_ne!(saved.revision.unwrap(), current);
+        assert!(no_staging_files(dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_keeps_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("validator-ai.toml");
+        std::fs::write(&path, VALID_TOML).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let rev = load_ai_config_document(&path).unwrap().revision.unwrap();
+        save_ai_config_document(&path, VALID_TOML, Some(&rev), false).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+    }
+
+    #[test]
+    fn load_never_returns_text_from_the_wrong_file_or_with_a_plaintext_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let secret = dir.path().join("secret.toml");
+        std::fs::write(&secret, INLINE_SECRET_TOML).unwrap();
+        let err = load_ai_config_document(&secret).unwrap_err().to_string();
+        assert!(err.contains("plaintext secret"), "{err}");
+        assert!(
+            !err.contains("sk-live"),
+            "error text must not echo the secret"
+        );
+
+        let wrong = dir.path().join("other.toml");
+        std::fs::write(&wrong, "password = \"hunter2\"\n[agent\n").unwrap();
+        let err = load_ai_config_document(&wrong).unwrap_err().to_string();
+        assert!(err.contains("not a valid validator-ai.toml"), "{err}");
+        assert!(!err.contains("hunter2"));
+
+        let not_toml = dir.path().join("keys.json");
+        std::fs::write(&not_toml, "{}").unwrap();
+        assert!(load_ai_config_document(&not_toml).is_err());
+        assert!(load_ai_config_document(Path::new("relative.toml")).is_err());
+
+        let as_dir = dir.path().join("dir.toml");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(load_ai_config_document(&as_dir).is_err());
+
+        let big = dir.path().join("big.toml");
+        std::fs::write(&big, vec![b'#'; MAX_AI_CONFIG_BYTES as usize + 1]).unwrap();
+        assert!(load_ai_config_document(&big).is_err());
+        let oversized = "#".repeat(MAX_AI_CONFIG_BYTES as usize + 1);
+        assert!(
+            save_ai_config_document(&dir.path().join("new.toml"), &oversized, None, true).is_err()
+        );
+    }
+
+    #[test]
+    fn agent_capabilities_report_the_loaded_config_revision() {
+        let new_agent = r#"{"schema_version":1,"zone":"agent_runner","status":"ok","capabilities":{
+            "kind":"agent_runner","ai_mode":"TriageOnly","configured_providers":["local"],
+            "distinct_model_families":1,"diversity_warning":null,"daily_budget_usd":25.0,
+            "spent_today_usd":0.0,"ipfs_configured":false,"sandbox_ipc_configured":true,
+            "config_sha256":"abc123","config_path":"/etc/creg/validator-ai.toml"}}"#;
+        let report: ZoneCapabilityReportV1 = serde_json::from_str(new_agent).unwrap();
+        let rev = agent_config_revision_from_report(&report).unwrap();
+        assert!(rev.reported);
+        assert_eq!(rev.config_sha256.as_deref(), Some("abc123"));
+
+        // An agent from before this field still parses, and says so.
+        let mut old_agent: serde_json::Value = serde_json::from_str(new_agent).unwrap();
+        let caps = old_agent["capabilities"].as_object_mut().unwrap();
+        caps.remove("config_sha256");
+        caps.remove("config_path");
+        let report: ZoneCapabilityReportV1 = serde_json::from_value(old_agent).unwrap();
+        let rev = agent_config_revision_from_report(&report).unwrap();
+        assert!(!rev.reported && rev.config_sha256.is_none());
     }
 }

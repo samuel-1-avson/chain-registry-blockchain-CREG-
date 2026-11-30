@@ -165,6 +165,45 @@ pub async fn generate_intelligence_report(
     Ok(validator::intelligence::generate_report(record, &tarball).await)
 }
 
+/// Which `validator-ai.toml` this process loaded, reported through
+/// `Capabilities` so operator tools can tell whether a saved file is the one
+/// actually in use (Validator Desktop audit finding 5).
+struct LoadedConfigIdentity {
+    path: Option<String>,
+    sha256: Option<String>,
+}
+
+static LOADED_CONFIG: std::sync::OnceLock<LoadedConfigIdentity> = std::sync::OnceLock::new();
+
+fn loaded_config_identity() -> Option<&'static LoadedConfigIdentity> {
+    LOADED_CONFIG.get()
+}
+
+/// Same resolution as `ValidatorAiConfig::from_env_or_file`, but the file is
+/// read once so the reported hash describes exactly the bytes that were parsed.
+fn load_ai_config_with_identity() -> Result<ValidatorAiConfig> {
+    let path = std::env::var("CREG_AI_CONFIG")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    let Some(path) = path else {
+        let _ = LOADED_CONFIG.set(LoadedConfigIdentity {
+            path: None,
+            sha256: None,
+        });
+        return ValidatorAiConfig::from_env();
+    };
+    let bytes = std::fs::read(&path).with_context(|| format!("read AI config at {path}"))?;
+    let text = std::str::from_utf8(&bytes)
+        .with_context(|| format!("AI config at {path} is not valid UTF-8"))?;
+    let cfg = ValidatorAiConfig::from_toml_str(text)?;
+    let _ = LOADED_CONFIG.set(LoadedConfigIdentity {
+        path: Some(path),
+        sha256: Some(hex::encode(Sha256::digest(&bytes))),
+    });
+    Ok(cfg)
+}
+
 pub async fn handle_agent_request(
     sender: ZoneId,
     req: ZoneRequest,
@@ -198,6 +237,8 @@ pub async fn handle_agent_request(
                     spent_today_usd: runner.proxy().spent_today_usd(),
                     ipfs_configured,
                     sandbox_ipc_configured,
+                    config_sha256: loaded_config_identity().and_then(|id| id.sha256.clone()),
+                    config_path: loaded_config_identity().and_then(|id| id.path.clone()),
                 },
             };
             match serde_json::to_string(&report) {
@@ -468,7 +509,7 @@ async fn main() -> Result<()> {
     let endpoint = ZoneEndpoint::parse(&bind_addr)?;
     let sandbox_ep = ZoneEndpoint::parse(&sandbox_addr)?;
 
-    let ai_cfg = ValidatorAiConfig::from_env_or_file()?;
+    let ai_cfg = load_ai_config_with_identity()?;
     let proxy = Arc::new(LlmProxy::new_http(ai_cfg));
     let sandbox_client = ZoneIpcClient::with_link_key(
         ZoneId::AgentRunner,

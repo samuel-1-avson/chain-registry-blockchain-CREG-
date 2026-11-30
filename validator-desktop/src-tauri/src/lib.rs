@@ -1,15 +1,24 @@
+pub mod admission;
+pub mod buildinfo;
 pub mod chain_client;
+pub mod command;
+pub mod http;
+pub mod lifecycle;
 pub mod runtime;
+pub mod sse;
 pub mod zones;
 
 use ai_config::AiConfigCheckReportV1;
-use chain_client::{NodeOverview, PackageEvidenceBundle, SseStreamHandle};
-use registry_view::index::{CommitteeDiversityV1, QuarantineQueueV1};
-use runtime::{EnvironmentInfo, R7RuntimeStatus, RuntimeMode, RuntimeState, RuntimeStatus};
+use chain_client::{NodeOverview, PackageEvidenceBundle, QuarantineQueueView};
+use lifecycle::{LogSnapshot, RuntimeMode, RuntimeStatus, RuntimeTarget, SharedLifecycle};
+use registry_view::index::CommitteeDiversityV1;
+use runtime::{EnvironmentInfo, R7AdmissionRow, R7RuntimeStatus};
+use sse::{SseManager, SseStatus};
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use zone_ipc::ProviderProbeReportV1;
-use zones::DesktopDoctorReport;
+use zones::{AgentConfigRevision, AiConfigDocument, DesktopDoctorReport};
 
 #[tauri::command]
 async fn detect_environment() -> EnvironmentInfo {
@@ -30,55 +39,88 @@ async fn get_r7_runtime_status() -> Result<Vec<R7RuntimeStatus>, String> {
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-async fn get_runtime_status(
-    state: State<'_, RuntimeState>,
-    mode: Option<RuntimeMode>,
-    compose_file: Option<String>,
-) -> Result<RuntimeStatus, String> {
-    Ok(runtime::get_runtime_status(&state, mode, compose_file.as_deref()).await)
+fn err_text(error: anyhow::Error) -> String {
+    format!("{error:#}")
 }
 
+/// Resolve and register a runtime target. Paths are accepted only here; every
+/// later operation names the returned immutable target ID.
 #[tauri::command]
-async fn start_validator(
-    state: State<'_, RuntimeState>,
+async fn resolve_runtime_target(
+    state: State<'_, SharedLifecycle>,
     mode: RuntimeMode,
     compose_file: Option<String>,
     supervisor_binary: Option<String>,
-    args: Option<Vec<String>>,
-) -> Result<RuntimeStatus, String> {
-    runtime::start_validator(
+    operator_key_file: Option<String>,
+) -> Result<RuntimeTarget, String> {
+    let repo_root = runtime::find_repo_root();
+    lifecycle::resolve_target(
         &state,
         mode,
         compose_file.as_deref(),
         supervisor_binary.as_deref(),
-        args,
+        operator_key_file.as_deref(),
+        repo_root.as_deref(),
     )
     .await
-    .map_err(|e| format!("{e:#}"))
+    .map_err(err_text)
 }
 
 #[tauri::command]
-async fn stop_validator(
-    state: State<'_, RuntimeState>,
-    mode: RuntimeMode,
-    compose_file: Option<String>,
+async fn get_runtime_status(
+    state: State<'_, SharedLifecycle>,
+    target_id: String,
 ) -> Result<RuntimeStatus, String> {
-    runtime::stop_validator(&state, mode, compose_file.as_deref())
+    lifecycle::status(&state, &target_id)
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(err_text)
+}
+
+#[tauri::command]
+async fn start_runtime(
+    state: State<'_, SharedLifecycle>,
+    target_id: String,
+) -> Result<RuntimeStatus, String> {
+    lifecycle::start(&state, &target_id).await.map_err(err_text)
+}
+
+/// Stop services but keep containers, networks and volumes.
+#[tauri::command]
+async fn stop_runtime(
+    state: State<'_, SharedLifecycle>,
+    target_id: String,
+) -> Result<RuntimeStatus, String> {
+    lifecycle::stop(&state, &target_id).await.map_err(err_text)
+}
+
+/// Remove a Compose project's containers and networks after explicit confirmation.
+#[tauri::command]
+async fn teardown_runtime(
+    state: State<'_, SharedLifecycle>,
+    target_id: String,
+    confirm_project: String,
+) -> Result<RuntimeStatus, String> {
+    lifecycle::teardown(&state, &target_id, &confirm_project)
+        .await
+        .map_err(err_text)
 }
 
 #[tauri::command]
 async fn get_runtime_logs(
-    state: State<'_, RuntimeState>,
-    mode: RuntimeMode,
-    compose_file: Option<String>,
+    state: State<'_, SharedLifecycle>,
+    target_id: String,
     tail: Option<usize>,
-) -> Result<Vec<String>, String> {
-    runtime::get_runtime_logs(&state, mode, compose_file.as_deref(), tail.unwrap_or(200))
+) -> Result<LogSnapshot, String> {
+    lifecycle::logs(&state, &target_id, tail.unwrap_or(200))
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(err_text)
+}
+
+#[tauri::command]
+async fn get_r7_logs(container_name: String, tail: Option<usize>) -> Result<LogSnapshot, String> {
+    lifecycle::r7_logs(&container_name, tail.unwrap_or(200))
+        .await
+        .map_err(err_text)
 }
 
 #[tauri::command]
@@ -115,15 +157,43 @@ fn check_ai_config(
     zones::check_ai_config_file(path.as_deref()).map_err(|e| format!("{e:#}"))
 }
 
+/// Load the AI config with its revision; text is returned only for a file
+/// that parses as `validator-ai.toml` and holds no inline secret.
 #[tauri::command]
-fn read_ai_config(config_path: String) -> Result<String, String> {
-    zones::read_ai_config_text(&PathBuf::from(config_path.trim())).map_err(|e| format!("{e:#}"))
+fn load_ai_config(config_path: String) -> Result<AiConfigDocument, String> {
+    zones::load_ai_config_document(&PathBuf::from(config_path.trim())).map_err(err_text)
+}
+
+/// Save only over the revision that was loaded, or create a missing file
+/// when `create_new` is set.
+#[tauri::command]
+fn save_ai_config(
+    config_path: String,
+    toml_text: String,
+    expected_revision: Option<String>,
+    create_new: bool,
+) -> Result<AiConfigDocument, String> {
+    zones::save_ai_config_document(
+        &PathBuf::from(config_path.trim()),
+        &toml_text,
+        expected_revision.as_deref(),
+        create_new,
+    )
+    .map_err(err_text)
 }
 
 #[tauri::command]
-fn save_ai_config(config_path: String, toml_text: String) -> Result<AiConfigCheckReportV1, String> {
-    zones::save_ai_config_text(&PathBuf::from(config_path.trim()), &toml_text)
-        .map_err(|e| format!("{e:#}"))
+async fn get_agent_config_revision(
+    operator_key_file: Option<String>,
+) -> Result<AgentConfigRevision, String> {
+    let key = operator_key_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    zones::running_agent_config_revision(key.as_deref())
+        .await
+        .map_err(err_text)
 }
 
 #[tauri::command]
@@ -152,7 +222,7 @@ async fn fetch_node_overview(node_url: String) -> Result<NodeOverview, String> {
 async fn fetch_quarantine_queue(
     node_url: String,
     indexer_url: Option<String>,
-) -> Result<QuarantineQueueV1, String> {
+) -> Result<QuarantineQueueView, String> {
     chain_client::fetch_quarantine_queue(&node_url, indexer_url.as_deref())
         .await
         .map_err(|e| format!("{e:#}"))
@@ -180,20 +250,114 @@ async fn fetch_package_evidence(
 }
 
 #[tauri::command]
-async fn start_sse_stream(
-    app: AppHandle,
-    sse: State<'_, SseStreamHandle>,
-    stream_url: String,
-) -> Result<(), String> {
-    chain_client::start_sse_stream(app, &sse, &stream_url)
-        .await
-        .map_err(|e| format!("{e:#}"))
+async fn get_build_info() -> buildinfo::BuildInfo {
+    buildinfo::build_info(runtime::creg_cli_on_disk()).await
+}
+
+/// Redacted support snapshot: build identity, environment and the current
+/// R7 health and admission views. No keys, tokens or file contents.
+#[tauri::command]
+async fn get_diagnostics() -> serde_json::Value {
+    diagnostics_snapshot().await
+}
+
+async fn diagnostics_snapshot() -> serde_json::Value {
+    let build = buildinfo::build_info(runtime::creg_cli_on_disk()).await;
+    let env = runtime::detect_environment().await;
+    let (health, admission) = tokio::join!(
+        runtime::get_r7_runtime_status(),
+        runtime::get_r7_admission()
+    );
+    let docker_version = command::run_bounded(
+        "docker",
+        ["version", "--format", "{{.Server.Version}}"],
+        std::time::Duration::from_secs(5),
+        4096,
+    )
+    .await
+    .ok()
+    .filter(|o| o.success)
+    .map(|o| o.stdout.trim().to_string());
+    serde_json::json!({
+        "schema": "creg.validator-console.diagnostics.v1",
+        "generated_at_unix_ms": http::now_unix_ms(),
+        "build": build,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "docker_server_version": docker_version,
+        "environment": {
+            "docker_available": env.docker_available,
+            "creg_cli_available": env.creg_cli_available,
+            "compose_file_detected": env.compose_file.is_some(),
+            "supervisor_detected": env.supervisor_binary.is_some(),
+        },
+        "r7_health": health.map_err(|e| format!("{e:#}")),
+        "r7_admission": admission.map_err(|e| format!("{e:#}")),
+    })
+}
+
+/// `--build-info <path>` / `--diagnostics <path>`: write JSON and exit
+/// without opening a window, for install smoke checks and support.
+pub fn run_headless(flag: &str, path: Option<&str>) -> i32 {
+    let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
+        eprintln!("{flag} needs an output path");
+        return 2;
+    };
+    let value = tauri::async_runtime::block_on(async {
+        match flag {
+            "--build-info" => {
+                serde_json::to_value(buildinfo::build_info(runtime::creg_cli_on_disk()).await)
+                    .unwrap_or_default()
+            }
+            _ => diagnostics_snapshot().await,
+        }
+    });
+    let text = serde_json::to_string_pretty(&value).unwrap_or_default() + "\n";
+    match std::fs::write(path, text) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("could not write {path}: {err}");
+            1
+        }
+    }
+}
+
+/// Publishes SSE status and events to the main window.
+struct WindowSseSink(AppHandle);
+
+impl sse::SseSink for WindowSseSink {
+    fn status(&self, status: &SseStatus) {
+        let _ = self.0.emit("creg://sse-state", status);
+    }
+    fn event(&self, event: &sse::SseEventPayload) {
+        let _ = self.0.emit("creg://sse-event", event);
+    }
 }
 
 #[tauri::command]
-async fn stop_sse_stream(sse: State<'_, SseStreamHandle>) -> Result<(), String> {
-    chain_client::stop_sse_stream(&sse).await;
-    Ok(())
+async fn start_sse_stream(
+    app: AppHandle,
+    sse: State<'_, SseManager>,
+    stream_url: String,
+) -> Result<SseStatus, String> {
+    let url = chain_client::validate_http_url(&stream_url).map_err(err_text)?;
+    Ok(sse.start(Arc::new(WindowSseSink(app)), url))
+}
+
+#[tauri::command]
+fn stop_sse_stream(app: AppHandle, sse: State<'_, SseManager>) -> SseStatus {
+    sse.stop(&WindowSseSink(app))
+}
+
+#[tauri::command]
+fn get_sse_status(sse: State<'_, SseManager>) -> SseStatus {
+    sse.status()
+}
+
+/// Admission for every running R7 validator, polled on its own cadence.
+#[tauri::command]
+async fn get_r7_admission() -> Result<Vec<R7AdmissionRow>, String> {
+    runtime::get_r7_admission().await.map_err(err_text)
 }
 
 fn build_main_window(
@@ -214,8 +378,8 @@ fn build_main_window(
 }
 
 pub fn run() {
-    let runtime_state = RuntimeState::default();
-    let sse_handle = SseStreamHandle::default();
+    let runtime_state: SharedLifecycle = SharedLifecycle::default();
+    let sse_handle = SseManager::default();
     let result = tauri::Builder::default()
         .setup(|app| {
             let window = match build_main_window(app, None) {
@@ -263,14 +427,18 @@ pub fn run() {
             detect_environment,
             open_validator_onboarding,
             get_r7_runtime_status,
+            resolve_runtime_target,
             get_runtime_status,
-            start_validator,
-            stop_validator,
+            start_runtime,
+            stop_runtime,
+            teardown_runtime,
             get_runtime_logs,
+            get_r7_logs,
             run_validator_doctor,
             check_ai_config,
-            read_ai_config,
+            load_ai_config,
             save_ai_config,
+            get_agent_config_revision,
             probe_ai_providers,
             fetch_node_overview,
             fetch_quarantine_queue,
@@ -278,6 +446,10 @@ pub fn run() {
             fetch_package_evidence,
             start_sse_stream,
             stop_sse_stream,
+            get_sse_status,
+            get_r7_admission,
+            get_build_info,
+            get_diagnostics,
         ])
         .run(tauri::generate_context!());
     if let Err(err) = result {
