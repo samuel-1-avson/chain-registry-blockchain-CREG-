@@ -47,4 +47,45 @@ fn main() {
         version.trim_start_matches('v')
     );
     println!("cargo:rerun-if-env-changed=CREG_RELEASE_VERSION");
+
+    // WP-1.4 (AUD-16): build provenance for `GET /v1/health`. Appended after the
+    // key handling above so the embedded signing policy is untouched.
+    println!("cargo:rerun-if-env-changed=CREG_BUILD_REVISION");
+    println!("cargo:rerun-if-env-changed=CREG_IMAGE_DIGEST");
+    let revision = env::var("CREG_BUILD_REVISION")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| git(&["rev-parse", "HEAD"]))
+        .unwrap_or_else(|| "unknown".to_string());
+    // Cargo exposes enabled features of this crate as `CARGO_FEATURE_*`.
+    let mut features: Vec<String> = env::vars()
+        .filter_map(|(key, _)| key.strip_prefix("CARGO_FEATURE_").map(str::to_string))
+        .map(|feature| feature.to_ascii_lowercase().replace('_', "-"))
+        .collect();
+    features.sort();
+    println!("cargo:rustc-env=CREG_NODE_GIT_REVISION={revision}");
+    println!(
+        "cargo:rustc-env=CREG_NODE_BUILD_FEATURES={}",
+        features.join(",")
+    );
+    println!(
+        "cargo:rustc-env=CREG_NODE_RELEASE_VERSION={}",
+        version.trim_start_matches('v')
+    );
+    // Local builds must re-embed the revision after a commit or checkout.
+    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={head}");
+    }
+}
+
+/// Runs git and returns trimmed stdout, or `None` when git is missing or fails.
+/// A missing git must not fail the build.
+fn git(args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git").args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|value| !value.is_empty())
 }
