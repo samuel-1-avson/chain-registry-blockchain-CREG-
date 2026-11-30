@@ -16,9 +16,17 @@ fn main() {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| git(&["rev-parse", "HEAD"]))
         .unwrap_or_else(|| "unknown".to_string());
+    // Empty `git status` output means clean, so this does not use `git()`,
+    // which treats empty output as "unavailable".
     let dirty = std::env::var("CREG_BUILD_DIRTY").ok().unwrap_or_else(|| {
-        git(&["status", "--porcelain", "--untracked-files=no", "--", "."])
-            .map_or("unknown".to_string(), |s| (!s.is_empty()).to_string())
+        Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=no", "--", "."])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map_or("unknown".to_string(), |out| {
+                (!out.stdout.iter().all(u8::is_ascii_whitespace)).to_string()
+            })
     });
     let release_version = std::env::var("CREG_RELEASE_VERSION")
         .ok()
