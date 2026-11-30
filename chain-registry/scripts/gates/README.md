@@ -70,7 +70,30 @@ appends the same lines to the summary log.
 
 ## Known baseline (2026-11-30)
 
-`test-workspace` and `test-prod-node` fail on five pre-existing tests recorded in the implementation
-WORKLOG: an `authority_adapter` test that panics "node runtime is required", `admission_rehearsal`
-needing `anvil`, a `pq_key_rotation_rehearsal` timeout, and `malicious_fixtures` expecting `SA001`.
-The runner is not the cause; the test gates stay red until those are fixed.
+The runner is green on `main` after the test fixes in PR #108: `cargo-deny` is the only `SKIP`
+(not installed in the image). Earlier in the day five tests failed; the causes were a tar harness
+that wrote sparse headers, missing `node`/`anvil` binaries in the container, a PQ-rotation timeout
+under load, and a legacy reconciliation test that production builds invalidate - all recorded in the
+implementation WORKLOG and fixed there.
+
+## Staged secret guard (R-03)
+
+`check-staged-secrets.sh` (and the `.cmd` twin) fail when the index contains key material:
+
+* a staged path ending in `.key` or `.pem`, or named `node.env`, `.env`, `operator-ipc-keys*.json`,
+  or anything under a `secrets/` directory (`.example` files are allowed);
+* a staged file with a 64-hex value assigned to a name containing `PRIVATE`, `PRIVKEY`, `SECRET`,
+  `SEED` or `MNEMONIC`.
+
+It prints paths, line numbers and variable names only - never a matched value. Install it as an
+opt-in pre-commit hook (it is not installed automatically):
+
+```
+# Git Bash / Linux
+ln -sf ../../scripts/gates/check-staged-secrets.sh .git/hooks/pre-commit
+
+# Windows, Git for Windows
+copy /Y chain-registry\scripts\gates\check-staged-secrets.cmd .git\hooks\pre-commit
+```
+
+Exit codes: `0` clean, `1` something was found, `2` not a git repository.
