@@ -46,8 +46,12 @@ validator requires coordination with the maintainer first.
 
 1. **Fork** the repo and create a branch: `git checkout -b <type>/<short-desc>`
    (e.g. `fix/rpc-pruned-history`, `docs/faucet-policy`).
-2. **Make the change.** Keep it small and focused; one concern per PR.
-3. **Test it** (commands below). Add or update tests for behavior changes.
+2. **Make the change.** One pull request per change: keep it small, focused
+   and reviewable. Do not mix a refactor with a behaviour change.
+3. **Test it** and run the local gates (below) *before* you open the PR. Add
+   or update tests for behaviour changes. While GitHub Actions is unavailable
+   no CI will catch a failing gate, so a PR whose gates were not run locally
+   is not ready for review.
 4. **Open a PR.** Reference the relevant issue ID from
    [chain-registry/DEEP_DIVE_ANALYSIS.md](chain-registry/DEEP_DIVE_ANALYSIS.md)
    when there is one. Describe what changed, why, and how you tested it.
@@ -96,6 +100,13 @@ Each gate prints `GATE <name> PASS|FAIL|SKIP`; the run ends with `SUMMARY: PASS`
   pages stay discoverable. One fact, one home — link, don't duplicate.
 * **Commits:** short imperative subject, e.g. `docs(testnet): record ...`
   or `fix(consensus): ...`.
+* **Secrets:** never commit key material or credentials — no `*.key`,
+  `node.env`, signing seeds, API tokens or `.env` files. Test fixtures use
+  throwaway keys only. If a secret reaches a commit, report it privately
+  (below); do not try to scrub history yourself.
+* **Sign-off:** a DCO (`Signed-off-by`) rule is under consideration but is
+  not enforced today. Check the latest maintainer instruction on your PR
+  before adding or omitting the trailer.
 
 ## Reporting bugs and security issues
 
