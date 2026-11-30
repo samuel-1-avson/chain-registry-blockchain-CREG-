@@ -447,13 +447,11 @@ async fn fetch_deltas_quorum(
                 responses.push(deltas);
             }
         }
-        let chunk_deltas = crate::l1_quorum::identical_response_with_quorum(
-            &responses,
-            endpoints.len(),
-        )
-        .ok_or_else(|| {
-            anyhow::anyhow!("configured L1 RPC endpoints did not reach staking-log quorum")
-        })?;
+        let chunk_deltas =
+            crate::l1_quorum::identical_response_with_quorum(&responses, endpoints.len())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("configured L1 RPC endpoints did not reach staking-log quorum")
+                })?;
         all_deltas.extend(chunk_deltas);
     }
     all_deltas.sort_by_key(|delta| (delta.block_height, delta.log_index));

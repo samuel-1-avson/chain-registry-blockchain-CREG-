@@ -715,7 +715,9 @@ impl Enrollment {
         }
         // Older R7 nodes expose the active identity in the top-level profile.
         if profile["in_active_set"].as_bool() != Some(true)
-            || !profile["status"].as_str().is_some_and(common::validator_status_is_active)
+            || !profile["status"]
+                .as_str()
+                .is_some_and(common::validator_status_is_active)
         {
             return Ok(None);
         }
@@ -826,25 +828,18 @@ impl Enrollment {
                 pairs.append_pair("node_id", nid);
             }
         }
-        let resp = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| None)?;
+        let resp = self.client.get(url).send().await.map_err(|_| None)?;
         let code = resp.status();
         if !code.is_success() {
             return Err(Some(code));
         }
-        resp.json::<AdmissionStatusReport>()
-            .await
-            .map_err(|_| None)
+        resp.json::<AdmissionStatusReport>().await.map_err(|_| None)
     }
 
     async fn observe_vote(&self, local_origin: Option<&Url>) -> Option<u64> {
         let mut seen = self.vote_height.lock().await;
         if seen.is_none() {
-            for base in std::iter::once(&self.network).chain(local_origin.into_iter()) {
+            for base in std::iter::once(&self.network).chain(local_origin) {
                 if let Ok(recent) = self
                     .get::<RecentBlocks>(base, "/v1/public/blocks?limit=20")
                     .await
@@ -1033,8 +1028,7 @@ async fn status(
         }
         _ => None,
     };
-    let local_reachable =
-        local_node != LOCAL_NODE_UNAVAILABLE && local_node != LOCAL_NODE_MISMATCH;
+    let local_reachable = local_node != LOCAL_NODE_UNAVAILABLE && local_node != LOCAL_NODE_MISMATCH;
     let (net_admission_res, local_admission_res) = tokio::join!(
         state.fetch_admission_report(&state.network, Some(&identity.evm_address), None),
         async {
@@ -1102,15 +1096,15 @@ async fn status(
         }
     }
 
-    let should_observe_vote =
-        admitted || admission.as_ref().is_some_and(|a| a.voting_activation_height.is_some());
+    let should_observe_vote = admitted
+        || admission
+            .as_ref()
+            .is_some_and(|a| a.voting_activation_height.is_some());
     let vote_height = admission
         .as_ref()
         .and_then(|a| a.first_finalized_vote_height)
         .or(if should_observe_vote {
-            state
-                .observe_vote(local_reachable.then_some(origin))
-                .await
+            state.observe_vote(local_reachable.then_some(origin)).await
         } else {
             None
         });
@@ -1390,7 +1384,10 @@ pub async fn run(
         );
         if let Some(binding) = binding? {
             anyhow::ensure!(
-                state.config.public_key.eq_ignore_ascii_case(&binding.ed25519_pubkey),
+                state
+                    .config
+                    .public_key
+                    .eq_ignore_ascii_case(&binding.ed25519_pubkey),
                 "The local key file does not match the certified public key for {}",
                 state.config.node_id
             );
@@ -1479,7 +1476,7 @@ pub async fn show_status(
             .send()
             .await
             .ok()
-            .and_then(|r| if r.status().is_success() { Some(r) } else { None })
+            .filter(|r| r.status().is_success())
     } else {
         None
     };
@@ -1625,11 +1622,17 @@ pub async fn show_status(
     }
     for app in &report.applicants {
         println!("\n  Applicant {} ({})", app.node_id, app.applicant);
-        println!("    Stage:             {} — {}", app.stage, app.stage_reason);
+        println!(
+            "    Stage:             {} — {}",
+            app.stage, app.stage_reason
+        );
         if app.registration_conflict {
             println!("    Registration:      metadata does not match the certified validator");
         }
-        println!("    L1 staking:        {} ({} tCREG)", app.staking_state, app.stake_creg);
+        println!(
+            "    L1 staking:        {} ({} tCREG)",
+            app.staking_state, app.stake_creg
+        );
         println!(
             "    Sepolia approvals: {}/{}",
             app.l1_approvals_collected, app.l1_approvals_required
@@ -2146,7 +2149,14 @@ mod tests {
             .await
             .expect_err("certified identity mismatch must prevent signing");
         assert_eq!(error.0, StatusCode::CONFLICT);
-        assert!(challenge(State(state), Json(Wallet { address: wallet.into() })).await.is_ok());
+        assert!(challenge(
+            State(state),
+            Json(Wallet {
+                address: wallet.into()
+            })
+        )
+        .await
+        .is_ok());
         task.abort();
     }
 
@@ -2184,7 +2194,10 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        assert!(csp.contains("img-src 'self' data:"), "unexpected csp: {csp}");
+        assert!(
+            csp.contains("img-src 'self' data:"),
+            "unexpected csp: {csp}"
+        );
         let html = index_resp.text().await.unwrap();
         assert!(html.contains("id=\"wallet-list\""));
         assert!(html.contains("id=\"switch-account\""));

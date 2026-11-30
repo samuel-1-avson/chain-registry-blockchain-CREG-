@@ -2543,10 +2543,18 @@ fn execute_palette_id(app: &mut App, id: &str) -> bool {
             });
             match launched {
                 Ok(mut child) => {
-                    std::thread::spawn(move || { let _ = child.wait(); });
-                    app.push_toast(ToastKind::Info, "Opening R7 validator onboarding in your browser");
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    app.push_toast(
+                        ToastKind::Info,
+                        "Opening R7 validator onboarding in your browser",
+                    );
                 }
-                Err(error) => app.push_toast(ToastKind::Error, format!("Could not open validator onboarding: {error}")),
+                Err(error) => app.push_toast(
+                    ToastKind::Error,
+                    format!("Could not open validator onboarding: {error}"),
+                ),
             }
         }
         "consensus" => app.current_view = View::Consensus,

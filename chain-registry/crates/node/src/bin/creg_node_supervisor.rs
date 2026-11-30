@@ -363,9 +363,11 @@ fn spawn_contained_zone(
         }
     }
 
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .with_context(|| format!("spawn zone '{name}' from {}", bin_path.display()))?;
+    #[cfg(windows)]
+    let mut child = child;
 
     #[cfg(windows)]
     let job = match attach_child_death_containment(&child) {
