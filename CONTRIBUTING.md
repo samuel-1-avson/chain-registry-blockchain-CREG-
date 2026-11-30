@@ -71,6 +71,18 @@ cargo fmt --all -- --check
 make sure it passes the supply-chain policy in
 [chain-registry/config/supply-chain/policy.toml](chain-registry/config/supply-chain/policy.toml).
 
+### Running the full gate set locally
+
+When GitHub Actions is unavailable, one command runs every gate and prints a summary:
+
+* Windows: `chain-registry\scripts\gates\run-gates-windows.cmd`
+* Linux or inside the test container: `bash chain-registry/scripts/gates/run-linux-gates.sh`
+
+Each gate prints `GATE <name> PASS|FAIL|SKIP`; the run ends with `SUMMARY: PASS` or
+`SUMMARY: FAIL (...)`, exits non-zero on failure, and the Windows wrapper records the summary under
+`%USERPROFILE%\.cargo-targets\phase0-logs`. Gate list, prerequisites and the differences from CI:
+[chain-registry/scripts/gates/README.md](chain-registry/scripts/gates/README.md).
+
 ## Conventions
 
 * **Rust:** `cargo fmt` and Clippy with `-D warnings` must pass. Follow the

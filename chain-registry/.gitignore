@@ -24,6 +24,7 @@
 !testnet/spec-server/README.md
 !testnet/sepolia-nethermind/README.md
 !k8s/README.md
+!scripts/gates/README.md
 !hub/content/**/*.md
 !config/weak-subjectivity/README.md
 !tools/authority-adapters/README.md
