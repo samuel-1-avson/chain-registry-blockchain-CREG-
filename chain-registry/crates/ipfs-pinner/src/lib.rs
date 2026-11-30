@@ -31,6 +31,9 @@ pub struct PinningConfig {
     pub ipfs_url: String,
     /// Ethereum RPC endpoint
     pub eth_rpc: String,
+    /// Independent fallback endpoints for `eth_rpc` (strict-majority reads).
+    #[serde(default)]
+    pub eth_rpc_fallbacks: Vec<String>,
     /// PinningRewards contract address
     pub contract_address: String,
     /// Node operator's Ethereum private key
@@ -55,6 +58,7 @@ impl Default for PinningConfig {
         Self {
             ipfs_url: "http://localhost:5001".to_string(),
             eth_rpc: "http://localhost:8545".to_string(),
+            eth_rpc_fallbacks: Vec::new(),
             contract_address: "0x0000000000000000000000000000000000000000".to_string(),
             operator_key: String::new(),
             min_stake: 1_000_000_000_000_000_000_000, // 1000 CREG

@@ -157,12 +157,34 @@ impl PinningRewardsClient {
         }
     }
 
+    /// Build the client from the pinner configuration, carrying its
+    /// `eth_rpc_fallbacks` into the failover transport (WP-3.5, AUD-24).
+    pub fn from_config(config: &crate::PinningConfig) -> Self {
+        Self::new(
+            config.eth_rpc.clone(),
+            config.contract_address.clone(),
+            config.operator_key.clone(),
+        )
+        .with_fallback_rpc_urls(config.eth_rpc_fallbacks.clone())
+    }
+
     /// Add independent fallback endpoints. Contract reads then need a strict
     /// majority of all configured endpoints (configure none, or at least two
     /// fallbacks for a quorum of three).
     pub fn with_fallback_rpc_urls(mut self, fallback_rpc_urls: Vec<String>) -> Self {
         self.fallback_rpc_urls = fallback_rpc_urls;
         self
+    }
+
+    #[cfg(test)]
+    fn configured_endpoint_count(&self) -> Result<usize> {
+        let urls = common::l1_rpc::parse_rpc_endpoints(
+            &self.rpc_url,
+            &self.fallback_rpc_urls.join(","),
+            "pinning rewards RPC URL",
+            "pinning rewards fallback RPC URLs",
+        )?;
+        Ok(urls.len())
     }
 
     fn l1_provider(&self) -> Result<RootProvider<FailoverTransport>> {
@@ -489,5 +511,32 @@ impl PinningContract for PinningRewardsClient {
             ._0;
 
         u128::try_from(rewards_pool).context("Rewards pool balance exceeds u128")
+    }
+}
+
+#[cfg(test)]
+mod config_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn config_fallbacks_reach_the_failover_transport() {
+        let mut config = crate::PinningConfig::default();
+        let single = PinningRewardsClient::from_config(&config);
+        assert_eq!(single.configured_endpoint_count().unwrap(), 1);
+
+        config.eth_rpc = "https://primary.example".to_string();
+        config.eth_rpc_fallbacks = vec![
+            "https://fallback-a.example".to_string(),
+            "https://fallback-b.example".to_string(),
+        ];
+        let multi = PinningRewardsClient::from_config(&config);
+        assert_eq!(multi.configured_endpoint_count().unwrap(), 3);
+        assert!(multi.l1_provider().is_ok());
+
+        // One provider cannot be counted twice toward a quorum: a fallback on
+        // the primary host collapses into the primary endpoint.
+        config.eth_rpc_fallbacks = vec!["https://primary.example".to_string()];
+        let duplicate = PinningRewardsClient::from_config(&config);
+        assert_eq!(duplicate.configured_endpoint_count().unwrap(), 1);
     }
 }

@@ -13,7 +13,10 @@ use alloy::{
 use async_trait::async_trait;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    },
     time::Instant,
 };
 
@@ -575,4 +578,99 @@ async fn the_signer_refuses_a_chain_id_mismatch() {
     )
     .await;
     assert!(result.is_err());
+}
+
+/// A ledger that can simulate a persistence outage (WP-3.5, AUD-24): a row
+/// must never reach the network unless it was written first.
+#[derive(Clone)]
+struct FailingLedger {
+    inner: InMemoryNonceLedger,
+    fail_writes: Arc<AtomicBool>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl FailingLedger {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryNonceLedger::new(),
+            fail_writes: Arc::new(AtomicBool::new(true)),
+            writes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn recover(&self) {
+        self.fail_writes.store(false, Ordering::SeqCst);
+    }
+
+    fn write_attempts(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl NonceLedger for FailingLedger {
+    async fn acquire_writer(&self, key: SignerKey) -> anyhow::Result<Box<dyn WriterLease>> {
+        self.inner.acquire_writer(key).await
+    }
+
+    async fn highest_nonce(&self, key: SignerKey) -> anyhow::Result<Option<u64>> {
+        self.inner.highest_nonce(key).await
+    }
+
+    async fn insert(&self, tx: &LedgerTx) -> anyhow::Result<()> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.fail_writes.load(Ordering::SeqCst) {
+            anyhow::bail!("ledger is unavailable");
+        }
+        self.inner.insert(tx).await
+    }
+
+    async fn update(&self, tx: &LedgerTx) -> anyhow::Result<()> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            anyhow::bail!("ledger is unavailable");
+        }
+        self.inner.update(tx).await
+    }
+
+    async fn get(&self, key: SignerKey, request_id: &str) -> anyhow::Result<Option<LedgerTx>> {
+        self.inner.get(key, request_id).await
+    }
+
+    async fn open(&self, key: SignerKey) -> anyhow::Result<Vec<LedgerTx>> {
+        self.inner.open(key).await
+    }
+}
+
+#[tokio::test]
+async fn persistence_failure_prevents_broadcast() {
+    let chain = MockChain::new();
+    let ledger = FailingLedger::new();
+    let (handle, _task) = SignerActor::spawn(
+        Zeroizing::new(TEST_KEY.to_string()),
+        CHAIN_ID,
+        Arc::clone(&chain),
+        Arc::new(ledger.clone()),
+        fast_config(),
+    )
+    .await
+    .unwrap();
+
+    let error = handle.submit(request("persist-1")).await.unwrap_err();
+    assert!(matches!(error, SubmitError::Unavailable(_)), "{error:?}");
+    assert_eq!(
+        ledger.write_attempts(),
+        1,
+        "the signer must persist the signed row before broadcasting"
+    );
+    assert!(
+        chain.outcomes().is_empty(),
+        "nothing may be broadcast when the ledger write fails"
+    );
+    assert!(handle.status("persist-1").await.unwrap().is_none());
+
+    // Once the ledger is back the same request id goes through on nonce 0.
+    ledger.recover();
+    let ticket = handle.submit(request("persist-1")).await.unwrap();
+    assert_eq!(ticket.nonce, 0);
+    assert_eq!(chain.outcomes().len(), 1);
 }
