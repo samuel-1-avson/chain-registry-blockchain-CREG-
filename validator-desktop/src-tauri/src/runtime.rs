@@ -376,9 +376,12 @@ fn find_binary_on_disk(repo_root: Option<&Path>, names: &[&str]) -> Option<Strin
         dirs_to_check.push(creg_target.join("debug"));
     }
     if let Some(root) = repo_root {
-        dirs_to_check.push(root.join("chain-registry").join("dist-bin"));
+        // A checkout that has built the CLI must use its own build first: the
+        // shipped `dist-bin` copy can predate flags the console passes, e.g.
+        // `validator onboard --manage-existing` (WP-6.1 tab check).
         dirs_to_check.push(root.join("chain-registry").join("target").join("release"));
         dirs_to_check.push(root.join("chain-registry").join("target").join("debug"));
+        dirs_to_check.push(root.join("chain-registry").join("dist-bin"));
     }
 
     for name in names {
@@ -542,6 +545,24 @@ mod tests {
             state,
             label_pubkey,
         })
+    }
+
+    #[test]
+    fn repo_target_build_wins_over_the_shipped_dist_bin() {
+        let root = std::env::temp_dir().join(format!("creg-cli-search-{}", std::process::id()));
+        let dist = root.join("chain-registry").join("dist-bin");
+        let debug = root.join("chain-registry").join("target").join("debug");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::create_dir_all(&debug).unwrap();
+        let name = "creg-cli-search-probe";
+        let exe = format!("{name}{}", if cfg!(windows) { ".exe" } else { "" });
+        std::fs::write(dist.join(&exe), b"stale").unwrap();
+        std::fs::write(debug.join(&exe), b"fresh").unwrap();
+        assert_eq!(
+            find_binary_on_disk(Some(&root), &[name]),
+            Some(debug.join(&exe).display().to_string())
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
