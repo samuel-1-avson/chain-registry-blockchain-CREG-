@@ -1022,6 +1022,96 @@ mod tests {
     }
 
     #[test]
+    fn commit_survives_open_existing_and_a_conflicting_commit_is_refused() {
+        let dir = tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[45; 32]);
+        let (validator_id, pubkey) = identity(&key);
+        let genesis = "aa".repeat(32);
+        let parent = "bb".repeat(32);
+        let value = "cc".repeat(32);
+        let message = consensus::pbft::pbft_signature_message("commit", &value);
+        let signature = hex::encode(key.sign(message.as_bytes()).to_bytes());
+        {
+            let journal =
+                PbftSigningJournal::open(dir.path(), &genesis, &validator_id, &pubkey).unwrap();
+            journal
+                .record_decision(
+                    PbftVotePhase::Commit,
+                    9,
+                    &parent,
+                    0,
+                    &value,
+                    &message,
+                    &signature,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // A restarted process re-opens the bound journal without creating it.
+        let recovered =
+            PbftSigningJournal::open_existing(dir.path(), &genesis, &validator_id, &pubkey)
+                .unwrap();
+        let original = recovered.recovered_commits().unwrap();
+        assert_eq!(original.len(), 1);
+        let (height, prev, value_hash, recovered_signature, pq_signature) = &original[0];
+        assert_eq!(*height, 9);
+        assert_eq!(prev, &parent);
+        assert_eq!(value_hash, &value);
+        assert_eq!(recovered_signature, &signature);
+        assert!(pq_signature.is_none());
+
+        // A conflicting COMMIT for the same height and parent is refused even
+        // from a later view.
+        let conflicting_value = "dd".repeat(32);
+        let conflicting_message =
+            consensus::pbft::pbft_signature_message("commit", &conflicting_value);
+        assert!(recovered
+            .record_decision(
+                PbftVotePhase::Commit,
+                9,
+                &parent,
+                1,
+                &conflicting_value,
+                &conflicting_message,
+                &hex::encode(key.sign(conflicting_message.as_bytes()).to_bytes()),
+                None,
+            )
+            .is_err());
+
+        // So is the same value under a different parent (a chain rollback).
+        let other_parent = "ee".repeat(32);
+        assert!(recovered
+            .record_decision(
+                PbftVotePhase::Commit,
+                9,
+                &other_parent,
+                0,
+                &value,
+                &message,
+                &signature,
+                None,
+            )
+            .is_err());
+
+        // Replaying the original decision is idempotent, and nothing extra was
+        // written by the refused attempts.
+        assert!(recovered
+            .record_decision(
+                PbftVotePhase::Commit,
+                9,
+                &parent,
+                0,
+                &value,
+                &message,
+                &signature,
+                None,
+            )
+            .is_ok());
+        assert_eq!(recovered.recovered_commits().unwrap(), original);
+    }
+
+    #[test]
     fn local_view_lock_survives_restart_and_blocks_stale_prepare() {
         let dir = tempdir().unwrap();
         let key = SigningKey::from_bytes(&[43; 32]);
