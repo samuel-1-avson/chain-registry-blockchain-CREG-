@@ -1,5 +1,7 @@
 # CREG Ecosystem Re-Architecture: Status Handoff (2026-11-23)
 
+> **Superseded (2026-12-01).** This handoff says increments 2-7 are not done; they have since been implemented. The current commit map is in [ADR-019 Section 13](../adr/ADR-019-AGENTIC-ECOSYSTEM-REARCHITECTURE.md#13-implementation-status). Kept for history; do not use it as current status.
+
 > **For the next prompt or agent:** this file records what was done, what was found, what is verified, and what is still open for the ADR-019 ecosystem re-architecture. Read it first. Then read:
 > - [`docs/adr/ADR-019-AGENTIC-ECOSYSTEM-REARCHITECTURE.md`](../adr/ADR-019-AGENTIC-ECOSYSTEM-REARCHITECTURE.md): the plan. §9 lists the increments, §11 the open decisions and §13 the Increment 1 status.
 > - [`docs/architecture/ECOSYSTEM_DEEP_DIVE_AUDIT.md`](../architecture/ECOSYSTEM_DEEP_DIVE_AUDIT.md): findings `ECA-01` to `ECA-42` with evidence and line references.
