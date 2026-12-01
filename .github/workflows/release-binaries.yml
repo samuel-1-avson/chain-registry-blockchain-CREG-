@@ -114,7 +114,7 @@ jobs:
         shell: bash
         run: |
           cargo build --locked --release \
-            --package chain-registry-cli --bin creg \
+            --package chain-registry-cli --bins \
             --features common/phase-c-canonical-transactions
 
       - name: Build CLI (Windows)
@@ -122,7 +122,7 @@ jobs:
         shell: pwsh
         run: |
           cargo build --locked --release `
-            --package chain-registry-cli --bin creg `
+            --package chain-registry-cli --bins `
             --features common/phase-c-canonical-transactions
 
       - name: Smoke-test binaries and signed chain spec (Unix)
@@ -154,9 +154,10 @@ jobs:
           rm -rf bundle release
           mkdir -p bundle/testnet release
           install -m 0755 target/release/creg bundle/creg
+          for shim in npm pip cargo-shim gem mvn; do install -m 0755 "target/release/$shim" "bundle/$shim"; done
           install -m 0644 testnet/phase-c/r7/chain-spec.json bundle/testnet/chain-spec.sepolia.json
           install -m 0644 testnet/phase-c/r7/chain-spec.json.sig bundle/testnet/chain-spec.sepolia.json.sig
-          tar -czf "release/chain-registry-${RELEASE_VERSION}-${{ matrix.platform }}.tar.gz" -C bundle creg testnet
+          tar -czf "release/chain-registry-${RELEASE_VERSION}-${{ matrix.platform }}.tar.gz" -C bundle creg npm pip cargo-shim gem mvn testnet
 
       - name: Package Windows release
         if: matrix.os == 'windows-latest'
@@ -167,6 +168,7 @@ jobs:
           Remove-Item $bundle,$release -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $bundle,$release,"$bundle\testnet" | Out-Null
           Copy-Item target\release\creg.exe "$bundle\creg.exe"
+          foreach ($shim in 'npm','pip','cargo-shim','gem','mvn') { Copy-Item "target\release\$shim.exe" "$bundle\$shim.exe" }
           Copy-Item testnet\phase-c\r7\chain-spec.json "$bundle\testnet\chain-spec.sepolia.json"
           Copy-Item testnet\phase-c\r7\chain-spec.json.sig "$bundle\testnet\chain-spec.sepolia.json.sig"
           Compress-Archive -Path "$bundle\*" -DestinationPath "$release\chain-registry-$env:RELEASE_VERSION-${{ matrix.platform }}.zip" -CompressionLevel Optimal
