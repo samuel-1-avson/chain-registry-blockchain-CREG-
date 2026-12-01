@@ -126,5 +126,9 @@ path = "tests/hybrid_activation_rehearsal.rs"
 name = "pq_key_rotation_rehearsal"
 path = "tests/pq_key_rotation_rehearsal.rs"
 
+[[test]]
+name = "commit_crash_replay"
+path = "tests/commit_crash_replay.rs"
+
 [lints]
 workspace = true
