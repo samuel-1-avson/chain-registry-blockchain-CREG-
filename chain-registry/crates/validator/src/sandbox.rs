@@ -9,8 +9,9 @@
 
 use crate::bundle::AnalysisBundleSet;
 use crate::kernel_sandbox::{
-    detect_firecracker_ready, detect_nsjail_ready, run_firecracker_sandbox,
-    run_nsjail_sandbox_strict, KernelBehaviorGraphV1, TriggerSpecV1,
+    detect_firecracker_ready, detect_nsjail_ready, nsjail_self_test, run_firecracker_sandbox,
+    run_nsjail_sandbox_strict, KernelBehaviorGraphV1, TriggerSpecV1, SB_ENGINE_FAILED,
+    SB_OUTPUT_FLOOD,
 };
 use anyhow::Result;
 use common::{Finding, FindingSeverity, PackageManifest};
@@ -60,9 +61,37 @@ pub struct SandboxStatus {
     pub degraded: bool,
     /// Human-readable status note for operators.
     pub note: String,
+    /// Set when an engine is installed but its startup self-test failed, so it
+    /// cannot run packages (SBX-38). `isolated` is false in that case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_test_error: Option<String>,
 }
 
 static SANDBOX_STATUS: tokio::sync::OnceCell<SandboxStatus> = tokio::sync::OnceCell::const_new();
+
+/// Policy bundles under which sandbox findings count toward the vote. Empty
+/// until a sandbox build has passed the corpus gates and the coordinated
+/// promotion (implementation plan, section 2): until then every validator
+/// treats sandbox findings as advisory, so they cannot split `evidence_digest`.
+pub const SANDBOX_ENFORCING_POLICY_BUNDLES: &[&str] = &[];
+
+/// Engine-level sandbox finding ids that are advisory while sandbox findings
+/// are not enforced. All `KB-*` kernel-behaviour findings are covered as well.
+pub const SHADOW_SANDBOX_FINDING_IDS: &[&str] = &[SB_ENGINE_FAILED, SB_OUTPUT_FLOOD];
+
+/// True when the active policy bundle enforces sandbox findings.
+pub fn sandbox_findings_enforced() -> bool {
+    let bundle = AnalysisBundleSet::current().policy_bundle_id;
+    SANDBOX_ENFORCING_POLICY_BUNDLES.contains(&bundle.trim())
+}
+
+/// True for sandbox findings that are advisory under the active policy bundle:
+/// reported, but excluded from the deterministic score, the evidence digest and
+/// rejection reasons.
+pub fn is_shadow_sandbox_finding(id: &str) -> bool {
+    (id.starts_with("KB-") || SHADOW_SANDBOX_FINDING_IDS.contains(&id))
+        && !sandbox_findings_enforced()
+}
 
 /// Detect (once per process) which sandbox engine this node will use.
 pub async fn engine_status() -> SandboxStatus {
@@ -148,6 +177,7 @@ async fn detect_engine_status() -> SandboxStatus {
             isolated: true,
             degraded: false,
             note: "Tier 1 Firecracker microVM + jailer + in-guest eBPF CO-RE".into(),
+            self_test_error: None,
         };
     }
 
@@ -157,12 +187,45 @@ async fn detect_engine_status() -> SandboxStatus {
     )
     .await
     {
-        return SandboxStatus {
-            engine: "nsjail".into(),
-            dev_bypass,
-            isolated: true,
-            degraded: false,
-            note: "Tier 2 hardened nsjail + seccomp-BPF + digest-pinned Alpine rootfs".into(),
+        let advisory = if sandbox_findings_enforced() {
+            "sandbox findings are enforced"
+        } else {
+            "sandbox findings are advisory"
+        };
+        return match nsjail_self_test(
+            cfg.nsjail_config_path.as_deref(),
+            cfg.rootfs_base_dir.as_deref(),
+        )
+        .await
+        {
+            Ok(()) => SandboxStatus {
+                engine: "nsjail".into(),
+                dev_bypass,
+                isolated: true,
+                degraded: false,
+                note: format!(
+                    "Tier 2 nsjail self-test passed (seccomp policy compiles, jail starts, digest-pinned rootfs). \
+                     Behavioural telemetry is limited to seccomp kills and stdio canaries; {advisory}."
+                ),
+                self_test_error: None,
+            },
+            Err(reason) => {
+                tracing::error!(
+                    "Tier 2 nsjail is installed but its self-test failed; packages will not execute: {}",
+                    reason
+                );
+                SandboxStatus {
+                    engine: "nsjail".into(),
+                    dev_bypass,
+                    isolated: false,
+                    degraded: true,
+                    note: format!(
+                        "Tier 2 nsjail is installed but its self-test failed, so packages are not executed \
+                         (each run records SB-ENGINE-FAILED; {advisory}): {reason}"
+                    ),
+                    self_test_error: Some(reason),
+                }
+            }
         };
     }
 
@@ -173,6 +236,7 @@ async fn detect_engine_status() -> SandboxStatus {
             isolated: false,
             degraded: true,
             note: "CREG_DEV_SANDBOX=true — behavioural analysis skipped; every package receives SB012 (High). Local development only.".into(),
+            self_test_error: None,
         };
     }
 
@@ -182,6 +246,7 @@ async fn detect_engine_status() -> SandboxStatus {
         isolated: false,
         degraded: true,
         note: "no isolated sandbox engine available (Firecracker/hardened nsjail missing) — non-WASM packages fail closed and this validator abstains".into(),
+        self_test_error: None,
     }
 }
 
@@ -472,9 +537,11 @@ fn result_from_graph(
     graph: KernelBehaviorGraphV1,
     exit_code: i32,
     wall_time_ms: u64,
+    extra_findings: Vec<Finding>,
 ) -> SandboxResult {
     let engine_used = graph.tier.as_engine_name().to_string();
-    let findings = graph.into_findings();
+    let mut findings = graph.into_findings();
+    findings.extend(extra_findings);
     let observed_network_hosts = graph
         .network_events
         .iter()
@@ -579,7 +646,12 @@ pub async fn run_with_trigger(
         .await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let outcome = outcome?;
-        let result = result_from_graph(outcome.graph, outcome.exit_code, outcome.wall_time_ms);
+        let result = result_from_graph(
+            outcome.graph,
+            outcome.exit_code,
+            outcome.wall_time_ms,
+            Vec::new(),
+        );
         cache_result(&cache_key, &result);
         return Ok(result);
     }
@@ -604,7 +676,12 @@ pub async fn run_with_trigger(
         .await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let outcome = outcome?;
-        let result = result_from_graph(outcome.graph, outcome.exit_code, outcome.wall_time_ms);
+        let result = result_from_graph(
+            outcome.graph,
+            outcome.exit_code,
+            outcome.wall_time_ms,
+            outcome.extra_findings,
+        );
         cache_result(&cache_key, &result);
         return Ok(result);
     }

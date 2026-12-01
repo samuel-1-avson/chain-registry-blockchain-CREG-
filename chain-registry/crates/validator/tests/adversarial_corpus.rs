@@ -506,9 +506,11 @@ async fn adv_dummy_wasm_bypass() {
     );
 
     // If CREG_DEV_SANDBOX is unset on a host without Firecracker/nsjail, mixed npm package fails closed.
+    // (An installed engine whose self-test fails is not "absent": it runs and
+    // records SB-ENGINE-FAILED instead.)
     if std::env::var("CREG_DEV_SANDBOX").is_err() {
         let status = validator::sandbox::engine_status().await;
-        if !status.isolated {
+        if status.engine == "none" {
             assert!(
                 validator::sandbox::run(&npm_pkg, &mixed_npm_tgz, &PackageManifest::default())
                     .await
