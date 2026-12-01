@@ -1918,7 +1918,6 @@ dependencies = [
 name = "chain-registry-node"
 version = "0.1.0"
 dependencies = [
- "aes-gcm",
  "alloy",
  "anyhow",
  "arc-swap",
