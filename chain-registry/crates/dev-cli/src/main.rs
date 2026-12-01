@@ -90,6 +90,10 @@ enum AdvancedCommands {
         /// Ecosystem
         #[arg(short, long, default_value = "npm")]
         ecosystem: String,
+        /// Report "unconfigured" instead of failing when no validator
+        /// WASM module is configured (never reported as a pass)
+        #[arg(long)]
+        allow_unconfigured: bool,
     },
     /// Run full advanced validation pipeline
     FullValidate {
@@ -104,6 +108,10 @@ enum AdvancedCommands {
         /// Ecosystem
         #[arg(short, long, default_value = "npm")]
         ecosystem: String,
+        /// Report "unconfigured" instead of failing when no validator
+        /// WASM module is configured (never reported as a pass)
+        #[arg(long)]
+        allow_unconfigured: bool,
     },
 }
 
@@ -170,8 +178,16 @@ async fn main() -> Result<()> {
                 name,
                 version,
                 ecosystem,
+                allow_unconfigured,
             } => {
-                let result = advanced::wasm_validate(&tarball, &name, &version, &ecosystem).await?;
+                let result = advanced::wasm_validate(
+                    &tarball,
+                    &name,
+                    &version,
+                    &ecosystem,
+                    allow_unconfigured,
+                )
+                .await?;
                 if json_out {
                     println!(
                         "{}",
@@ -199,6 +215,7 @@ async fn main() -> Result<()> {
                 name,
                 version,
                 ecosystem,
+                allow_unconfigured,
             } => {
                 println!("Running full advanced validation pipeline...");
                 println!("\n[1/2] ML-based threat detection...");
@@ -209,13 +226,29 @@ async fn main() -> Result<()> {
                 );
 
                 println!("\n[2/2] WASM sandbox validation...");
-                let wasm_result =
-                    advanced::wasm_validate(&tarball, &name, &version, &ecosystem).await?;
+                let wasm_result = advanced::wasm_validate(
+                    &tarball,
+                    &name,
+                    &version,
+                    &ecosystem,
+                    allow_unconfigured,
+                )
+                .await?;
                 println!(
                     "  Success: {} (Exit: {})",
                     wasm_result.success, wasm_result.exit_code
                 );
-                println!("\n{} Validation complete!", "✓".green().bold());
+                if wasm_result.success {
+                    println!("\n{} Validation complete!", "✓".green().bold());
+                } else {
+                    // Only reachable via explicit --allow-unconfigured:
+                    // say plainly that nothing was sandbox-validated.
+                    println!(
+                        "\n{} Validation incomplete (unconfigured): {}",
+                        "⚠".yellow().bold(),
+                        wasm_result.stderr
+                    );
+                }
             }
         },
         DevCommands::OsvSnapshot { command } => match command {
@@ -255,6 +288,12 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_cli_command_definition_is_valid() {
+        use clap::CommandFactory;
+        DevCli::command().debug_assert();
+    }
 
     #[test]
     fn dev_cli_parses_advanced_osv_and_stress_subcommands() {
