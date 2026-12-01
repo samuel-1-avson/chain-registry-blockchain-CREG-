@@ -33,7 +33,7 @@ fn print_node_connection_help() {
     eprintln!("  3. Use a public node (read-only):");
     eprintln!(
         "     {}",
-        "export CREG_NODE_URL=https://node.creg.dev".cyan()
+        "export CREG_NODE_URL=https://api.testnet.cregnet.dev".cyan()
     );
     eprintln!();
     eprintln!("  4. Run the setup wizard:");
@@ -104,7 +104,10 @@ fn print_general_help() {
     eprintln!("  • Check system health: {}", "creg doctor".cyan());
     eprintln!(
         "  • View documentation: {}",
-        "https://docs.creg.dev".cyan().underline()
+        // docs.creg.dev does not resolve (F-20); point at the repo docs index.
+        "https://github.com/samuel-1-avson/chain-registry-blockchain-CREG-/blob/HEAD/docs/README.md"
+            .cyan()
+            .underline()
     );
     eprintln!("  • Get command help: {}", "creg --help".cyan());
 }

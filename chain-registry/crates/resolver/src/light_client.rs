@@ -30,6 +30,12 @@ pub const DEFAULT_MAX_TIP_FUTURE_SKEW_SECS: i64 = 300;
 /// Environment toggle matching the Stage 5 `--require-v4-quorum` option.
 pub const REQUIRE_V4_QUORUM_ENV: &str = "CREG_REQUIRE_V4_QUORUM";
 
+/// Default location of the public R7 testnet chain spec, used when
+/// neither `CREG_CHAIN_SPEC_URL` nor `CREG_CHAIN_SPEC_PATH` is set.
+/// Trust comes from the binary-pinned signing key, not this URL.
+pub const DEFAULT_CHAIN_SPEC_URL: &str =
+    "https://spec.testnet.cregnet.dev/phase-c/r7/chain-spec.json";
+
 /// Runtime verification knobs for proof-carrying resolution (ADR-019 §4.1,
 /// decision #7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,14 +56,62 @@ impl Default for VerifyOptions {
     }
 }
 
+/// Environment override for the maximum proven-tip age, in seconds (F-01).
+pub const MAX_TIP_AGE_SECS_ENV: &str = "CREG_MAX_TIP_AGE_SECS";
+
+/// Parse a `CREG_MAX_TIP_AGE_SECS` value: a positive integer, else `None`
+/// (caller keeps the default — garbage can only keep the strict bound,
+/// never weaken it).
+fn parse_max_tip_age_secs(raw: Option<&str>) -> Option<i64> {
+    raw?.trim().parse::<i64>().ok().filter(|secs| *secs > 0)
+}
+
 impl VerifyOptions {
-    /// Load options using defaults and `CREG_REQUIRE_V4_QUORUM`.
+    /// Load options using defaults, `CREG_REQUIRE_V4_QUORUM`, and
+    /// `CREG_MAX_TIP_AGE_SECS`.
     pub fn from_env() -> Self {
-        Self {
+        let mut options = Self {
             require_v4_quorum: crate::install_gate::env_flag(REQUIRE_V4_QUORUM_ENV),
             ..Self::default()
+        };
+        if let Some(secs) =
+            parse_max_tip_age_secs(std::env::var(MAX_TIP_AGE_SECS_ENV).ok().as_deref())
+        {
+            options.max_tip_age_secs = secs;
         }
+        options
     }
+}
+
+/// The proven tip block is older than [`VerifyOptions::max_tip_age_secs`].
+///
+/// Typed so callers (install/status UX) can explain staleness honestly
+/// instead of reporting the chain as "unreachable" (F-01). The
+/// `Display` text intentionally keeps the historical wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleTipError {
+    pub age_secs: i64,
+    pub max_age_secs: i64,
+    pub tip_timestamp_unix: i64,
+    pub tip_height: Option<u64>,
+}
+
+impl std::fmt::Display for StaleTipError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "proven tip block is stale ({}s old > max {}s)",
+            self.age_secs, self.max_age_secs
+        )
+    }
+}
+
+impl std::error::Error for StaleTipError {}
+
+/// Extract a [`StaleTipError`] from anywhere in an anyhow error chain.
+pub fn stale_tip_from_error(err: &anyhow::Error) -> Option<StaleTipError> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<StaleTipError>().copied())
 }
 
 // ── Checkpoint ────────────────────────────────────────────────────────────────
@@ -86,6 +140,23 @@ impl Checkpoint {
             height: 0,
             hash: spec.canonical_genesis_block_for_client()?.hash(),
         })
+    }
+}
+
+/// Where the last verified chain spec is cached for offline
+/// comparison (`creg chain-spec diff`).
+pub fn cached_spec_path() -> Option<std::path::PathBuf> {
+    dirs::cache_dir().map(|dir| dir.join("creg").join("chain-spec.cached.json"))
+}
+
+/// Best-effort cache of a spec that has fully verified. Failures are
+/// ignored: caching must never fail verification itself.
+fn cache_verified_spec(raw: &str) {
+    if let Some(path) = cached_spec_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, raw);
     }
 }
 
@@ -120,8 +191,16 @@ pub async fn load_verified_chain_spec() -> Result<ChainSpec> {
             hybrid_signature,
         )
     } else {
+        // Default to the public R7 testnet spec so verification works
+        // out of the box; CREG_CHAIN_SPEC_URL / CREG_CHAIN_SPEC_PATH
+        // override for other networks (F-02). The fetched spec is
+        // still verified against the binary-pinned signing key below,
+        // so the default location is a convenience, not a trust root.
         let url = std::env::var("CREG_CHAIN_SPEC_URL")
-            .context("proof verification requires CREG_CHAIN_SPEC_URL or CREG_CHAIN_SPEC_PATH")?;
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_CHAIN_SPEC_URL.to_string());
         let spec_url = reqwest::Url::parse(&url)?;
         if spec_url.scheme() != "https" {
             bail!("chain-spec URL must use HTTPS");
@@ -195,7 +274,24 @@ pub async fn load_verified_chain_spec() -> Result<ChainSpec> {
             bail!("signed genesis differs from configured pin");
         }
     }
+    cache_verified_spec(&raw);
     Ok(spec)
+}
+
+/// The IPFS gateway named by the verified chain spec's `services`
+/// table, when the spec can be loaded and names one. Best-effort:
+/// `None` on any load failure (callers fall back to configured URLs).
+/// The gateway inherits the spec signature/pin checks, so it is as
+/// trustworthy as the trust root itself — and artifact bytes are
+/// still hash-verified by the downloader regardless of source.
+pub async fn spec_ipfs_gateway() -> Option<String> {
+    let spec = load_verified_chain_spec().await.ok()?;
+    let gateway = spec.services.ipfs_gateway.trim();
+    if gateway.is_empty() {
+        None
+    } else {
+        Some(gateway.trim_end_matches('/').to_string())
+    }
 }
 
 /// Derive the default block-zero checkpoint from the verified signed chain spec.
@@ -546,15 +642,19 @@ pub struct VerifiedProofBundle {
 
 fn verify_tip_freshness(
     tip_timestamp_unix: i64,
+    tip_height: Option<u64>,
     now: DateTime<Utc>,
     options: &VerifyOptions,
 ) -> Result<()> {
     let age = now.timestamp().saturating_sub(tip_timestamp_unix);
     if age > options.max_tip_age_secs {
-        bail!(
-            "proven tip block is stale ({age}s old > max {}s)",
-            options.max_tip_age_secs
-        );
+        return Err(StaleTipError {
+            age_secs: age,
+            max_age_secs: options.max_tip_age_secs,
+            tip_timestamp_unix,
+            tip_height,
+        }
+        .into());
     }
     if age < -options.max_tip_future_skew_secs {
         bail!(
@@ -1287,7 +1387,12 @@ pub fn verify_proof_bundle(
     if bundle.tip_header.timestamp.timestamp() != bundle.tip_timestamp_unix {
         bail!("proof bundle tip_timestamp_unix disagrees with tip header");
     }
-    verify_tip_freshness(bundle.tip_timestamp_unix, now, options)?;
+    verify_tip_freshness(
+        bundle.tip_timestamp_unix,
+        Some(bundle.tip_height),
+        now,
+        options,
+    )?;
 
     let timeline = AuthorityTimeline::from_spec_and_history(
         spec,
@@ -2436,6 +2541,53 @@ mod tests {
         .unwrap_err()
         .to_string()
         .contains("future"));
+    }
+
+    /// F-01: the staleness rejection is typed (so CLI UX can explain
+    /// it), and raising the bound via `VerifyOptions` accepts the
+    /// same bundle. Env parsing only accepts a positive integer.
+    #[test]
+    fn stale_tip_error_is_typed_and_bound_is_configurable() {
+        let fx = ProofFixture::new(Some(common::PHASE_C_CONSENSUS_ENCODING), Some(1));
+        let now = Utc::now();
+        let canonical = "npm:stale-pkg@1.0.0";
+        let rec = fx.record(canonical, PackageStatus::Verified);
+        let tx = fx.publish_authorized_tx(rec, 1);
+        let bundle = build_single_block_verified_bundle(
+            &fx,
+            canonical,
+            tx,
+            QuorumLabelV1::V4Quorum,
+            now - chrono::Duration::seconds(DEFAULT_MAX_TIP_AGE_SECS + 100),
+        );
+
+        let err = verify_proof_bundle(
+            canonical,
+            &bundle,
+            &fx.spec,
+            None,
+            &VerifyOptions::default(),
+            now,
+        )
+        .unwrap_err();
+        let stale = stale_tip_from_error(&err).expect("stale rejection must be typed");
+        assert_eq!(stale.max_age_secs, DEFAULT_MAX_TIP_AGE_SECS);
+        assert!(stale.age_secs > stale.max_age_secs);
+        assert_eq!(stale.tip_height, Some(bundle.tip_height));
+
+        let relaxed = VerifyOptions {
+            max_tip_age_secs: DEFAULT_MAX_TIP_AGE_SECS + 200,
+            ..VerifyOptions::default()
+        };
+        assert!(verify_proof_bundle(canonical, &bundle, &fx.spec, None, &relaxed, now).is_ok());
+
+        assert_eq!(parse_max_tip_age_secs(Some("7200")), Some(7200));
+        assert_eq!(parse_max_tip_age_secs(Some(" 60 ")), Some(60));
+        assert_eq!(parse_max_tip_age_secs(Some("0")), None);
+        assert_eq!(parse_max_tip_age_secs(Some("-5")), None);
+        assert_eq!(parse_max_tip_age_secs(Some("1h")), None);
+        assert_eq!(parse_max_tip_age_secs(Some("")), None);
+        assert_eq!(parse_max_tip_age_secs(None), None);
     }
 
     #[test]

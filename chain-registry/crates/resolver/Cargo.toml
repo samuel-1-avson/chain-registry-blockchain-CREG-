@@ -20,6 +20,7 @@ ed25519-dalek = { workspace = true }
 urlencoding   = { workspace = true }
 futures       = { workspace = true }
 dirs          = "5"
+which         = "6"
 # ECA-14: private per-download directories for verified artifacts.
 tempfile      = "3"
 

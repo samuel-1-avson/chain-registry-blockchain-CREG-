@@ -30,6 +30,12 @@ export CREG_NODE_URL=https://api.testnet.cregnet.dev
 ./target/release/creg doctor
 ```
 
+On Windows, build from a shell with the MSVC environment loaded (`vcvars64.bat`
+from Visual Studio Build Tools); `creg-node` also needs LLVM/libclang
+(`LIBCLANG_PATH`) for `librocksdb-sys` bindgen. The `creg` CLI alone needs
+no libclang — `cargo build -p chain-registry-cli` works with MSVC only, and
+the resulting binary verifies against the public R7 testnet out of the box.
+
 Full publisher and validator flows: [testnet/QUICKSTART.md](testnet/QUICKSTART.md) and [testnet/OPERATOR.md](testnet/OPERATOR.md).
 
 ### Updating an installed CLI

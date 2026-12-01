@@ -43,12 +43,19 @@ pub async fn ml_verify(
     Ok(result)
 }
 
-/// Validate a package in WASM sandbox
+/// Validate a package in WASM sandbox.
+///
+/// Fails closed when no validator module is configured (F-14): a
+/// missing WASM validator is a misconfiguration, not a pass. Callers
+/// that knowingly run without one pass `allow_unconfigured`, and the
+/// result is then reported as a failure-shaped "unconfigured" result
+/// (`success: false`), never as a pass.
 pub async fn wasm_validate(
     tarball_path: &PathBuf,
     package_name: &str,
     version: &str,
     ecosystem: &str,
+    allow_unconfigured: bool,
 ) -> Result<wasm_sandbox::SandboxResult> {
     info!("Running WASM sandbox validation...");
 
@@ -95,18 +102,25 @@ pub async fn wasm_validate(
             .validate_package(&wasm_bytes, &input)
             .await
             .context("WASM validation failed")?
-    } else {
-        warn!("No WASM validator found. Set CREG_VALIDATOR_WASM or place validator.wasm in ~/.creg/. Returning safe default.");
+    } else if allow_unconfigured {
+        warn!(
+            "No WASM validator found (--allow-unconfigured): reporting unconfigured, not a pass."
+        );
         wasm_sandbox::SandboxResult {
-            success: true,
-            exit_code: 0,
+            success: false,
+            exit_code: 2,
             findings: vec![],
             resource_usage: wasm_sandbox::ResourceUsage::default(),
             stdout: String::new(),
-            stderr: "WASM validator not configured — static analysis still ran".into(),
+            stderr: "WASM validator not configured — nothing was sandbox-validated".into(),
             stdout_truncated: false,
             stderr_truncated: false,
         }
+    } else {
+        anyhow::bail!(
+            "no WASM validator configured: set CREG_VALIDATOR_WASM or place validator.wasm \
+             in ~/.creg/ (or pass --allow-unconfigured to run without sandbox validation)"
+        );
     };
 
     info!(

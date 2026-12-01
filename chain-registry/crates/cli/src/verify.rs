@@ -6,7 +6,7 @@ use crate::evidence_panel;
 use anyhow::{bail, Result};
 use chrono::Utc;
 use colored::Colorize;
-use common::{DisplayText, PackageId};
+use common::DisplayText;
 use registry_view::{CommitteeSummaryV1, PackageStatusViewV1, QuorumLabelV1, WitnessViewV1};
 use resolver::light_client::{
     default_checkpoint, verify_package_with_options, Checkpoint, VerifiedProofBundle, VerifyOptions,
@@ -125,28 +125,12 @@ pub async fn run(
     json_out: bool,
     verify_opts: &VerifyOptions,
 ) -> Result<()> {
-    let (qualified_eco, package) = match package.split_once(':') {
-        Some((eco, rest)) if !eco.is_empty() && !rest.is_empty() => (Some(eco), rest),
-        _ => (None, package),
-    };
-    if let (Some(qualified), Some(requested)) = (qualified_eco, ecosystem) {
-        anyhow::ensure!(
-            qualified == requested,
-            "package ecosystem {qualified} conflicts with --ecosystem {requested}"
-        );
-    }
-    let (name, version) = parse_pkg(package);
-    anyhow::ensure!(!name.is_empty(), "package name is empty");
-    anyhow::ensure!(version.as_deref() != Some(""), "package version is empty");
-    let eco = qualified_eco
-        .or(ecosystem)
-        .map(str::to_owned)
-        .unwrap_or_else(|| detect_eco().to_owned());
-    let id = PackageId::new(eco, &name, version.as_deref().unwrap_or("latest"));
+    // Shared user-input parsing (F-09): canonicalizes ecosystem
+    // aliases, rejects conflicts between a qualified prefix and
+    // --ecosystem, and defaults via cwd detection when neither is given.
+    let id = common::parse_package_input(package, ecosystem.or_else(|| Some(detect_eco())))?;
 
-    let url = node_url.map(String::from).unwrap_or_else(|| {
-        std::env::var("CREG_NODE_URL").unwrap_or_else(|_| "http://localhost:8080".into())
-    });
+    let url = crate::config_file::effective_node_url(node_url);
 
     // Load checkpoint from file or use genesis from the verified chain spec.
     let cp = match checkpoint {
@@ -239,22 +223,6 @@ pub async fn run(
             }
             bail!("Light-client verification failed: {err:#}");
         }
-    }
-}
-
-fn parse_pkg(raw: &str) -> (String, Option<String>) {
-    if let Some(rest) = raw.strip_prefix('@') {
-        if let Some(idx) = rest.rfind('@') {
-            return (
-                format!("@{}", &rest[..idx]),
-                Some(rest[idx + 1..].to_string()),
-            );
-        }
-        return (raw.to_string(), None);
-    }
-    match raw.rfind('@') {
-        Some(idx) => (raw[..idx].to_string(), Some(raw[idx + 1..].to_string())),
-        None => (raw.to_string(), None),
     }
 }
 

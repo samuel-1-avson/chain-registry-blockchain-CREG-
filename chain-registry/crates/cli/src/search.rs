@@ -10,9 +10,16 @@ pub async fn run(
     node_url: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let base = node_url.map(String::from).unwrap_or_else(|| {
-        std::env::var("CREG_NODE_URL").unwrap_or_else(|_| "http://localhost:8080".into())
-    });
+    let base = crate::config_file::effective_node_url(node_url);
+    let ecosystem = match ecosystem {
+        Some(raw) => Some(common::normalize_ecosystem(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown ecosystem {raw:?} (expected one of: {}; aliases pip, gem accepted)",
+                common::CANONICAL_ECOSYSTEMS.join(", ")
+            )
+        })?),
+        None => None,
+    };
 
     // Build query string
     let mut qp = format!("q={}", urlencoding::encode(query));
@@ -32,7 +39,7 @@ pub async fn run(
     if resp.status() == 404 {
         // Node doesn't implement /v1/search — fall back to listing all
         // packages and filtering client-side.
-        return search_via_pending_list(query, ecosystem, &base, json).await;
+        return search_via_package_list(query, ecosystem, &base, json).await;
     }
 
     if !resp.status().is_success() {
@@ -70,48 +77,41 @@ fn build_search_url(base: &str, query_params: &str) -> String {
     format!("{}/v1/search?{}", base.trim_end_matches('/'), query_params)
 }
 
-async fn search_via_pending_list(
+async fn search_via_package_list(
     query: &str,
     ecosystem: Option<&str>,
     base: &str,
     json: bool,
 ) -> Result<()> {
-    // Fetch pending pool list and chain stats, combine and filter.
+    // Fallback for nodes without /v1/search: list committed packages
+    // through the public endpoint and filter client-side. (The old
+    // fallback used the operator-gated pending pool, which public
+    // users can never read — F-12.)
     let client = reqwest::Client::new();
-
-    let pending_url = format!("{}/v1/operator/pending", base.trim_end_matches('/'));
-    let pending_resp = client
-        .get(&pending_url)
+    let url = format!("{}/v1/public/packages", base.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
-        .context("Failed to reach pending pool endpoint")?;
-
-    let pending_resp = if matches!(pending_resp.status().as_u16(), 401 | 403 | 404 | 405 | 501) {
-        client
-            .get(format!("{}/v1/pending", base.trim_end_matches('/')))
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await
-            .context("Failed to reach legacy pending pool endpoint")?
-    } else {
-        pending_resp
-    };
+        .context("Failed to reach package list endpoint")?;
+    if !resp.status().is_success() {
+        anyhow::bail!("Package list fallback failed: HTTP {}", resp.status());
+    }
+    let data: serde_json::Value = resp
+        .json()
+        .await
+        .context("Failed to parse package list response")?;
 
     let mut results: Vec<serde_json::Value> = Vec::new();
-
-    if pending_resp.status().is_success() {
-        if let Ok(data) = pending_resp.json::<serde_json::Value>().await {
-            if let Some(packages) = data.get("packages").and_then(|p| p.as_array()) {
-                for canonical in packages {
-                    let canonical_str = canonical.as_str().unwrap_or("");
-                    if matches_query(canonical_str, query, ecosystem) {
-                        results.push(serde_json::json!({
-                            "canonical": canonical_str,
-                            "status": "pending"
-                        }));
-                    }
-                }
+    if let Some(packages) = data.get("packages").and_then(|p| p.as_array()) {
+        for record in packages {
+            let canonical_str = record
+                .get("canonical")
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
+            if matches_query(canonical_str, query, ecosystem) {
+                results.push(record.clone());
             }
         }
     }
@@ -123,16 +123,16 @@ async fn search_via_pending_list(
 
     if results.is_empty() {
         println!(
-            "{} No packages found matching '{}' (searched pending pool)",
+            "{} No packages found matching '{}' (searched committed packages)",
             "ℹ".blue(),
             query
         );
-        println!("  Tip: The node may not support full-text search. Results are from the pending pool only.");
+        println!("  Tip: The node may not support full-text search. Results are from the public package list only.");
         return Ok(());
     }
 
     println!(
-        "{} {} result(s) for '{}' (pending pool)",
+        "{} {} result(s) for '{}' (committed packages)",
         "→".cyan(),
         results.len(),
         query.bold()
@@ -148,9 +148,44 @@ fn matches_query(canonical: &str, query: &str, ecosystem: Option<&str>) -> bool 
         return false;
     }
     if let Some(eco) = ecosystem {
-        return canonical.starts_with(&format!("{}/", eco));
+        // Canonical ids are colon-form (`npm:name@ver`), never slashes.
+        return canonical.starts_with(&format!("{eco}:"));
     }
     true
+}
+
+/// Display fields for one search hit, normalized across the node's
+/// `SearchMatch` shape (`kind`/`title`/`subtitle`, from
+/// `/v1/{public/}search`) and full package records (`canonical`/
+/// `status`/…, from `/v1/public/packages`) (F-12).
+fn record_display(r: &serde_json::Value) -> (String, String, String) {
+    let title = r
+        .get("canonical")
+        .or_else(|| r.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("?")
+        .to_string();
+    let status = match r.get("status").and_then(|v| v.as_str()) {
+        Some(status) => status.to_string(),
+        None => match r.get("subtitle").and_then(|v| v.as_str()) {
+            Some(sub) => sub
+                .strip_prefix("status: ")
+                .map(str::to_string)
+                .unwrap_or_else(|| match r.get("kind").and_then(|v| v.as_str()) {
+                    Some("package") => "committed".to_string(),
+                    Some(kind) => kind.to_string(),
+                    None => "unknown".to_string(),
+                }),
+            None => "unknown".to_string(),
+        },
+    };
+    let detail = match r.get("published_at").and_then(|v| v.as_str()) {
+        Some(published) => published.get(..10).unwrap_or(published).to_string(),
+        // For SearchMatch hits the subtitle already drove `status`;
+        // don't print it twice.
+        None => String::new(),
+    };
+    (title, status, detail)
 }
 
 fn extract_records(body: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -163,19 +198,10 @@ fn extract_records(body: &serde_json::Value) -> Vec<serde_json::Value> {
 
 fn print_records(records: &[serde_json::Value]) {
     for r in records {
-        let canonical = r.get("canonical").and_then(|v| v.as_str()).unwrap_or("?");
-        let status = r
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+        let (title, status, detail) = record_display(r);
         let publisher = r.get("publisher").and_then(|v| v.as_str()).unwrap_or("");
-        let published = r
-            .get("published_at")
-            .and_then(|v| v.as_str())
-            .map(|s| s.get(..10).unwrap_or(s))
-            .unwrap_or("");
 
-        let status_colored = match status {
+        let status_colored = match status.as_str() {
             "verified" => status.green(),
             "revoked" => status.red(),
             "pending" => status.yellow(),
@@ -185,16 +211,16 @@ fn print_records(records: &[serde_json::Value]) {
         if publisher.is_empty() {
             println!(
                 "  {} [{}] {}",
-                canonical.white().bold(),
+                title.white().bold(),
                 status_colored,
-                published.dimmed()
+                detail.dimmed()
             );
         } else {
             println!(
                 "  {} [{}] {} by {}",
-                canonical.white().bold(),
+                title.white().bold(),
                 status_colored,
-                published.dimmed(),
+                detail.dimmed(),
                 format!("{}...", &publisher[..publisher.len().min(12)]).dimmed()
             );
         }
@@ -203,7 +229,7 @@ fn print_records(records: &[serde_json::Value]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_search_url, extract_records, matches_query};
+    use super::{build_search_url, extract_records, matches_query, record_display};
 
     #[test]
     fn build_search_url_uses_grouped_route() {
@@ -215,31 +241,69 @@ mod tests {
 
     #[test]
     fn extract_records_reads_grouped_search_payload() {
+        // The node's real SearchMatch shape (kind/href/title/subtitle).
         let body = serde_json::json!({
             "matches": [
-                { "canonical": "npm/express@4.18.0", "status": "verified" }
+                {
+                    "kind": "package",
+                    "href": "/package/npm%3Aexpress%404.18.0",
+                    "title": "npm:express@4.18.0",
+                    "subtitle": "status: verified"
+                }
             ]
         });
 
         let records = extract_records(&body);
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["canonical"], "npm/express@4.18.0");
+        assert_eq!(records[0]["title"], "npm:express@4.18.0");
     }
 
     #[test]
     fn extract_records_supports_legacy_array_payloads() {
         let body = serde_json::json!([
-            { "canonical": "cargo/serde@1.0.0", "status": "verified" }
+            { "canonical": "cargo:serde@1.0.0", "status": "verified" }
         ]);
 
         let records = extract_records(&body);
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["canonical"], "cargo/serde@1.0.0");
+        assert_eq!(records[0]["canonical"], "cargo:serde@1.0.0");
     }
 
     #[test]
-    fn matches_query_uses_slash_ecosystem_prefix() {
-        assert!(matches_query("npm/express@4.18.0", "express", Some("npm")));
-        assert!(!matches_query("cargo/serde@1.0.0", "serde", Some("npm")));
+    fn record_display_reads_search_match_shape() {
+        let hit = serde_json::json!({
+            "kind": "package",
+            "href": "/package/npm%3Aexpress%404.18.0",
+            "title": "npm:express@4.18.0",
+            "subtitle": "status: verified"
+        });
+        let (title, status, _detail) = record_display(&hit);
+        assert_eq!(title, "npm:express@4.18.0");
+        assert_eq!(status, "verified");
+
+        let committed = serde_json::json!({
+            "kind": "package",
+            "title": "npm:express@4.18.0",
+            "subtitle": "committed package"
+        });
+        assert_eq!(record_display(&committed).1, "committed");
+
+        let record = serde_json::json!({
+            "canonical": "npm:express@4.18.0",
+            "status": "revoked",
+            "published_at": "2026-09-28T08:11:38Z"
+        });
+        let (title, status, detail) = record_display(&record);
+        assert_eq!(
+            (title.as_str(), status.as_str(), detail.as_str()),
+            ("npm:express@4.18.0", "revoked", "2026-09-28")
+        );
+    }
+
+    #[test]
+    fn matches_query_uses_colon_ecosystem_prefix() {
+        assert!(matches_query("npm:express@4.18.0", "express", Some("npm")));
+        assert!(!matches_query("cargo:serde@1.0.0", "serde", Some("npm")));
+        assert!(!matches_query("npm/express@4.18.0", "express", Some("npm")));
     }
 }

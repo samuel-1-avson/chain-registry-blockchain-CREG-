@@ -76,6 +76,7 @@ whoami       = "1"
 semver       = "1"
 base64       = "0.22"
 tempfile = "3"
+alloy        = { workspace = true }
 
 [lints]
 workspace = true

@@ -117,6 +117,8 @@ creg install npm:lodash@4.17.21
 creg verify npm:lodash@4.17.21 --node-url "$CREG_NODE_URL"
 ```
 
+Release binaries verify against the signed R7 chain spec by default (override with `CREG_CHAIN_SPEC_URL` / `CREG_CHAIN_SPEC_PATH` for other networks). The chain only produces blocks on activity, so on an idle network the proven tip can be older than the default 1-hour freshness bound and verification refuses with a "chain tip is stale" error: pass `--max-tip-age-secs <SECS>` (or set `CREG_MAX_TIP_AGE_SECS`) to explicitly accept an older tip.
+
 ### Optional: package-manager shims
 
 ```bash

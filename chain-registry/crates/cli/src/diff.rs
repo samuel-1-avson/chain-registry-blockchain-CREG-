@@ -69,13 +69,22 @@ struct DiffResult {
     evidence_delta: Option<EvidenceDelta>,
 }
 
-pub async fn run(pkg_a: &str, pkg_b: &str, node_url: Option<&str>, json: bool) -> Result<()> {
-    let base = node_url.map(String::from).unwrap_or_else(|| {
-        std::env::var("CREG_NODE_URL").unwrap_or_else(|_| "http://localhost:8080".into())
-    });
+pub async fn run(
+    pkg_a: &str,
+    pkg_b: &str,
+    ecosystem: Option<&str>,
+    node_url: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    // Accept bare `name@version` (the documented form) as well as
+    // canonical ids, for both sides independently (F-09).
+    let pkg_a = common::parse_package_input(pkg_a, ecosystem)?.canonical();
+    let pkg_b = common::parse_package_input(pkg_b, ecosystem)?.canonical();
+    let pkg_a = pkg_a.as_str();
+    let pkg_b = pkg_b.as_str();
 
-    let ipfs_url =
-        std::env::var("CREG_IPFS_URL").unwrap_or_else(|_| "http://127.0.0.1:5001".into());
+    let base = crate::config_file::effective_node_url(node_url);
+    let ipfs_url = crate::config_file::effective_ipfs_url(None);
 
     if !json {
         println!(
@@ -167,12 +176,33 @@ async fn fetch_record(canonical: &str, base: &str) -> Result<serde_json::Value> 
 }
 
 async fn fetch_from_ipfs(cid: &str, ipfs_url: &str) -> Result<Vec<u8>> {
-    let url = format!("{}/api/v0/cat?arg={}", ipfs_url.trim_end_matches('/'), cid);
-    let bytes = reqwest::Client::new()
-        .post(&url)
+    // Gateway form first (public gateways), Kubo API form second
+    // (local daemons whose configured base is the API port).
+    let client = reqwest::Client::new();
+    let base = ipfs_url.trim_end_matches('/');
+    let gateway_url = format!("{base}/ipfs/{cid}");
+    let gateway = client
+        .get(&gateway_url)
+        .timeout(std::time::Duration::from_secs(60))
+        .send()
+        .await;
+    if let Ok(resp) = gateway {
+        if resp.status().is_success() {
+            let bytes = resp
+                .bytes()
+                .await
+                .context("Failed to read IPFS gateway response body")?;
+            return Ok(bytes.to_vec());
+        }
+    }
+    let api_url = format!("{base}/api/v0/cat?arg={cid}");
+    let bytes = client
+        .post(&api_url)
         .timeout(std::time::Duration::from_secs(60))
         .send()
         .await
+        .context("IPFS fetch failed")?
+        .error_for_status()
         .context("IPFS fetch failed")?
         .bytes()
         .await
