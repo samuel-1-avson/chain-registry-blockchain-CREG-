@@ -774,17 +774,29 @@ async fn main() -> Result<()> {
                 sandbox.engine
             );
         }
-        if !sandbox.isolated {
+        if let Some(reason) = sandbox.self_test_error.as_deref() {
+            // The engine is installed but cannot run packages (SBX-38). Refusing
+            // to start would halt the chain, so keep running: Stage 2 records an
+            // advisory SB-ENGINE-FAILED per package and the vote rests on static
+            // evidence. Health, metrics and alerts report isolated=false.
+            tracing::error!(
+                "MAL-001: sandbox engine '{}' is installed but its self-test failed, so packages \
+                 are not executed: {}. Fix the sandbox image; this validator keeps running.",
+                sandbox.engine,
+                reason
+            );
+        } else if !sandbox.isolated {
             anyhow::bail!(
                 "MAL-001: public validator requires an isolated sandbox engine (got '{}'). \
                  Install Firecracker/jailer (Tier 1) or hardened nsjail + pinned rootfs (Tier 2) before serving public traffic.",
                 sandbox.engine
             );
+        } else {
+            tracing::info!(
+                "  MAL-001: public validator sandbox engine={} isolated=true (self-test passed)",
+                sandbox.engine
+            );
         }
-        tracing::info!(
-            "  MAL-001: public validator sandbox engine={} isolated=true",
-            sandbox.engine
-        );
     }
 
     // ISSUE-005: load package-circuit keys before spawning tasks. Sepolia

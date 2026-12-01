@@ -282,10 +282,12 @@ impl ValidationReport {
                 .is_some_and(|a| a.shadow_mode)
     }
 
-    /// True if any Critical or High findings were recorded.
+    /// True if any Critical or High findings were recorded. Advisory (shadow)
+    /// AI and sandbox findings are not counted.
     pub fn has_critical_findings(&self) -> bool {
         self.findings.iter().any(|f| {
             !self.is_shadow_ai_finding(f)
+                && !crate::sandbox::is_shadow_sandbox_finding(&f.id)
                 && matches!(
                     f.severity,
                     FindingSeverity::Critical | FindingSeverity::High
@@ -300,6 +302,7 @@ impl ValidationReport {
             .iter()
             .filter(|f| {
                 !self.is_shadow_ai_finding(f)
+                    && !crate::sandbox::is_shadow_sandbox_finding(&f.id)
                     && matches!(
                         f.severity,
                         FindingSeverity::Critical | FindingSeverity::High
@@ -337,6 +340,7 @@ fn max_deterministic_finding_score(findings: &[Finding]) -> f64 {
                     finding.id.as_str(),
                     "SA011" | "SA012" | "SB010" | "SB012" | "SB013" | "DF005" | "DF006" | "DF007"
                 )
+                && !crate::sandbox::is_shadow_sandbox_finding(&finding.id)
         })
         .map(|finding| match finding.severity {
             FindingSeverity::Critical => 100.0,

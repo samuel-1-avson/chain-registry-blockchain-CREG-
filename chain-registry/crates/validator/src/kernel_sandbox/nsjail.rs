@@ -7,8 +7,15 @@
 //! - Mounts the untrusted tarball read-only at `/pkg/package.tar.gz` and runs
 //!   ecosystem install commands against `/pkg/package.tar.gz` (never raw host
 //!   temp paths) with NO `>/dev/null 2>&1` suppression.
-//! - Enforces `--cgroup_pids_max 64`, rlimits, decoy home bind-mount with
-//!   canary tokens, and normalized `KernelBehaviorGraphV1` output.
+//! - Enforces rlimits (address space, processes, file size, open files), a
+//!   decoy home bind-mount with canary tokens, and normalized
+//!   `KernelBehaviorGraphV1` output.
+//!
+//! SBX-38 (2026-12-01): the shipped policy did not compile and the jail never
+//! started, while the result was scored as clean. Since then nsjail logs to a
+//! host-only file, setup failures become `SB-ENGINE-FAILED`, a startup
+//! self-test (`nsjail_self_test`) gates the reported engine status, and package
+//! output is captured with hard bounds.
 
 use super::canary::CanaryProfile;
 use super::schema::{
@@ -16,19 +23,41 @@ use super::schema::{
     TriggerSpecV1, MAX_KERNEL_EVENTS,
 };
 use anyhow::{Context, Result};
-use common::{PackageId, PackageManifest};
+use common::{Finding, FindingSeverity, PackageId, PackageManifest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const ROOTFS_DIGEST_MANIFEST_FILENAME: &str = "rootfs-digests.json";
 pub const GUEST_PKG_PATH: &str = "/pkg/package.tar.gz";
 pub const GUEST_HOME_PATH: &str = "/home/sandbox";
+/// Working directory inside the jail: the writable `/tmp` tmpfs from the config
+/// (the chroot itself is read-only, so installers cannot write in `/`).
+pub const GUEST_CWD: &str = "/tmp";
+/// `PATH` inside the jail. `keep_env` is false, so without this lifecycle
+/// scripts cannot find `node`, `python3` or `cargo`.
+pub const GUEST_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/local/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Bytes of package stdout/stderr (each) kept for telemetry and canary scans.
 pub const MAX_NSJAIL_STDIO_BYTES: usize = 256 * 1024;
+/// Bytes of nsjail's own log kept for parsing.
+pub const MAX_NSJAIL_LOG_BYTES: usize = 256 * 1024;
+/// Total bytes on one output stream past which the jail is killed (SBX-23).
+pub const NSJAIL_OUTPUT_KILL_BYTES: u64 = 8 * 1024 * 1024;
+/// Address-space floor in MiB: V8 cannot start under 512 MiB of address space
+/// (measured 2026-12-01), so a lower `memory_mb` would kill every npm package.
+pub const NSJAIL_RLIMIT_AS_FLOOR_MB: u32 = 2048;
+/// Process cap, enforced through `rlimit_nproc` in the config. cgroup limits
+/// are not used: the hosts run cgroup v2 without delegation to the node user,
+/// and any `--cgroup_*` flag makes nsjail abort before launching the child.
 pub const NSJAIL_PIDS_MAX: u32 = 64;
+pub const SB_ENGINE_FAILED: &str = "SB-ENGINE-FAILED";
+pub const SB_OUTPUT_FLOOD: &str = "SB-OUTPUT-FLOOD";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootfsDigestEntry {
@@ -232,15 +261,22 @@ pub fn write_rootfs_digest_manifest(
 
 /// Select clean ecosystem install command referencing `/pkg/package.tar.gz` with
 /// ZERO output suppression (`>/dev/null 2>&1`).
+///
+/// Interpreter paths match the official Alpine base images the rootfs is built
+/// from (`/usr/local/...`; the old `/usr/bin/...` paths did not exist, so every
+/// install failed with "not found"). Known coverage gaps remain until the
+/// per-ecosystem phase plan lands (plan P2-02): the pip rootfs has no
+/// `setuptools`, so sdist builds fail; `cargo install --path` needs a directory,
+/// not a tarball; RubyGems and Maven have no rootfs yet.
 pub fn nsjail_install_command(ecosystem: &str) -> Result<Vec<String>> {
     let eco = normalize_sandbox_ecosystem(ecosystem)?;
     let cmd = match eco {
         "npm" => format!(
-            "/usr/bin/node /usr/lib/node_modules/npm/bin/npm-cli.js install {} --offline --ignore-scripts=false",
+            "/usr/local/bin/node /usr/local/lib/node_modules/npm/bin/npm-cli.js install {} --offline --no-audit --no-fund --ignore-scripts=false",
             GUEST_PKG_PATH
         ),
         "cargo" => format!(
-            "/usr/bin/cargo install --path {} --offline --no-default-features",
+            "RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo /usr/local/cargo/bin/cargo install --path {} --offline --no-default-features",
             GUEST_PKG_PATH
         ),
         "rubygems" => format!("/usr/bin/gem install --local {}", GUEST_PKG_PATH),
@@ -249,7 +285,7 @@ pub fn nsjail_install_command(ecosystem: &str) -> Result<Vec<String>> {
             GUEST_PKG_PATH
         ),
         _ => format!(
-            "/usr/bin/python3 -m pip install --no-index --no-build-isolation {}",
+            "/usr/local/bin/python3 -m pip install --no-index --no-build-isolation {}",
             GUEST_PKG_PATH
         ),
     };
@@ -257,11 +293,15 @@ pub fn nsjail_install_command(ecosystem: &str) -> Result<Vec<String>> {
 }
 
 /// Build a fail-closed Tier 2 `nsjail` argument vector.
+///
+/// `nsjail_log_path` is a host-side file outside every jail mount: nsjail's own
+/// log goes there, so the package cannot forge or flood it (SBX-11).
 #[allow(clippy::too_many_arguments)]
 pub fn build_nsjail_args(
     pkg_id: &PackageId,
     host_tarball_path: &Path,
     decoy_home_dir: &Path,
+    nsjail_log_path: &Path,
     seccomp_cfg_path: Option<&Path>,
     rootfs_base_dir: Option<&Path>,
     memory_mb: u32,
@@ -289,10 +329,12 @@ pub fn build_nsjail_args(
         "-Mo".to_string(),
         "--config".to_string(),
         cfg_path.to_string_lossy().into_owned(),
-        "--log_fd".to_string(),
-        "2".to_string(),
+        "--log".to_string(),
+        nsjail_log_path.to_string_lossy().into_owned(),
         "--chroot".to_string(),
         verified.rootfs_dir.to_string_lossy().into_owned(),
+        "--cwd".to_string(),
+        GUEST_CWD.to_string(),
         "--bindmount_ro".to_string(),
         format!("{}:{}", host_tarball_path.to_string_lossy(), GUEST_PKG_PATH),
         "--bindmount".to_string(),
@@ -306,24 +348,34 @@ pub fn build_nsjail_args(
         "--max_cpus".to_string(),
         "1".to_string(),
         "--rlimit_as".to_string(),
-        memory_mb.max(64).to_string(),
+        memory_mb.max(NSJAIL_RLIMIT_AS_FLOOR_MB).to_string(),
         "--rlimit_fsize".to_string(),
         "256".to_string(),
         "--rlimit_nofile".to_string(),
         "256".to_string(),
-        "--cgroup_pids_max".to_string(),
+        "--rlimit_nproc".to_string(),
         NSJAIL_PIDS_MAX.to_string(),
         "--env".to_string(),
         format!("HOME={}", GUEST_HOME_PATH),
         "--env".to_string(),
+        format!("PATH={}", GUEST_PATH),
+        "--env".to_string(),
         format!("CREG_TRIGGER_SHA256={}", trigger_spec.canonical_sha256()),
     ];
 
-    for (k, v) in canary.env_vars() {
+    // A replay's env_overrides cannot shadow a canary variable (SBX-30): an
+    // override with a canary's name is dropped, so the jail sees exactly one
+    // value (libcs disagree on which duplicate wins).
+    let canary_env = canary.env_vars();
+    for (k, v) in &trigger_spec.env_overrides {
+        if canary_env.contains_key(k) {
+            tracing::warn!("ignoring trigger env override for canary variable {}", k);
+            continue;
+        }
         args.push("--env".to_string());
         args.push(format!("{}={}", k, v));
     }
-    for (k, v) in &trigger_spec.env_overrides {
+    for (k, v) in canary_env {
         args.push("--env".to_string());
         args.push(format!("{}={}", k, v));
     }
@@ -391,6 +443,15 @@ pub fn parse_nsjail_telemetry(stderr: &[u8]) -> Vec<RawKernelEvent> {
             events.push(RawKernelEvent::SeccompViolation {
                 syscall,
                 detail: line.trim().to_string(),
+            });
+            continue;
+        }
+        // A descendant of the jail's first process killed by the policy is not
+        // visible to nsjail; only its parent shell reports it on stderr.
+        if line.contains("Bad system call") {
+            events.push(RawKernelEvent::SeccompViolation {
+                syscall: "blocked".into(),
+                detail: "a descendant process was killed by SIGSYS (reported on stderr)".into(),
             });
             continue;
         }
@@ -464,10 +525,284 @@ fn extract_port(line: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
+/// Events nsjail itself reports in its own log (written to a host-only file).
+/// nsjail 3.4 logs a policy kill of its direct child as
+/// `pid=N (...) terminated with signal: SIGSYS (31)`.
+pub fn parse_nsjail_log(nsjail_log: &str) -> Vec<RawKernelEvent> {
+    nsjail_log
+        .lines()
+        .filter(|line| line.contains("terminated with signal: SIGSYS"))
+        .take(MAX_KERNEL_EVENTS)
+        .map(|_| RawKernelEvent::SeccompViolation {
+            syscall: "blocked".into(),
+            detail: "the jailed process was killed by SIGSYS (reported by nsjail)".into(),
+        })
+        .collect()
+}
+
+/// Returns why nsjail could not run the package, if it could not. nsjail logs
+/// setup failures as `[F]` (fatal) lines, and `[E]` lines with exit code 255
+/// when it gives up before launching the child. The log is a host-only file,
+/// so the package cannot forge these lines.
+pub fn nsjail_engine_failure(nsjail_log: &str, exit_code: i32) -> Option<String> {
+    let strip = |line: &str| -> String {
+        // "[F][2026-12-01T13:38:49+0000][376] main():360 msg" -> "main():360 msg"
+        let mut rest = line;
+        while let Some(stripped) = rest.strip_prefix('[') {
+            match stripped.find(']') {
+                Some(end) => rest = &stripped[end + 1..],
+                None => break,
+            }
+        }
+        rest.trim().chars().take(300).collect()
+    };
+    if let Some(fatal) = nsjail_log.lines().rev().find(|l| l.starts_with("[F]")) {
+        return Some(strip(fatal));
+    }
+    if exit_code == 255 {
+        if let Some(err) = nsjail_log.lines().rev().find(|l| l.starts_with("[E]")) {
+            return Some(strip(err));
+        }
+    }
+    None
+}
+
+fn engine_failed_finding(reason: &str) -> Finding {
+    Finding {
+        id: SB_ENGINE_FAILED.into(),
+        title: "Sandbox engine failed before running the package".into(),
+        severity: FindingSeverity::High,
+        description: format!(
+            "nsjail could not start the jail, so the package was not executed: {reason}"
+        ),
+        file: "sandbox-engine".into(),
+        line: None,
+    }
+}
+
+fn output_flood_finding(stdout_total: u64, stderr_total: u64) -> Finding {
+    Finding {
+        id: SB_OUTPUT_FLOOD.into(),
+        title: "Package flooded its output and was stopped".into(),
+        severity: FindingSeverity::Medium,
+        description: format!(
+            "Package output exceeded {} bytes on one stream (stdout {} bytes, stderr {} bytes); the jail was killed.",
+            NSJAIL_OUTPUT_KILL_BYTES, stdout_total, stderr_total
+        ),
+        file: "sandbox-engine".into(),
+        line: None,
+    }
+}
+
+/// Output of one bounded stream read.
+pub(crate) struct CappedStream {
+    pub bytes: Vec<u8>,
+    pub total: u64,
+    pub exceeded: bool,
+}
+
+/// Reads a stream keeping at most `keep` bytes, and stops (reporting
+/// `exceeded`) once more than `kill_at` bytes have arrived, so a package that
+/// prints gigabytes cannot exhaust validator memory (SBX-23).
+pub(crate) async fn read_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    keep: usize,
+    kill_at: u64,
+) -> std::io::Result<CappedStream> {
+    let mut bytes = Vec::with_capacity(keep.min(64 * 1024));
+    let mut total: u64 = 0;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if bytes.len() < keep {
+            let take = (keep - bytes.len()).min(n);
+            bytes.extend_from_slice(&chunk[..take]);
+        }
+        if total > kill_at {
+            return Ok(CappedStream {
+                bytes,
+                total,
+                exceeded: true,
+            });
+        }
+    }
+    Ok(CappedStream {
+        bytes,
+        total,
+        exceeded: false,
+    })
+}
+
+/// Result of running one nsjail invocation with bounded capture.
+pub(crate) struct BoundedRun {
+    pub exit_code: i32,
+    pub stdout: CappedStream,
+    pub stderr: CappedStream,
+    pub flood_killed: bool,
+}
+
+/// Command that runs nsjail with `oom_score_adj = 1000`, inherited by every
+/// jailed process, so the kernel OOM killer picks the sandbox before the
+/// validator node when memory runs out.
+fn sandbox_command(program: &Path, args: &[String]) -> tokio::process::Command {
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/bin/sh").is_file() && Path::new("/proc/self/oom_score_adj").exists() {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg("echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec \"$0\" \"$@\"")
+                .arg(program)
+                .args(args);
+            return cmd;
+        }
+    }
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    cmd
+}
+
+/// Spawns an nsjail invocation, captures stdout/stderr with hard bounds, kills
+/// the jail on output flood, and errors when `deadline` passes.
+pub(crate) async fn spawn_bounded(
+    invocation: &NsjailInvocation,
+    deadline: Duration,
+) -> Result<BoundedRun> {
+    let mut cmd = sandbox_command(&invocation.program, &invocation.args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().context("failed to execute nsjail")?;
+    let stdout = child.stdout.take().context("nsjail stdout pipe missing")?;
+    let stderr = child.stderr.take().context("nsjail stderr pipe missing")?;
+    let mut out_task = tokio::spawn(read_capped(
+        stdout,
+        MAX_NSJAIL_STDIO_BYTES,
+        NSJAIL_OUTPUT_KILL_BYTES,
+    ));
+    let mut err_task = tokio::spawn(read_capped(
+        stderr,
+        MAX_NSJAIL_STDIO_BYTES,
+        NSJAIL_OUTPUT_KILL_BYTES,
+    ));
+
+    let timer = tokio::time::sleep(deadline);
+    tokio::pin!(timer);
+    let mut out_res: Option<CappedStream> = None;
+    let mut err_res: Option<CappedStream> = None;
+    let mut flood_killed = false;
+    while out_res.is_none() || err_res.is_none() {
+        tokio::select! {
+            res = &mut out_task, if out_res.is_none() => {
+                let stream = res.context("stdout reader task failed")??;
+                if stream.exceeded {
+                    flood_killed = true;
+                    let _ = child.start_kill();
+                }
+                out_res = Some(stream);
+            }
+            res = &mut err_task, if err_res.is_none() => {
+                let stream = res.context("stderr reader task failed")??;
+                if stream.exceeded {
+                    flood_killed = true;
+                    let _ = child.start_kill();
+                }
+                err_res = Some(stream);
+            }
+            _ = &mut timer => {
+                let _ = child.start_kill();
+                out_task.abort();
+                err_task.abort();
+                anyhow::bail!("nsjail sandbox timed out after {}s", deadline.as_secs());
+            }
+        }
+    }
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .map_err(|_| anyhow::anyhow!("nsjail did not exit after its output closed"))?
+        .context("failed to wait for nsjail")?;
+
+    Ok(BoundedRun {
+        exit_code: exit_code_of(&status),
+        stdout: out_res.unwrap_or(CappedStream {
+            bytes: Vec::new(),
+            total: 0,
+            exceeded: false,
+        }),
+        stderr: err_res.unwrap_or(CappedStream {
+            bytes: Vec::new(),
+            total: 0,
+            exceeded: false,
+        }),
+        flood_killed,
+    })
+}
+
+/// Exit code, or `128 + signal` when the process was killed by a signal.
+fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    -1
+}
+
+fn read_bounded_file(path: &Path, max: usize) -> String {
+    let Ok(file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = file.take(max as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Base directory for per-run scratch space (decoy home, nsjail log).
+/// `CREG_SANDBOX_SCRATCH_DIR` wins; otherwise `/dev/shm` (a size-limited tmpfs
+/// in containers, so a package cannot fill the host disk through its home
+/// directory, SBX-24); otherwise the system temp dir.
+pub fn sandbox_scratch_base() -> PathBuf {
+    if let Ok(dir) = std::env::var("CREG_SANDBOX_SCRATCH_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() {
+        return shm.to_path_buf();
+    }
+    std::env::temp_dir()
+}
+
+/// Per-run scratch directory (removed on drop). The `creg-decoy-` prefix is
+/// stripped by `normalize_volatile_text`, keeping graph digests stable.
+fn sandbox_run_dir() -> Result<tempfile::TempDir> {
+    let base = sandbox_scratch_base();
+    std::fs::create_dir_all(&base)
+        .with_context(|| format!("create sandbox scratch base {}", base.display()))?;
+    tempfile::Builder::new()
+        .prefix("creg-decoy-")
+        .tempdir_in(&base)
+        .with_context(|| format!("create sandbox run dir in {}", base.display()))
+}
+
 pub struct NsjailOutcome {
     pub graph: KernelBehaviorGraphV1,
     pub exit_code: i32,
     pub wall_time_ms: u64,
+    /// Engine-level findings (`SB-ENGINE-FAILED`, `SB-OUTPUT-FLOOD`), advisory
+    /// until sandbox findings are enforced.
+    pub extra_findings: Vec<Finding>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,14 +818,18 @@ pub async fn run_nsjail_sandbox_strict(
     trigger_spec: &TriggerSpecV1,
 ) -> Result<NsjailOutcome> {
     let started = Instant::now();
-    let decoy_dir = tempfile::tempdir().context("create ephemeral nsjail decoy home")?;
+    let run_dir = sandbox_run_dir()?;
+    let decoy_home = run_dir.path().join("home");
+    std::fs::create_dir_all(&decoy_home).context("create ephemeral nsjail decoy home")?;
+    let log_path = run_dir.path().join("nsjail.log");
     let canary = CanaryProfile::from_env_run();
-    canary.stage_decoy_home(decoy_dir.path())?;
+    canary.stage_decoy_home(&decoy_home)?;
 
     let invocation = build_nsjail_args(
         pkg_id,
         tarball_path,
-        decoy_dir.path(),
+        &decoy_home,
+        &log_path,
         seccomp_cfg_path,
         rootfs_base_dir,
         memory_mb,
@@ -499,22 +838,30 @@ pub async fn run_nsjail_sandbox_strict(
         trigger_spec,
     )?;
 
-    let mut cmd = tokio::process::Command::new(&invocation.program);
-    cmd.args(&invocation.args).kill_on_drop(true);
-    let output = tokio::time::timeout(
+    let run = spawn_bounded(
+        &invocation,
         Duration::from_secs(timeout_secs.saturating_add(5)),
-        cmd.output(),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("nsjail sandbox timed out after {}s", timeout_secs))?
-    .context("failed to execute nsjail")?;
+    .await?;
+    let nsjail_log = read_bounded_file(&log_path, MAX_NSJAIL_LOG_BYTES);
 
-    let stdout_cap = &output.stdout[..output.stdout.len().min(MAX_NSJAIL_STDIO_BYTES)];
-    let stderr_cap = &output.stderr[..output.stderr.len().min(MAX_NSJAIL_STDIO_BYTES)];
+    let mut events = parse_nsjail_log(&nsjail_log);
+    events.extend(parse_nsjail_telemetry(&run.stderr.bytes));
+    let mut canary_leaks = canary.scan_payload(CanaryChannel::Stdout, &run.stdout.bytes);
+    canary_leaks.extend(canary.scan_payload(CanaryChannel::Stderr, &run.stderr.bytes));
 
-    let events = parse_nsjail_telemetry(stderr_cap);
-    let mut canary_leaks = canary.scan_payload(CanaryChannel::Stdout, stdout_cap);
-    canary_leaks.extend(canary.scan_payload(CanaryChannel::Stderr, stderr_cap));
+    let mut extra_findings = Vec::new();
+    if let Some(reason) = nsjail_engine_failure(&nsjail_log, run.exit_code) {
+        tracing::error!(
+            "Tier 2 nsjail could not run {}: {} (package not executed)",
+            pkg_id,
+            reason
+        );
+        extra_findings.push(engine_failed_finding(&reason));
+    }
+    if run.flood_killed {
+        extra_findings.push(output_flood_finding(run.stdout.total, run.stderr.total));
+    }
 
     let graph = normalize_telemetry(
         ExecutionTier::Tier2Nsjail,
@@ -529,9 +876,80 @@ pub async fn run_nsjail_sandbox_strict(
 
     Ok(NsjailOutcome {
         graph,
-        exit_code: output.status.code().unwrap_or(-1),
+        exit_code: run.exit_code,
         wall_time_ms: started.elapsed().as_millis() as u64,
+        extra_findings,
     })
+}
+
+/// Runs `/bin/true` through the exact production argument vector (real config,
+/// verified rootfs, same limits) and reports why the jail cannot start, if it
+/// cannot. Used once at startup so health reports what actually works
+/// (SBX-38, plan P0-09).
+pub async fn nsjail_self_test(
+    seccomp_cfg_path: Option<&Path>,
+    rootfs_base_dir: Option<&Path>,
+) -> std::result::Result<(), String> {
+    let base = rootfs_base_dir.ok_or("sandbox rootfs base dir is not configured")?;
+    let manifest_raw = std::fs::read_to_string(base.join(ROOTFS_DIGEST_MANIFEST_FILENAME))
+        .map_err(|e| format!("cannot read rootfs manifest: {e}"))?;
+    let manifest: RootfsDigestManifest =
+        serde_json::from_str(&manifest_raw).map_err(|e| format!("corrupt rootfs manifest: {e}"))?;
+    let ecosystem = if manifest.ecosystems.contains_key("npm") {
+        "npm".to_string()
+    } else {
+        manifest
+            .ecosystems
+            .keys()
+            .next()
+            .cloned()
+            .ok_or("rootfs manifest pins no ecosystem")?
+    };
+
+    let run_dir = sandbox_run_dir().map_err(|e| e.to_string())?;
+    let home = run_dir.path().join("home");
+    std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    let tarball = run_dir.path().join("package.tar.gz");
+    std::fs::write(&tarball, b"").map_err(|e| e.to_string())?;
+    let log_path = run_dir.path().join("nsjail.log");
+    let pkg = PackageId::new(&ecosystem, "creg-sandbox-self-test", "0.0.0");
+    let canary = CanaryProfile::for_run(b"creg-sandbox-self-test");
+
+    let mut invocation = build_nsjail_args(
+        &pkg,
+        &tarball,
+        &home,
+        &log_path,
+        seccomp_cfg_path,
+        Some(base),
+        512,
+        20,
+        &canary,
+        &TriggerSpecV1::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    match invocation.args.iter().position(|a| a == "--") {
+        Some(pos) => {
+            invocation.args.truncate(pos + 1);
+            invocation.args.push("/bin/true".into());
+        }
+        None => return Err("nsjail argument vector has no command separator".into()),
+    }
+
+    let run = spawn_bounded(&invocation, Duration::from_secs(30))
+        .await
+        .map_err(|e| e.to_string())?;
+    let nsjail_log = read_bounded_file(&log_path, MAX_NSJAIL_LOG_BYTES);
+    if let Some(reason) = nsjail_engine_failure(&nsjail_log, run.exit_code) {
+        return Err(reason);
+    }
+    if run.exit_code != 0 {
+        return Err(format!(
+            "/bin/true exited with code {} inside the jail",
+            run.exit_code
+        ));
+    }
+    Ok(())
 }
 
 /// Check if Tier 2 (`nsjail` binary + seccomp cfg + rootfs base dir) is configured.
@@ -553,4 +971,187 @@ pub async fn detect_nsjail_ready(
         .output()
         .await
         .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shipped_policy() -> String {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/sandbox/nsjail-seccomp.cfg");
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    /// SBX-38 regression guard. Names the bundled Kafel (nsjail 3.4) rejects
+    /// make the whole policy fail to compile and nsjail exit before running
+    /// anything; each of these was measured on 2026-12-01.
+    #[test]
+    fn nsjail_policy_uses_kafel_names_and_default_kill() {
+        const KAFEL_UNKNOWN: &[&str] = &[
+            "stat",
+            "fstat",
+            "lstat",
+            "uname",
+            "sendfile",
+            "umount2",
+            "statx",
+            "rseq",
+            "clone3",
+            "faccessat2",
+            "futex_waitv",
+            "io_uring_setup",
+            "io_uring_enter",
+            "io_uring_register",
+        ];
+        let cfg = shipped_policy();
+        let mut names = Vec::new();
+        let mut has_default_kill = false;
+        for line in cfg.lines().map(str::trim) {
+            if line.starts_with('#') {
+                continue;
+            }
+            for key in ["uidmap", "gidmap", "cgroup_"] {
+                assert!(
+                    !line.starts_with(key),
+                    "`{line}`: duplicates the CLI id map or uses cgroups, which aborts nsjail"
+                );
+            }
+            let Some(body) = line.strip_prefix("seccomp_string:") else {
+                continue;
+            };
+            if body.contains("DEFAULT KILL") {
+                has_default_kill = true;
+            }
+            if let (Some(open), Some(close)) = (body.find('{'), body.rfind('}')) {
+                for name in body[open + 1..close].split(',').map(str::trim) {
+                    if !name.is_empty() && !name.starts_with("SYSCALL[") {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            names.len() > 100,
+            "parsed only {} syscall names",
+            names.len()
+        );
+        for name in &names {
+            assert!(
+                !KAFEL_UNKNOWN.contains(&name.as_str()),
+                "`{name}` is not a Kafel identifier; use the Kafel spelling or SYSCALL[n]"
+            );
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "unexpected token `{name}` in seccomp_string"
+            );
+        }
+        assert!(
+            has_default_kill,
+            "policy must end with an explicit DEFAULT KILL"
+        );
+        for needed in [
+            "chdir",
+            "umask",
+            "membarrier",
+            "setuid",
+            "setgid",
+            "newfstatat",
+        ] {
+            assert!(
+                names.iter().any(|n| n == needed),
+                "`{needed}` is used by every measured installer and must be allowed"
+            );
+        }
+        for killed in ["memfd_create", "ptrace", "bpf", "unshare", "setns", "mount"] {
+            assert!(
+                cfg.contains(killed),
+                "`{killed}` must stay on the KILL list"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_failure_is_read_from_the_nsjail_log() {
+        // Exactly what nsjail 3.4 logged on every validator on 2026-12-01.
+        let compile_failure = "[I][2026-12-01T13:38:49+0000] Mode: STANDALONE_ONCE\n\
+             [W][2026-12-01T13:38:49+0000][376] preparePolicy():119 Could not compile policy: 1:43: Undefined identifier `stat'\n\
+             [F][2026-12-01T13:38:49+0000][376] main():360 Couldn't prepare sandboxing policy\n";
+        assert_eq!(
+            nsjail_engine_failure(compile_failure, 255).as_deref(),
+            Some("main():360 Couldn't prepare sandboxing policy")
+        );
+
+        let cgroup_failure = "[W][t][7] createCgroup():43 mkdir('/sys/fs/cgroup/pids/NSJAIL/NSJAIL.8', 0700) failed\n\
+             [E][t][7] initParent():432 Couldn't initialize cgroup user namespace for pid=8\n\
+             [F][t][1] runChild():486 Launching child process failed\n";
+        assert_eq!(
+            nsjail_engine_failure(cgroup_failure, 255).as_deref(),
+            Some("runChild():486 Launching child process failed")
+        );
+
+        let id_map_failure =
+            "[E][t][26] gidMapSelf():173 util::writeBufToFile('/proc/26/gid_map') failed\n\
+             [E][t][26] initParent():437 Couldn't initialize user namespace for pid=26\n";
+        assert_eq!(
+            nsjail_engine_failure(id_map_failure, 255).as_deref(),
+            Some("initParent():437 Couldn't initialize user namespace for pid=26")
+        );
+        // [E] lines without exit code 255 are not a setup failure.
+        assert!(nsjail_engine_failure(id_map_failure, 1).is_none());
+
+        // A package that exits 255 by itself is not an engine failure.
+        let clean = "[I][t] Executing '/bin/sh' for '[STANDALONE MODE]'\n\
+             [I][t] pid=8 ([STANDALONE MODE]) exited with status: 255, (PIDs left: 0)\n";
+        assert!(nsjail_engine_failure(clean, 255).is_none());
+        assert!(nsjail_engine_failure("", 0).is_none());
+    }
+
+    #[test]
+    fn sigsys_kills_become_seccomp_violations() {
+        let log = "[I][t] Executing '/usr/local/bin/python3' for '[STANDALONE MODE]'\n\
+             [I][t] pid=8 ([STANDALONE MODE]) terminated with signal: SIGSYS (31), (PIDs left: 0)\n";
+        let events = parse_nsjail_log(log);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], RawKernelEvent::SeccompViolation { .. }));
+        assert!(parse_nsjail_log("[I][t] pid=8 exited with status: 0\n").is_empty());
+
+        // A descendant's kill is only reported by its parent shell on stderr.
+        let stderr = b"Bad system call (core dumped)\n";
+        let events = parse_nsjail_telemetry(stderr);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], RawKernelEvent::SeccompViolation { .. }));
+    }
+
+    #[tokio::test]
+    async fn read_capped_keeps_a_bounded_prefix_and_stops_on_flood() {
+        let small = tokio::io::repeat(b'x').take(1000);
+        let out = read_capped(small, 256, 10_000).await.unwrap();
+        assert_eq!(out.bytes.len(), 256);
+        assert_eq!(out.total, 1000);
+        assert!(!out.exceeded);
+
+        // 64 MiB of output: reading stops just past the kill threshold and
+        // never holds more than `keep` bytes.
+        let flood = tokio::io::repeat(b'y').take(64 * 1024 * 1024);
+        let out = read_capped(flood, 1024, 1024 * 1024).await.unwrap();
+        assert!(out.exceeded);
+        assert_eq!(out.bytes.len(), 1024);
+        assert!(out.total > 1024 * 1024 && out.total < 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn install_commands_use_the_rootfs_interpreter_paths() {
+        let npm = nsjail_install_command("npm").unwrap().join(" ");
+        assert!(npm.contains("/usr/local/bin/node /usr/local/lib/node_modules/npm/bin/npm-cli.js install /pkg/package.tar.gz"));
+        let pip = nsjail_install_command("pypi").unwrap().join(" ");
+        assert!(pip.contains("/usr/local/bin/python3 -m pip install"));
+        let cargo = nsjail_install_command("cargo").unwrap().join(" ");
+        assert!(cargo.contains("/usr/local/cargo/bin/cargo install"));
+        for eco in ["npm", "pypi", "cargo"] {
+            let cmd = nsjail_install_command(eco).unwrap().join(" ");
+            assert!(!cmd.contains("/usr/bin/node") && !cmd.contains("/usr/bin/python3"));
+        }
+    }
 }
