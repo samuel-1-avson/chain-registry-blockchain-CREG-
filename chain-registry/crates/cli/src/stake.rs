@@ -1,76 +1,143 @@
 // crates/cli/src/stake.rs
 // `creg stake` — stakes tokens on the Staking contract so a publisher
 // can submit packages or a validator can join the consensus set.
+//
+// The Staking contract custodies **ERC-20 CREG**, not native ETH, so
+// this runs the two-step flow used on Sepolia: `approve(staking,
+// amount)` on the token contract, then `stakeAsPublisher(uint256)` /
+// `applyToBeValidator(uint256)` on the staking contract. Transactions
+// are signed and sent in-process (alloy) — no Foundry `cast`
+// dependency and the private key never appears on a child process's
+// argv (F-08). Amounts are exact integer wei; the secp256k1 EOA key
+// arrives via file/`env:` reference (see `secret_input.rs`), NOT an
+// Ed25519 `creg keygen` key.
 
 use anyhow::{bail, Context, Result};
 
-#[derive(Debug, Clone, PartialEq)]
+/// R7 testnet staking contract (Sepolia). Kept honest by the golden
+/// test below, which compares these constants against the signed
+/// `chain-registry/testnet/phase-c/r7/chain-spec.json`.
+pub const R7_STAKING_ADDR: &str = "0x61c00EBe7C46f0bcE63942F7E15Bcc434DFC9B7C";
+/// R7 testnet CREG token contract (Sepolia).
+pub const R7_TOKEN_ADDR: &str = "0xbC2a72107C6765364D0A822a88A6e6C61f30EAa6";
+/// Default Sepolia RPC used when no flag/env overrides it.
+pub const DEFAULT_RPC_URL: &str = "https://explorer.testnet.cregnet.dev/rpc";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum StakeRole {
     Publisher,
     Validator,
 }
 
-/// Stake CREG tokens via the Staking smart contract.
-///
-/// The Staking contract custodies **ERC-20 CREG**, not native ETH, so this runs
-/// the same two-step flow used on Sepolia: `approve(staking, amount)` on the
-/// token contract, then `stakeAsPublisher(uint256)` / `applyToBeValidator(uint256)`
-/// on the staking contract. Requires Foundry `cast` and a funded secp256k1 EOA key
-/// (NOT an Ed25519 `creg keygen` key).
-pub async fn run(
-    amount_tokens: f64,
-    role: StakeRole,
-    key_path: Option<&std::path::Path>,
-    rpc_url: Option<&str>,
-    staking_addr: Option<&str>,
-    token_addr: Option<&str>,
-) -> Result<()> {
-    let sepolia_rpc_url = std::env::var("SEPOLIA_RPC_URL").ok();
-    let creg_eth_rpc = std::env::var("CREG_ETH_RPC").ok();
-    let rpc = rpc_url
-        .or(sepolia_rpc_url.as_deref())
-        .or(creg_eth_rpc.as_deref())
-        .unwrap_or("https://explorer.testnet.cregnet.dev/rpc");
+impl std::fmt::Display for StakeRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            StakeRole::Publisher => "publisher",
+            StakeRole::Validator => "validator",
+        })
+    }
+}
 
-    if amount_tokens <= 0.0 {
-        bail!("Stake amount must be greater than 0");
+impl StakeRole {
+    /// Minimum stake in whole tokens (spec `min_*_stake_wei` / 1e18).
+    pub fn min_tokens(&self) -> u128 {
+        match self {
+            StakeRole::Publisher => 1,
+            StakeRole::Validator => 100,
+        }
     }
 
-    let min_tokens = match role {
-        StakeRole::Publisher => 1.0,
-        StakeRole::Validator => 100.0,
-    };
-
-    if amount_tokens < min_tokens {
-        bail!(
-            "Minimum stake for {:?} is {} CREG (you specified {} CREG)",
-            role,
-            min_tokens,
-            amount_tokens
-        );
+    fn min_wei(&self) -> u128 {
+        self.min_tokens() * 10u128.pow(crate::secret_input::TOKEN_DECIMALS)
     }
+}
 
-    let staking = resolve_addr(
-        staking_addr,
+/// Resolve the RPC URL: flag > `SEPOLIA_RPC_URL` > `CREG_ETH_RPC` > default.
+pub fn resolve_rpc_url(explicit: Option<&str>) -> String {
+    explicit
+        .map(str::to_string)
+        .or_else(|| std::env::var("SEPOLIA_RPC_URL").ok())
+        .or_else(|| std::env::var("CREG_ETH_RPC").ok())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_RPC_URL.to_string())
+}
+
+/// Resolve a contract address: explicit flag > env vars > R7 default.
+pub fn resolve_staking_addr(explicit: Option<&str>) -> String {
+    resolve_addr(
+        explicit,
         &[
             "CREG_STAKING_ADDR",
             "STAKING_CONTRACT_ADDR",
             "TESTNET_STAKING_ADDR",
         ],
     )
-    .unwrap_or_else(|_| "0x30604Aa6f763fbde6aDCffbd8960af3031037331".to_string());
+    .unwrap_or_else(|_| R7_STAKING_ADDR.to_string())
+}
 
-    let token = resolve_addr(token_addr, &["CREG_TOKEN_ADDR", "TESTNET_TOKEN_ADDR"])
-        .unwrap_or_else(|_| "0x167Ab975dc95b79727Ed76BD8AAb70463F6499E2".to_string());
+/// Resolve the token address: explicit flag > env vars > R7 default.
+pub fn resolve_token_addr(explicit: Option<&str>) -> String {
+    resolve_addr(explicit, &["CREG_TOKEN_ADDR", "TESTNET_TOKEN_ADDR"])
+        .unwrap_or_else(|_| R7_TOKEN_ADDR.to_string())
+}
 
-    // Use string-based decimal-to-wei conversion to avoid float precision loss.
-    let wei = eth_to_wei_str(amount_tokens);
+fn resolve_addr(explicit: Option<&str>, env_keys: &[&str]) -> Result<String> {
+    fn usable(addr: &str) -> bool {
+        !addr.trim().is_empty() && addr.trim() != "0x0000000000000000000000000000000000000000"
+    }
+    if let Some(addr) = explicit {
+        if usable(addr) {
+            return Ok(addr.trim().to_string());
+        }
+    }
+    for key in env_keys {
+        if let Ok(val) = std::env::var(key) {
+            if usable(&val) {
+                return Ok(val.trim().to_string());
+            }
+        }
+    }
+    bail!("contract address not provided")
+}
+
+/// Stake `amount_wei` for `role`. With `print_commands`, prints the
+/// equivalent `cast` invocations and sends nothing. Otherwise a
+/// resolved `key` is required — there is no silent dry-run (F-08).
+#[allow(clippy::too_many_arguments)]
+pub async fn run(
+    amount_wei: u128,
+    role: StakeRole,
+    key: Option<String>,
+    rpc_url: Option<&str>,
+    staking_addr: Option<&str>,
+    token_addr: Option<&str>,
+    print_commands: bool,
+) -> Result<()> {
+    if amount_wei == 0 {
+        bail!("Stake amount must be greater than 0");
+    }
+    if amount_wei < role.min_wei() {
+        bail!(
+            "Minimum stake for {role:?} is {} CREG (you specified {} CREG)",
+            role.min_tokens(),
+            crate::secret_input::format_wei(amount_wei)
+        );
+    }
+
+    let rpc = resolve_rpc_url(rpc_url);
+    let staking = resolve_staking_addr(staking_addr);
+    let token = resolve_token_addr(token_addr);
+    let wei = amount_wei.to_string();
     let stake_sig = match role {
         StakeRole::Publisher => "stakeAsPublisher(uint256)",
         StakeRole::Validator => "applyToBeValidator(uint256)",
     };
 
-    println!("\n  Staking {} CREG as {:?}", amount_tokens, role);
+    println!(
+        "\n  Staking {} CREG as {:?}",
+        crate::secret_input::format_wei(amount_wei),
+        role
+    );
     println!("  Token:     {}", token);
     println!("  Staking:   {}", staking);
     println!("  Network:   {}", rpc);
@@ -79,79 +146,8 @@ pub async fn run(
         staking, wei, stake_sig
     );
 
-    // If a key file was provided, read the private key and send both transactions.
-    if let Some(kp) = key_path {
-        let key = std::fs::read_to_string(kp)
-            .with_context(|| format!("Cannot read key file: {}", kp.display()))?;
-        let key = key.trim();
-
-        if crate::keygen::looks_like_creg_ed25519_secret_hex(key) {
-            crate::keygen::print_ed25519_derived_eth_warning();
-            bail!(
-                "The key file looks like a CREG Ed25519 secret from `creg keygen`.\n\
-                 `creg stake` sends transactions with `cast` and needs a standard Ethereum\n\
-                 wallet private key (32-byte secp256k1), not your Ed25519 validator/publisher key.\n\
-                 Fund and use a separate EOA, or run the printed `cast send` with --private-key $EOA_KEY.\n\
-                 See docs/WALLET_KEY_DERIVATION.md."
-            );
-        }
-
-        // Step 1 — approve the staking contract to pull `wei` CREG.
-        println!("\n  [1/2] Approving token spend...");
-        let approve = std::process::Command::new("cast")
-            .args([
-                "send",
-                &token,
-                "approve(address,uint256)",
-                &staking,
-                &wei,
-                "--private-key",
-                key,
-                "--rpc-url",
-                rpc,
-            ])
-            .status()
-            .context("cast not found — install Foundry: https://getfoundry.sh or use: .\\testnet\\stake-validator.cmd --key 0x... --amount 100")?;
-        if !approve.success() {
-            bail!("Token approval failed (exit code {:?})", approve.code());
-        }
-
-        // Step 2 — stake / apply.
-        println!("  [2/2] Sending stake transaction...");
-        let staked = std::process::Command::new("cast")
-            .args([
-                "send",
-                &staking,
-                stake_sig,
-                &wei,
-                "--private-key",
-                key,
-                "--rpc-url",
-                rpc,
-            ])
-            .status()
-            .context("cast not found — install Foundry: https://getfoundry.sh or use: .\\testnet\\stake-validator.cmd --key 0x... --amount 100")?;
-
-        if staked.success() {
-            println!("\n  ✓ Stake transaction confirmed.");
-            match role {
-                StakeRole::Publisher => {
-                    println!("    You can now publish packages with: creg publish <tarball>");
-                }
-                StakeRole::Validator => {
-                    println!(
-                        "    Validator application submitted; pending operator/consensus admission.\n\
-                         Set CREG_IS_VALIDATOR=true and start creg-node to join consensus."
-                    );
-                }
-            }
-        } else {
-            bail!("Stake transaction failed (exit code {:?})", staked.code());
-        }
-    } else {
-        // No key — print the two cast commands for the user to run manually.
-        println!("\n  No key file provided. Run these two commands to stake:\n");
-        println!("  # 1. Approve the staking contract to pull your CREG");
+    if print_commands {
+        println!("\n  # 1. Approve the staking contract to pull your CREG");
         println!(
             "  cast send {} \"approve(address,uint256)\" {} {} \\",
             token, staking, wei
@@ -160,64 +156,149 @@ pub async fn run(
         println!("  # 2. Stake");
         println!("  cast send {} \"{}\" {} \\", staking, stake_sig, wei);
         println!("    --private-key $YOUR_EOA_KEY --rpc-url {}", rpc);
+        return Ok(());
     }
 
+    let key = key.context(
+        "a staking key is required: pass --key-file <path> or --key-ref env:VAR|file:PATH, \
+         or --print-commands to print the cast commands without sending",
+    )?;
+    if crate::keygen::looks_like_creg_ed25519_secret_hex(key.trim()) {
+        crate::keygen::print_ed25519_derived_eth_warning();
+        bail!(
+            "The key looks like a CREG Ed25519 secret from `creg keygen`.\n\
+             Staking needs a standard Ethereum wallet private key (32-byte secp256k1), \
+             not your Ed25519 validator/publisher key. Fund and use a separate EOA. \
+             See docs/WALLET_KEY_DERIVATION.md."
+        );
+    }
+
+    println!("\n  [1/2] Approving token spend...");
+    let (approve_hash, stake_hash) = execute_stake(&key, &rpc, &token, &staking, amount_wei, role)
+        .await
+        .context("staking transactions failed")?;
+    println!("  [1/2] Approve confirmed: {approve_hash}");
+    println!("  [2/2] Stake confirmed:   {stake_hash}");
+    match role {
+        StakeRole::Publisher => {
+            println!("\n  ✓ You can now publish packages with: creg publish <tarball>");
+        }
+        StakeRole::Validator => {
+            println!(
+                "\n  ✓ Validator application submitted; pending operator/consensus admission.\n\
+                 Set CREG_IS_VALIDATOR=true and start creg-node to join consensus."
+            );
+        }
+    }
     Ok(())
 }
 
-/// Resolve a contract address from an explicit CLI value or a list of fallback
-/// environment variables, skipping empty values and the zero address.
-fn resolve_addr(explicit: Option<&str>, env_keys: &[&str]) -> Result<String> {
-    if let Some(addr) = explicit {
-        if !addr.is_empty() && addr != "0x0000000000000000000000000000000000000000" {
-            return Ok(addr.to_string());
+mod l1 {
+    use alloy::sol;
+
+    sol! {
+        interface IERC20Approve {
+            function approve(address spender, uint256 amount) external returns (bool);
+        }
+        interface IStakingStake {
+            function stakeAsPublisher(uint256 amount) external;
+            function applyToBeValidator(uint256 amount) external;
         }
     }
-    for key in env_keys {
-        if let Ok(val) = std::env::var(key) {
-            if !val.is_empty() && val != "0x0000000000000000000000000000000000000000" {
-                return Ok(val);
-            }
-        }
-    }
-    bail!("contract address not provided")
+
+    pub use IERC20Approve::approveCall;
+    pub use IStakingStake::{applyToBeValidatorCall, stakeAsPublisherCall};
 }
 
-/// Convert ETH amount to wei string without float precision loss.
-fn eth_to_wei_str(eth: f64) -> String {
-    let s = format!("{:.18}", eth);
-    let parts: Vec<&str> = s.split('.').collect();
-    let integer = parts[0];
-    let fraction = if parts.len() > 1 {
-        parts[1]
-    } else {
-        "000000000000000000"
+/// Send the approve + stake transactions in-process and wait for both
+/// receipts. Returns `(approve_tx_hash, stake_tx_hash)` as `0x…` hex.
+/// Shared by `creg stake` and `creg testnet stake-*`.
+pub async fn execute_stake(
+    private_key_hex: &str,
+    rpc_url: &str,
+    token_addr: &str,
+    staking_addr: &str,
+    amount_wei: u128,
+    role: StakeRole,
+) -> Result<(String, String)> {
+    use alloy::{
+        network::{EthereumWallet, TransactionBuilder},
+        primitives::{Address, U256},
+        providers::{Provider, ProviderBuilder},
+        rpc::types::TransactionRequest,
+        signers::local::PrivateKeySigner,
+        sol_types::SolCall,
     };
-    let fraction = &format!("{:0<18}", fraction)[..18];
-    let combined = format!("{}{}", integer, fraction);
-    // Strip leading zeros but keep at least "0"
-    let trimmed = combined.trim_start_matches('0');
-    if trimmed.is_empty() {
-        "0".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
 
-/// Parse "0.01eth" / "1ETH" / "1000000000000000000wei" → f64 ETH.
-pub fn parse_amount(s: &str) -> Result<f64> {
-    let s = s.trim().to_lowercase();
-    if let Some(rest) = s.strip_suffix("wei") {
-        let wei: u128 = rest.trim().parse().context("Invalid wei amount")?;
-        return Ok(wei as f64 / 1e18);
-    }
-    if let Some(rest) = s.strip_suffix("eth") {
-        let eth: f64 = rest.trim().parse().context("Invalid ETH amount")?;
-        return Ok(eth);
-    }
-    // Plain number — assume ETH.
-    s.parse::<f64>()
-        .context("Invalid amount — use '0.01eth' or '1000wei'")
+    let key = private_key_hex.trim();
+    let key = if key.starts_with("0x") || key.starts_with("0X") {
+        key.to_string()
+    } else {
+        format!("0x{key}")
+    };
+    let signer: PrivateKeySigner = key
+        .parse()
+        .context("staking key is not a valid secp256k1 private key (expected 32-byte hex)")?;
+    drop(key);
+
+    let token: Address = token_addr
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid token contract address {token_addr:?}"))?;
+    let staking: Address = staking_addr
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid staking contract address {staking_addr:?}"))?;
+    let rpc: reqwest::Url = rpc_url
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid RPC URL {rpc_url:?}"))?;
+
+    let provider = ProviderBuilder::new()
+        .wallet(EthereumWallet::from(signer))
+        .on_http(rpc);
+    let amount = U256::from(amount_wei);
+
+    let send = |to: Address, calldata: Vec<u8>| {
+        let provider = provider.clone();
+        async move {
+            let tx = TransactionRequest::default()
+                .with_to(to)
+                .with_input(calldata);
+            let receipt = provider
+                .send_transaction(tx)
+                .await
+                .context("broadcast transaction")?
+                .get_receipt()
+                .await
+                .context("wait for transaction receipt")?;
+            if !receipt.status() {
+                bail!("transaction {} reverted on-chain", receipt.transaction_hash);
+            }
+            Ok::<String, anyhow::Error>(format!("{:#x}", receipt.transaction_hash))
+        }
+    };
+
+    let approve_hash = send(
+        token,
+        l1::approveCall {
+            spender: staking,
+            amount,
+        }
+        .abi_encode(),
+    )
+    .await
+    .context("ERC-20 approve failed")?;
+
+    let stake_calldata = match role {
+        StakeRole::Publisher => l1::stakeAsPublisherCall { amount }.abi_encode(),
+        StakeRole::Validator => l1::applyToBeValidatorCall { amount }.abi_encode(),
+    };
+    let stake_hash = send(staking, stake_calldata)
+        .await
+        .context("stake transaction failed")?;
+
+    Ok((approve_hash, stake_hash))
 }
 
 #[cfg(test)]
@@ -225,29 +306,95 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_eth() {
-        assert!((parse_amount("1eth").unwrap() - 1.0).abs() < 1e-9);
-        assert!((parse_amount("0.01ETH").unwrap() - 0.01).abs() < 1e-9);
+    fn default_addresses_match_signed_r7_chain_spec() {
+        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testnet/phase-c/r7/chain-spec.json");
+        let raw = std::fs::read_to_string(&spec_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", spec_path.display()));
+        let spec: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let contracts = spec.get("contracts").expect("contracts object");
+        assert_eq!(
+            contracts["staking"].as_str().unwrap().to_lowercase(),
+            R7_STAKING_ADDR.to_lowercase(),
+            "R7_STAKING_ADDR drifted from the signed chain spec"
+        );
+        assert_eq!(
+            contracts["creg_token"].as_str().unwrap().to_lowercase(),
+            R7_TOKEN_ADDR.to_lowercase(),
+            "R7_TOKEN_ADDR drifted from the signed chain spec"
+        );
     }
 
     #[test]
-    fn parse_wei() {
-        let eth = parse_amount("1000000000000000000wei").unwrap();
-        assert!((eth - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn parse_plain() {
-        assert!((parse_amount("2.5").unwrap() - 2.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn publisher_min_stake() {
-        // 0.001 CREG should fail for publisher (min 1 CREG)
-        tokio::runtime::Builder::new_current_thread()
+    fn below_minimum_stake_is_refused_before_any_network_use() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
-            .unwrap()
-            .block_on(run(0.001, StakeRole::Publisher, None, None, None, None))
+            .unwrap();
+        let err = runtime
+            .block_on(run(1, StakeRole::Publisher, None, None, None, None, false))
             .unwrap_err();
+        assert!(err.to_string().contains("Minimum stake"), "{err:#}");
+    }
+
+    #[test]
+    fn missing_key_without_print_commands_is_an_error_not_a_dry_run() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let amount = crate::secret_input::parse_token_amount_wei("1").unwrap();
+        let err = runtime
+            .block_on(run(
+                amount,
+                StakeRole::Publisher,
+                None,
+                None,
+                None,
+                None,
+                false,
+            ))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("staking key is required"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn print_commands_needs_no_key() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let amount = crate::secret_input::parse_token_amount_wei("100").unwrap();
+        runtime
+            .block_on(run(
+                amount,
+                StakeRole::Validator,
+                None,
+                None,
+                None,
+                None,
+                true,
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn invalid_rpc_and_addresses_error_before_sending() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // Anvil account #0 key — public test key, never funded on Sepolia.
+        let key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let err = runtime
+            .block_on(execute_stake(
+                key,
+                "not a url",
+                R7_TOKEN_ADDR,
+                R7_STAKING_ADDR,
+                1,
+                StakeRole::Publisher,
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid RPC URL"), "{err:#}");
     }
 }
