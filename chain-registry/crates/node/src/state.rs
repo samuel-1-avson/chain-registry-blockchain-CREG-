@@ -306,7 +306,7 @@ pub struct NodeState {
     /// Cached VRF proofs from other validators: validator_id → (output, proof).
     pub vrf_proofs: HashMap<String, (String, String)>,
     /// Decryption shares received from peers: canonical → Vec<KeyShare>.
-    pub decryption_shares: HashMap<String, Vec<threshold_encryption::KeyShare>>,
+    pub decryption_shares: HashMap<String, Vec<crate::threshold_shares::KeyShare>>,
     /// Validator registrations keyed by canonical EVM address.
     pub validator_registrations: HashMap<String, ValidatorRegistrationStatus>,
     pub validator_set_sync: ValidatorSetSyncStatus,
