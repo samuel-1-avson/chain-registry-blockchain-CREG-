@@ -1,6 +1,6 @@
 # ADR-016: Equivocation slashing (detect, prove, penalize)
 
-- **Status:** Proposed. Increments 1 (detector and evidence) and 2 (detection wired into the node, opt-in, no penalty) are implemented. Increment 2 has run on observer-3 since 2026-11-15 (section 11, steps 1–4 passed); it has not yet seen PBFT traffic because the chain is idle. Evidence version 2 for hybrid votes and the `creg evidence verify-equivocation` command were added with ADR-017 Increment 5a (2026-11-29, section 3.1). Penalties need the decisions in section 9.
+- **Status:** Proposed; Phase 1 (governance-mediated penalties) accepted and built, not yet exercised on R7. Increments 1 (detector and evidence) and 2 (detection wired into the node, opt-in, no penalty) are implemented. Increment 2 has run on observer-3 since 2026-11-15 (section 11, steps 1–4 passed); it has not yet seen PBFT traffic because the chain is idle. Evidence version 2 for hybrid votes and the `creg evidence verify-equivocation` command were added with ADR-017 Increment 5a (2026-11-29, section 3.1). The section 9 decisions were resolved on 2026-12-01; the Phase 1 slice (opt-in fix, offline `creg evidence slash-proposal`, Foundry drill, `docs/EQUIVOCATION_SLASH_RUNBOOK.md`) is implemented with tests. No validator has been slashed, and no live submission is authorized by this ADR — each one needs its own maintainer approval.
 - **Context/problem (AUD-04):** validators bond 100 tCREG, and `Staking.sol` can slash, but nothing connects a double-sign to a slash. The node has no code path that calls a slashing function, so a validator that signs two conflicting blocks today loses nothing and leaves no record. Economic security is decorative until this exists.
 - **Options:** (a) node auto-slashes with a hot key; (b) detect and publish evidence, penalize through Governance; (c) detect and publish evidence, penalize through a validator-confirmed slasher contract; (d) prove the offense on-chain (Ed25519 verifier or ZK).
 - **Decision:** (b) now, (c) with the batched contract migration, (d) only if mainnet needs trustless proof. Detection is permissionless and runs on every node, observers included; evidence is self-contained and independently verifiable; penalties stay a governed decision until a contract can enforce them mechanically.
@@ -59,13 +59,13 @@ From the ADR-017 activation height `H`, PBFT votes are hybrid Ed25519 + ML-DSA-4
 
 The detector and the node's monitor take `H` from the signed spec, check each vote under the scheme for its height, and take the signer's ML-DSA-44 key from the certified runtime set.
 
-**Before citing evidence in a slash proposal**, run `creg evidence verify-equivocation <file|evidence_id> --spec <signed spec>`. It verifies the evidence under the signed spec's `H`, authenticates the validator-set history from the spec (`--history <file>`, or the node's `/v1/public/validator-set-transitions` when omitted; the node is not trusted), and requires the accused to be active at the evidence height with exactly the certified Ed25519 key and, for version 2, the certified ML-DSA-44 key. Evidence proves only that the keys it names signed two conflicting blocks; this check ties those keys to the accused. It prints the slash reason, or a JSON report with `--json`.
+**Before citing evidence in a slash proposal**, run `creg evidence verify-equivocation <file|evidence_id> --spec <signed spec>`. It verifies the evidence under the signed spec's `H`, authenticates the validator-set history from the spec (`--history <file>`, or the node's `/v1/public/validator-set-transitions` when omitted; the node is not trusted), and requires the accused to be active at the evidence height with exactly the certified Ed25519 key and, for version 2, the certified ML-DSA-44 key. Evidence proves only that the keys it names signed two conflicting blocks; this check ties those keys to the accused. It prints the slash reason and the accused's certified EVM address, or a JSON report with `--json`. `creg evidence slash-proposal` runs the same verification and then emits the Phase 1 Governance proposal payload (`SlashProposalV1`: target, calldata, description) without signing or sending anything.
 
 ## 4. Detection in the node (increment 2, implemented)
 
 Code: `node/src/equivocation_monitor.rs`, hooks in `node/src/p2p.rs`, state methods in `node/src/state.rs`.
 
-- **Off by default.** `CREG_EQUIVOCATION_DETECTION=true` (or `1`) turns it on per node. Without it every hook returns immediately, so the rest of the fleet behaves exactly as before.
+- **Off by default.** `CREG_EQUIVOCATION_DETECTION=true` (or `1`) turns it on per node. Without it every hook returns immediately, so the rest of the fleet behaves exactly as before. (`EquivocationMonitor::from_env` briefly enabled detection when the variable was unset; corrected to strict opt-in — only `true`/`1`/`on`/`yes` enable — with the Phase 1 slice. The observer-3 canary sets `=true` explicitly and was unaffected.)
 - **Detection only.** The monitor never signs, never changes what PBFT accepts, and never calls L1.
 - **Hook points.** In the `PbftPrepare` and `PbftCommit` handlers, right after `validate_pbft_phase_message` accepts the vote and before `pbft_engine.prepare/commit` (which may suppress a duplicate vote, the very case to catch). In the PRE-PREPARE and reproposal handler, right after taking the state lock and **before** any check that can reject the proposal.
 - **Header resolution.** Gossiped votes carry only `{block_hash, validator_id, signature}`. The monitor caches proposal headers seen within 64 blocks below to 4 above the local tip (at most 1,024 headers, at most 16 per height, so one height cannot flood it). A vote whose header has not arrived waits up to 120 s (at most 1,024 waiting votes) and resolves when the header arrives.
@@ -79,20 +79,21 @@ Code: `node/src/equivocation_monitor.rs`, hooks in `node/src/p2p.rs`, state meth
 
 | Phase | Mechanism | Needs |
 |---|---|---|
-| **1, now** | A Governance signer verifies the evidence, then submits a proposal calling `Staking.slashSeverity(validatorEvm, Critical, evidence.slash_reason())`. Two signers approve. | Nothing on-chain. The validator's EVM address comes from the signed spec or `Staking` events. |
-| **2, contract migration** | Deploy a redesigned `SlashingEvidence` and authorize it with `Staking.setSlasher`. Validator nodes that independently verified the evidence submit a confirmation; at the quorum (3 today), after the window (3 days) and a `MIN_EXECUTE_DELAY` (1 day), the contract slashes and pays the reporter 10%. Fully mechanical, with a built-in delay instead of a separate timelock. | The existing contract defines `DOUBLE_SIGN` for package votes, not PBFT block votes, and cannot check Ed25519 itself. It must be redefined around this evidence and independently audited. |
+| **1, now (built)** | Each approving Governance signer independently runs `creg evidence verify-equivocation`, then a signer submits a proposal built offline by `creg evidence slash-proposal` calling `Staking.slashSeverity(validatorEvm, Critical, evidence.slash_reason())`. Two signers approve; execution is immediate at the threshold (no timelock on R7). Procedure, dedup check and abort criteria: `docs/EQUIVOCATION_SLASH_RUNBOOK.md`. | Nothing on-chain. The verify report carries the accused's EVM address from the certified set at the evidence height. Governance has no evidence-id dedup, so dedup is procedural (runbook section 4). An already-unbonding accused takes the exact-amount `Staking.slash` path (`--exact-amount-wei`), because `slashSeverity` percentages use publisher stake off the Active path. |
+| **2, contract migration** | Deploy a redesigned `SlashingEvidence` and authorize it with `Staking.setSlasher`. Validator nodes that independently verified the evidence submit a confirmation; at the quorum (3 today), after the window (3 days) and a `MIN_EXECUTE_DELAY` (1 day), the contract slashes and pays the reporter 10%. Fully mechanical, with a built-in delay instead of a separate timelock. | The existing contract cannot be deployed as-is: it slashes `stakedBalance` (publisher stake, not validator stake), calls `Reputation.penalizeFalseApproval` which only Governance may call, needs `setSlasher` authorization it never gets, refuses evidence against unbonding validators, has no evidence-id dedup, a fixed quorum of 3, no proof checking, and never pays the reward. Redefine it around `evidence_id` — one candidate shape mirrors `Staking.approveByConsensus` (an EIP-712 bundle of ≥2/3 active-validator signatures over the evidence id), so validators sign off-chain and anyone relays — and audit it independently. Any contract-side fix, including the `slashSeverity` unbonding base, rides the coordinated redeployment (R7's Staking/Registry predate the 2026-11-14 fixes and are not upgradeable in place). |
 | **3, if mainnet needs it** | On-chain proof through an Ed25519 verifier or the retired `DoubleSignProof` circuit. | Large gas or ZK cost; only for trustless penalties. |
 
 **Timing.** `Staking.UNBONDING_PERIOD` is 14 days. A validator can be slashed while unbonding but not after withdrawing, so detection to execution must finish well inside that window. Phase 1 budget: seconds to detect, under a day to verify and propose, up to three days to execute (more once a Governance timelock exists), leaving about ten days of margin.
 
-**Effect on the validator.** `slashSeverity` takes the severity percentage (Critical is 30%) of the active validator stake, increments `slashCount`, and ejects to unbonding at the third slash or when the stake reaches zero. Slashed funds go to `slashPool`, not a burn.
+**Effect on the validator.** `slashSeverity` takes the severity percentage (Critical is 30%) of the active validator stake, increments `slashCount`, and ejects to unbonding at the third slash or when the stake reaches zero. Slashed funds go to `slashPool`, not a burn. One Critical slash on a minimum-stake validator leaves 70 CREG — below the 100 CREG admission minimum, which the contract does not recheck — and the validator stays Active; leaving the set needs the third slash (100 → 70 → 49 → 34.3 CREG, then unbonding) or zero stake, after which the epoch advance drives a certified validator-set transition effective at the next block. Unbonding slashes via `slash(amount)` do not increment `slashCount` and are impossible after withdrawal. Pinned by `contracts/test/EquivocationSlashPhase1.t.sol`.
 
 ## 6. Testing
 
 - Done: 18 unit tests on the detector and evidence (slot rules for both phases, order-independent ids, forged votes, tampering, JSON round trip, pruning, capacity).
 - Done (increment 2): 9 monitor tests (disabled monitor inert, evidence saved and reloaded, vote before header, waiting-vote expiry, tip window, per-height flood cap, forged votes, pruning, tampered saved file rejected) and an API test that drives the real node-state hooks with two conflicting proposals and checks the served evidence verifies on the client.
+- Done (Phase 1 slice): opt-in parsing tests for the monitor; CLI tests that the verify report carries the accused's EVM address and that `slash-proposal` encodes `slashSeverity`/`slash` calldata per the ABI layout, refuses missing contracts and bad addresses, and bounds the exact amount; `EquivocationSlashPhase1.t.sol` drills the governed slash end to end on local contracts (proposal execution at 2-of-3, three-strikes ejection, unbonding exact-amount path, post-withdrawal immunity, no-dedup hazard).
 - Still open: a gossip-level test with four validators, including a hostile leader sending conflicting PRE-PREPAREs (blocked by the missing four-validator fixture noted in AUD-03).
-- Drill: in staging, run two instances with one key and confirm that every observer records identical evidence within seconds and that a governed slash executes on a Sepolia fork.
+- Drill: in staging, run two instances with one key and confirm that every observer records identical evidence within seconds and that a governed slash executes on a Sepolia fork. The fork/live part needs explicit approval per incident; the local-contract equivalent above stands in until then.
 
 ## 7. Security analysis
 
@@ -114,24 +115,26 @@ Code: `node/src/equivocation_monitor.rs`, hooks in `node/src/p2p.rs`, state meth
 - **Put evidence in a CREG block as `Transaction::Slash` first.** Worth doing later for ordering and transparency (the variant exists and carries a reason string), but it adds a consensus-visible state change that needs its own rules; not required for detection or for phase 1.
 - **ZK proof only.** The retired `DoubleSignProof` circuit and `ZKSlashingVerifier` add trusted-setup and audit cost for no testnet benefit.
 
-## 9. Decisions needed
+## 9. Decisions needed — resolved 2026-12-01 (Phase 1)
 
-| # | Decision | Recommendation |
+| # | Decision | Resolution |
 |---|---|---|
-| 1 | Penalty per proven offense | Critical (30%) through the existing `slashSeverity`; an ejection policy for repeat offenders beyond the contract's three-strike rule. |
-| 2 | Who may publish evidence | Anyone, automatically (detection is permissionless); only Governance executes in phase 1. |
-| 3 | Reporter reward | None in phase 1; the 10% in the redesigned contract for phase 2. |
-| 4 | Evidence retention | Keep indefinitely (a few KB each). |
-| 5 | Include PREPARE-versus-own-COMMIT evidence in version 2 | Yes, after the version 1 rules have run on a canary without false positives. |
-| 6 | Who verifies in the alpha | The maintainer, using `creg evidence verify-equivocation`, until independent operators exist. |
+| 0 | Which path first | Phase 1 (governance-mediated) now; Phase 2 with the batched contract migration. No live submission without maintainer approval for that specific evidence. |
+| 1 | Penalty per proven offense | Critical (30%) per distinct `evidence_id`, PREPARE and COMMIT alike, through `slashSeverity` (Active) or exact-amount `slash` (unbonding). No extra ejection policy: the contract's three-strike/zero-stake rules govern exit, and a sustained double-signer produces many evidence ids. |
+| 2 | Who may publish and submit | Anyone may deliver evidence (detection is permissionless). A Governance signer submits a payload built offline by `creg evidence slash-proposal`; each approving signer verifies independently and signs with their own wallet tooling. No node or repo tool holds an L1 key or sends the transaction. |
+| 3 | Reporter reward | None in phase 1; revisit the 10% in the redesigned contract for phase 2. |
+| 4 | Evidence retention | Keep indefinitely (a few KB each), with the verify reports and proposal payload (runbook section 7). |
+| 5 | Wider evidence scope | Deferred. PREPARE-versus-own-COMMIT evidence only after the v1 rules have run without false positives. Package-vote double-signing (today silently dropped by `aggregate_vote_v4_quorum`) becomes evidence only under a narrow future definition — same package, content hash and committee/authority height, *opposite* verdict, both votes consensus-grade — as a separate evidence type, detection-first; not in the Phase 1 slice. |
+| 6 | Who verifies in the alpha | Each approving Governance signer, using `creg evidence verify-equivocation` on the pinned incident bundle (runbook section 2) — not a single maintainer verification. |
+| 7 | Detection default | Opt-in. Unset or unrecognized `CREG_EQUIVOCATION_DETECTION` is off; only `true`/`1`/`on`/`yes` enable. Code corrected to match this ADR and the whitepaper. |
 
 ## 10. Increments
 
 1. **Done:** detector and evidence in `consensus`, with tests.
 2. **Done, canary running:** detection wired into the node (proposal cache, hooks, file persistence, metrics, API, alerts), opt-in and detection only. Running on observer-3 since 2026-11-15 (section 11). Next: PBFT traffic and a day of watching on observer-3, then the other observers, then validators.
-3. `creg evidence verify-equivocation` CLI (done with ADR-017 Increment 5a), explorer view, operator runbook.
-4. Governed-slash drill on a Sepolia fork; publish the operator guidance in section 2.
-5. With the batched contract migration: redesign `SlashingEvidence`, authorize it as a slasher, and run the confirmation flow.
+3. **Mostly done:** `creg evidence verify-equivocation` CLI (done with ADR-017 Increment 5a); `creg evidence slash-proposal` and the operator runbook (`docs/EQUIVOCATION_SLASH_RUNBOOK.md`) with the Phase 1 slice. Still open: an explorer view.
+4. **Done locally:** governed-slash drill as Foundry tests on locally deployed contracts (`EquivocationSlashPhase1.t.sol`); operator guidance published as the runbook. A Sepolia-fork or live rehearsal remains open and needs explicit per-incident approval; the canary also still needs its day of real PBFT traffic (section 11, step 5) before penalties are exercised for real.
+5. With the batched contract migration: redesign `SlashingEvidence` (section 5 lists why the current one cannot ship), fix the `slashSeverity` unbonding base, authorize the new contract as a slasher, and run the confirmation flow.
 
 ## 11. Canary on observer-3 (increment 2)
 

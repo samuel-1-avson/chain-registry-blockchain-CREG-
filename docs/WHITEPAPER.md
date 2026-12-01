@@ -50,11 +50,11 @@ Since the 0.4.0 edition the project has added:
 | Package review | Three-tier kernel sandbox and a contained AI investigator whose findings compile into deterministic, replayable trigger witnesses (ADR-018) | Tier 2 sandbox **[LIVE]**; the rest **[BUILT]** |
 | Clients and services | Shared read model, proof bundles, proof-carrying resolver, standalone indexer, L1 services (ADR-019) | Indexer route **[LIVE]**; v4 wire additions **[BUILT]**, activation-gated |
 | Storage | Hard boundary between consensus state (RocksDB) and operational state (PostgreSQL) (ADR-020) | **[LIVE]** |
-| Accountability | Equivocation detection with self-contained, verifiable evidence (ADR-016) | Detection **[LIVE]** on one observer; penalties **[PROPOSED]** |
+| Accountability | Equivocation detection with self-contained, verifiable evidence (ADR-016) | Detection **[LIVE]** on one observer; Phase 1 governance penalty path **[BUILT]**, not exercised on R7 |
 | Admission | Automatic validator admission: L1 stake, EIP-712 attestations, `approveByConsensus`, certified transition | **[LIVE]** |
 | Operations | Validator Console desktop app, `creg validator doctor`, quorum L1 reads, project-run Sepolia nodes | Console released for Windows, not code-signed; Sepolia nodes **[LIVE]**; quorum reads **[BUILT]** |
 
-**Honest status.** R7 proves that the protocol machinery works on real hosts. It does not yet prove decentralization. All seven validators and all four observers are operated by the project maintainer, and validator hosting is concentrated on a small number of machines, so a single host failure can halt finality. The three verified packages are internal test packages. Stake is bonded but not at risk: the contracts support slashing, but no penalty path is wired, and no rewards have been paid. These limits are the main subject of the roadmap in §20.
+**Honest status.** R7 proves that the protocol machinery works on real hosts. It does not yet prove decentralization. All seven validators and all four observers are operated by the project maintainer, and validator hosting is concentrated on a small number of machines, so a single host failure can halt finality. The three verified packages are internal test packages. Stake is bonded but has never been slashed: a governance penalty path is built (ADR-016 Phase 1) but has not been exercised on R7, and no rewards have been paid. These limits are the main subject of the roadmap in §20.
 
 ### 1.1 Committee model
 
@@ -527,7 +527,7 @@ The signed chain spec contains the bootstrap validator set. After genesis, the v
 
 A validator that signs two conflicting messages for the same slot equivocates. CREG's detector produces self-contained evidence that anyone can verify, for Ed25519 and hybrid votes, with `creg evidence verify-equivocation`. Detection is permissionless and can run on any node, including observers; on R7 it has run opt-in on one observer since 2026-11-15 **[LIVE]**.
 
-Penalties are **[PROPOSED]**. ADR-016 chooses governance-mediated penalties first, contract-enforced penalties with the next contract migration, and trustless on-chain proof only if mainnet requires it. Until a penalty path exists, equivocation is detectable and provable but costs the validator nothing.
+Penalties follow ADR-016's three phases. Phase 1 — governance-mediated penalties — is **[BUILT]**: the decisions are resolved (Critical, 30% per proven offense), `creg evidence slash-proposal` builds the Governance proposal offline from verified evidence, contract tests drill execution end to end, and an operator runbook covers verification, deduplication and confirmation. It has not been exercised on R7: no evidence has been recorded against the live set and no slash proposal has been submitted, so equivocation on R7 is still detectable and provable but has cost no validator anything. Contract-enforced penalties wait for the next contract migration **[PROPOSED]**, and trustless on-chain proof would be added only if mainnet requires it.
 
 ### 9.8 Liveness Signals (ADR-021)
 
@@ -598,7 +598,7 @@ The CREG token is the economic coordination asset of the contract system: it bon
 | --- | --- | --- |
 | Publisher stake | Publishers bond tCREG before submission so malicious packages can carry consequences | **[LIVE]** as a gate; never slashed |
 | Validator stake | Validators bond tCREG before joining consensus | **[LIVE]** as a gate; never slashed |
-| Slashing and redistribution | Penalties accumulate in a slash pool that can reward honest validators | Contract support only; no penalty path wired |
+| Slashing and redistribution | Penalties accumulate in a slash pool that can reward honest validators | Governance penalty path **[BUILT]** (§9.7); never exercised on R7 |
 | Governance-controlled growth | The unminted reserve can be released by governance for approved programs | No release decided |
 
 CREG is not gas. Sepolia transactions still require Sepolia ETH.
@@ -672,9 +672,9 @@ The staking contract supports severity-based and exact-amount slashing:
 | Medium | 10% | Serious operational or validation fault |
 | Critical | 30% | Malicious approval, equivocation, or high-impact incident |
 
-Authorized slashers are the Registry (for publishers when governance revokes a malicious package), Governance, and governance-authorized slasher contracts. Active validator stake is slashed first, then publisher stake. Each validator slash increments `slashCount`; at three the validator is auto-ejected into unbonding.
+Authorized slashers are the Registry (for publishers when governance revokes a malicious package), Governance, and governance-authorized slasher contracts. Active validator stake is slashed first, then publisher stake. Each Active-set validator slash increments `slashCount`; at three the validator is auto-ejected into unbonding, and at zero stake it is withdrawn. One Critical slash on a minimum-stake (100 tCREG) validator leaves 70 tCREG — below the admission minimum, which the contract does not recheck — and the validator stays active until the third slash. `slashSeverity` percentages use publisher stake for a non-active account, so an unbonding validator is slashed with the exact-amount `slash` instead; nothing can be slashed after withdrawal.
 
-**Status.** No node, detector or governance procedure triggers a slash on R7. Equivocation evidence exists (§9.7), but the penalty decision is open, so stake is not yet at risk.
+**Status.** No slash has been triggered on R7. The Phase 1 governance path for equivocation is **[BUILT]** (§9.7): resolved policy (Critical per proven offense), offline proposal tooling, local contract drills and an operator runbook. Detection still never slashes by itself, each live submission needs explicit maintainer approval, and stake on R7 has never been taken.
 
 ### 11.7 Validator Rewards (Designed, Not Live)
 
@@ -754,7 +754,7 @@ These decisions shape what CREG can promise. None has been made; this whitepaper
 | Decision | Where it is recorded |
 | --- | --- |
 | Which liveness heartbeat, if any, to adopt | ADR-021 |
-| Penalties for equivocation and who triggers them | ADR-016 §9 |
+| Contract-enforced (Phase 2) equivocation penalties and reporter rewards — Phase 1 governance penalties are decided and built (§9.7) | ADR-016 §9 |
 | When to activate hybrid post-quantum signatures, and the replacement VRF | ADR-017 §9 |
 | Custody and release of the 22,000,000 unminted tCREG | Tokenomics implementation plan |
 | Faucet program ceiling, reward and pinning budgets | Tokenomics implementation plan |
@@ -813,7 +813,7 @@ The Registry qualification and legacy checkpoint entry points revert, every ship
 | Prompt injection against AI review | CaMeL-style control/data split; AI output stays advisory; witnesses are deterministic |
 | Compromised parser or package reaching signing keys | Four-zone isolation with authenticated, least-privilege IPC **[BUILT]** |
 | Validator double-signing after a crash | Durable, identity-bound signing journal |
-| Validator equivocation | Verifiable evidence; penalties pending |
+| Validator equivocation | Verifiable evidence; governance penalties **[BUILT]**, unexercised on R7 |
 | Forged validator-set change or long-range history | Certified transitions, transition fence, checkpoint-anchored history |
 | Rollback of a revoked or quarantined package | Client anti-rollback journal |
 | Lying or failing L1 RPC provider | Quorum reads across providers; project-run Sepolia nodes |
@@ -829,7 +829,7 @@ The Registry qualification and legacy checkpoint entry points revert, every ship
 | --- | --- |
 | Single operator and concentrated hosting | All validators are run by one party on few hosts; one host can halt finality. R7 is not independent BFT |
 | Validator cartel above the quorum threshold | Reduced by staking, transparency and diversity; not eliminated, and not yet economically deterred |
-| Equivocation without penalty | Detected and provable; no slashing path |
+| Equivocation without penalty | Detected and provable; governance slashing path built but unexercised on R7 |
 | Novel malware missed by scanners | Reduced by defense in depth; not eliminated. Detection quality on real-world packages is not yet measured |
 | L1 contract bugs | No external audit; known fixes are not deployed on R7; governance has no timelock |
 | Post-quantum transition | Hybrid signatures are built but not activated; ML-DSA libraries are young and not externally reviewed |
@@ -1037,7 +1037,7 @@ The operating principle is unchanged: invite participation while keeping every p
 ### Phase B: Public Beta Candidate
 
 - At least three independent validator operators on their own hardware.
-- Governance-mediated penalties wired to equivocation evidence (ADR-016).
+- Governance-mediated penalties exercised end to end on a live drill (ADR-016 Phase 1 is built; contract-enforced penalties ride the contract migration below).
 - Redeploy the fixed Staking and Registry contracts and adopt timelocked governance; retire unused contracts from the deployment manifest.
 - Deploy the four-zone runtime on Linux/KVM validators.
 - Activate hybrid post-quantum signatures on a staging chain, then on the public testnet, after external review of the ML-DSA integration.
@@ -1063,7 +1063,7 @@ Key risks:
 - A package marked verified can still contain malicious behavior missed by validators.
 - A validator quorum can collude or make correlated mistakes. On R7 every validator is run by one party, so a verdict reflects that party's operation, not independent consensus.
 - Concentrated validator hosting means a single host failure can halt finality, and a single host compromise could affect consensus.
-- Stake is not at risk: slashing is not wired, and no rewards are paid.
+- Stake has never been slashed: the governance slashing path is built but unexercised on R7, and no rewards are paid.
 - Public alpha infrastructure can degrade, restart, or expose inconsistent pending state.
 - IPFS content must be pinned to remain retrievable.
 - The L1 contracts are not externally audited, known fixes are not deployed on R7, and governance has no timelock.

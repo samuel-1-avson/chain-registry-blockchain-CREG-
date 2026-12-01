@@ -27,8 +27,18 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Environment switch. Detection runs only when this is `true` or `1`.
+/// Environment switch. Detection is opt-in (ADR-016 section 4): it runs
+/// only when this is `true`, `1`, `on` or `yes` (case-insensitive).
 pub const ENABLE_ENV: &str = "CREG_EQUIVOCATION_DETECTION";
+
+/// Parse [`ENABLE_ENV`]. Unset, empty and unrecognized values are off, so a
+/// typo never silently enables detection fleet-wide.
+fn detection_enabled(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("true" | "1" | "on" | "yes")
+    )
+}
 /// Directory under the node data directory that holds persisted evidence.
 pub const EVIDENCE_DIR: &str = "equivocation-evidence";
 
@@ -98,19 +108,11 @@ impl EquivocationMonitor {
         self
     }
 
-    /// Build from `CREG_EQUIVOCATION_DETECTION` (enabled by default; set to
-    /// `false`/`0`/`no`/`off` to disable) and reload saved evidence, checked
+    /// Build from `CREG_EQUIVOCATION_DETECTION` (off by default; set to
+    /// `true`/`1`/`on`/`yes` to enable) and reload saved evidence, checked
     /// against `hybrid_activation_height`.
     pub fn from_env(data_dir: &Path, hybrid_activation_height: Option<u64>) -> Self {
-        let enabled = std::env::var(ENABLE_ENV)
-            .map(|value| {
-                let value = value.trim();
-                !matches!(
-                    value.to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "off"
-                )
-            })
-            .unwrap_or(true);
+        let enabled = detection_enabled(std::env::var(ENABLE_ENV).ok().as_deref());
         if !enabled {
             return Self::disabled();
         }
@@ -437,6 +439,19 @@ mod tests {
 
     fn enabled_in(dir: &Path) -> EquivocationMonitor {
         EquivocationMonitor::new(true, Some(dir.join(EVIDENCE_DIR)))
+    }
+
+    #[test]
+    fn detection_is_opt_in() {
+        // ADR-016 section 4: off unless explicitly enabled. The observer-3
+        // canary sets `=true`, so the flip does not change it.
+        assert!(!detection_enabled(None), "unset is off");
+        for off in ["", " ", "false", "0", "no", "off", "FALSE", "tru", "2"] {
+            assert!(!detection_enabled(Some(off)), "{off:?} is off");
+        }
+        for on in ["true", "1", "on", "yes", "TRUE", " True "] {
+            assert!(detection_enabled(Some(on)), "{on:?} is on");
+        }
     }
 
     #[test]

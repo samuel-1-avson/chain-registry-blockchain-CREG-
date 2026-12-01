@@ -784,6 +784,42 @@ enum EvidenceCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Verify ADR-016 equivocation evidence and build the Phase 1 Governance
+    /// slash proposal payload offline (never signs, never sends a transaction).
+    SlashProposal {
+        /// Evidence JSON file path, or a 64-char hex evidence id to fetch from the node.
+        target: String,
+        /// Signed chain spec path (or CREG_CHAIN_SPEC_PATH).
+        #[arg(long, value_name = "PATH", env = "CREG_CHAIN_SPEC_PATH")]
+        spec: Option<std::path::PathBuf>,
+        /// Chain spec signature file path (defaults to `<spec>.sig`).
+        #[arg(long, value_name = "PATH", env = "CREG_CHAIN_SPEC_SIG_PATH")]
+        spec_sig: Option<std::path::PathBuf>,
+        /// Expected chain-spec signer Ed25519 public key (hex).
+        #[arg(long, value_name = "HEX", env = "CREG_SPEC_SIGNING_PUBKEY")]
+        spec_pubkey: Option<String>,
+        /// Certified validator-set transition history JSON; fetched from
+        /// `/v1/public/validator-set-transitions` when omitted.
+        #[arg(long, value_name = "PATH")]
+        history: Option<std::path::PathBuf>,
+        /// Override the spec's Staking address (redeployment rehearsals).
+        #[arg(long, value_name = "ADDRESS")]
+        staking: Option<String>,
+        /// Override the spec's Governance address (redeployment rehearsals).
+        #[arg(long, value_name = "ADDRESS")]
+        governance: Option<String>,
+        /// `slashSeverity` severity for an Active accused (policy: critical).
+        #[arg(long, value_name = "SEVERITY", default_value = "critical")]
+        severity: String,
+        /// Exact wei amount for `slash(...)` instead of a severity — required
+        /// when the accused is already unbonding. Conflicts with `--severity`
+        /// being set explicitly is fine; the exact amount wins.
+        #[arg(long, value_name = "WEI")]
+        exact_amount_wei: Option<String>,
+        /// Emit machine-readable SlashProposalV1 JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1634,6 +1670,33 @@ async fn run(cli: Cli) -> Result<()> {
                 })
                 .await?;
             }
+            EvidenceCommands::SlashProposal {
+                target,
+                spec,
+                spec_sig,
+                spec_pubkey,
+                history,
+                staking,
+                governance,
+                severity,
+                exact_amount_wei,
+                json,
+            } => {
+                evidence::run_slash_proposal(evidence::SlashProposalArgs {
+                    target: &target,
+                    spec_path: spec.as_deref(),
+                    spec_sig_path: spec_sig.as_deref(),
+                    spec_pubkey: spec_pubkey.as_deref(),
+                    history_path: history.as_deref(),
+                    node_url: cli.node_url.as_deref(),
+                    staking: staking.as_deref(),
+                    governance: governance.as_deref(),
+                    severity: &severity,
+                    exact_amount_wei: exact_amount_wei.as_deref(),
+                    json: json || json_out,
+                })
+                .await?;
+            }
         },
         Commands::Watch {
             filter,
@@ -2092,5 +2155,36 @@ mod tests {
                 }
             }
         ));
+
+        let slash_proposal = Cli::try_parse_from([
+            "creg",
+            "evidence",
+            "slash-proposal",
+            "/tmp/evidence.json",
+            "--spec",
+            "/tmp/chain-spec.json",
+            "--history",
+            "/tmp/history.json",
+            "--exact-amount-wei",
+            "30000000000000000000",
+            "--json",
+        ])
+        .unwrap();
+        match slash_proposal.command {
+            Commands::Evidence {
+                command:
+                    EvidenceCommands::SlashProposal {
+                        severity,
+                        exact_amount_wei,
+                        json,
+                        ..
+                    },
+            } => {
+                assert_eq!(severity, "critical");
+                assert_eq!(exact_amount_wei.as_deref(), Some("30000000000000000000"));
+                assert!(json);
+            }
+            _ => panic!("slash-proposal did not parse as an evidence subcommand"),
+        }
     }
 }
