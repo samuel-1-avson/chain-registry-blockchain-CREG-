@@ -1867,6 +1867,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "ai-config",
+ "alloy",
  "anyhow",
  "arboard",
  "axum",
@@ -7579,6 +7580,7 @@ dependencies = [
  "tokio",
  "tracing",
  "urlencoding",
+ "which",
 ]
 
 [[package]]
