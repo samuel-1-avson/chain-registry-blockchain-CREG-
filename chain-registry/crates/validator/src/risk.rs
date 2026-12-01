@@ -280,6 +280,7 @@ fn is_deterministic_finding(id: &str) -> bool {
         "SA011" | "SA012" | "SB010" | "SB012" | "SB013" | "DF005" | "DF006" | "DF007"
     ) && !id.starts_with("LLM")
         && !id.starts_with("AI-")
+        && !crate::sandbox::is_shadow_sandbox_finding(id)
 }
 
 fn build_reasons(findings: &[&Finding], reputation_delta: i32) -> Vec<String> {
@@ -587,5 +588,58 @@ mod tests {
         assert_eq!(base.disposition, mixed.disposition);
         assert_eq!(base.score, mixed.score);
         assert_eq!(base.band, mixed.band);
+    }
+
+    /// While sandbox findings are advisory (no enforcing policy bundle), real
+    /// kernel-behaviour telemetry cannot block a package or split the
+    /// evidence digest between validators (implementation plan, section 2).
+    #[test]
+    fn advisory_sandbox_findings_do_not_block_or_change_the_evidence_digest() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        assert!(!crate::sandbox::sandbox_findings_enforced());
+        let aggregator = RiskAggregator::default();
+        let pkg = PackageId::new("npm", "pkg", "1.0.0");
+        let bundles = AnalysisBundleSet::default();
+        let base_findings = vec![finding("SA005", FindingSeverity::Low)];
+        let base = aggregator.summarize(
+            &pkg,
+            &base_findings,
+            12.0,
+            5.0,
+            10.0,
+            None,
+            &bundles,
+            &reputation(0),
+        );
+
+        let with_sandbox = vec![
+            finding("SA005", FindingSeverity::Low),
+            finding("KB-SECCOMP-VIOLATION", FindingSeverity::Critical),
+            finding("KB-CANARY-EXFIL", FindingSeverity::Critical),
+            finding("SB-ENGINE-FAILED", FindingSeverity::High),
+            finding("SB-OUTPUT-FLOOD", FindingSeverity::Medium),
+        ];
+        let summary = aggregator.summarize(
+            &pkg,
+            &with_sandbox,
+            12.0,
+            5.0,
+            10.0,
+            None,
+            &bundles,
+            &reputation(0),
+        );
+
+        assert_eq!(base.evidence_digest, summary.evidence_digest);
+        assert_eq!(base.disposition, summary.disposition);
+        assert_eq!(base.score, summary.score);
+        assert!(!summary.deterministic_block);
+        assert_eq!(summary.critical_findings, 0);
+        assert_eq!(summary.advisory_findings, 4);
+
+        // Non-sandbox findings are unaffected by the gate.
+        assert!(!crate::sandbox::is_shadow_sandbox_finding("SA001"));
+        assert!(!crate::sandbox::is_shadow_sandbox_finding("SB006"));
+        assert!(crate::sandbox::is_shadow_sandbox_finding("KB-FS-PERSIST"));
     }
 }

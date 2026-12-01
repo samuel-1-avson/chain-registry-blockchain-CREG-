@@ -182,8 +182,8 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "No isolated sandbox engine on {{ $labels.instance }} (MAL-001)"
-          description: "creg_sandbox_isolated=0 — rebuild with the secure fleet image or install nsjail before serving public traffic."
+          summary: "No working isolated sandbox engine on {{ $labels.instance }} (MAL-001)"
+          description: "creg_sandbox_isolated=0 — either no engine is installed, or the engine's startup self-test failed (e.g. the nsjail seccomp policy does not compile) and packages are not executed. Check the sandbox note in /v1/health, then rebuild with a fixed secure image."
 
       - alert: CregSandboxEngineDegraded
         expr: creg_sandbox_info{degraded="true"} == 1 and creg_sandbox_dev_bypass == 0
@@ -192,7 +192,7 @@ groups:
           severity: warning
         annotations:
           summary: "Degraded sandbox engine on {{ $labels.instance }}"
-          description: "Engine={{ $labels.engine }} is a fallback (Docker/gVisor). Prefer nsjail on public validators."
+          description: "Engine={{ $labels.engine }} reports degraded: no isolated engine, or its self-test failed. See the sandbox note in /v1/health."
 
   # Faucet / relayer wallet balances are emitted by those services, not the
   # node. If you run them with their own metrics (or a blackbox balance probe),

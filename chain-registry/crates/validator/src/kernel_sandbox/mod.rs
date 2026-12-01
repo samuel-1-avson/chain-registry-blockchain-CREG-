@@ -17,10 +17,12 @@ pub use firecracker::{
     VsockTelemetryFrame,
 };
 pub use nsjail::{
-    build_nsjail_args, compute_directory_tree_sha256, detect_nsjail_ready, nsjail_install_command,
-    parse_nsjail_telemetry, resolve_rootfs_strict, run_nsjail_sandbox_strict,
+    build_nsjail_args, compute_directory_tree_sha256, detect_nsjail_ready, nsjail_engine_failure,
+    nsjail_install_command, nsjail_self_test, parse_nsjail_log, parse_nsjail_telemetry,
+    resolve_rootfs_strict, run_nsjail_sandbox_strict, sandbox_scratch_base,
     write_rootfs_digest_manifest, NsjailInvocation, NsjailOutcome, RootfsDigestEntry,
-    RootfsDigestManifest, VerifiedRootfs, ROOTFS_DIGEST_MANIFEST_FILENAME,
+    RootfsDigestManifest, VerifiedRootfs, GUEST_CWD, GUEST_PATH, NSJAIL_RLIMIT_AS_FLOOR_MB,
+    ROOTFS_DIGEST_MANIFEST_FILENAME, SB_ENGINE_FAILED, SB_OUTPUT_FLOOD,
 };
 pub use schema::{
     normalize_telemetry, normalize_volatile_text, CanaryChannel, CanaryEncoding,
@@ -214,6 +216,7 @@ mod tests {
         std::fs::write(&tarball, b"dummy").unwrap();
         let decoy = dir.path().join("decoy");
         std::fs::create_dir_all(&decoy).unwrap();
+        let log = dir.path().join("nsjail.log");
 
         let pkg = PackageId::new("npm", "demo", "1.0.0");
         let canary = CanaryProfile::for_run(b"unit");
@@ -224,6 +227,7 @@ mod tests {
             &pkg,
             &tarball,
             &decoy,
+            &log,
             Some(&dir.path().join("missing.cfg")),
             Some(&rootfs_base),
             512,
@@ -234,11 +238,13 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("seccomp"));
 
-        // Valid invocation uses /pkg/package.tar.gz:ro, --cgroup_pids_max 64, and no >/dev/null
+        // Valid invocation: /pkg/package.tar.gz read-only, host-only log file,
+        // writable cwd, rlimit-based process cap, no cgroup flags, no >/dev/null.
         let inv = build_nsjail_args(
             &pkg,
             &tarball,
             &decoy,
+            &log,
             Some(&seccomp),
             Some(&rootfs_base),
             512,
@@ -249,17 +255,62 @@ mod tests {
         .unwrap();
         let joined = inv.args.join(" ");
         assert!(joined.contains(":/pkg/package.tar.gz"));
-        assert!(inv
-            .args
-            .windows(2)
-            .any(|w| w == ["--cgroup_pids_max", "64"]));
+        assert!(inv.args.windows(2).any(|w| w == ["--rlimit_nproc", "64"]));
+        assert!(
+            !inv.args.iter().any(|a| a.starts_with("--cgroup")),
+            "cgroup flags make nsjail abort on cgroup v2 hosts without delegation"
+        );
         assert!(inv
             .args
             .windows(2)
             .any(|w| w == ["--config", seccomp.to_str().unwrap()]));
+        assert!(inv
+            .args
+            .windows(2)
+            .any(|w| w == ["--log", log.to_str().unwrap()]));
+        assert!(!inv.args.iter().any(|a| a == "--log_fd"));
+        assert!(inv.args.windows(2).any(|w| w == ["--cwd", GUEST_CWD]));
+        // 512 MiB requested, raised to the V8-safe floor.
+        assert!(inv
+            .args
+            .windows(2)
+            .any(|w| w == ["--rlimit_as", &NSJAIL_RLIMIT_AS_FLOOR_MB.to_string()]));
+        assert!(inv
+            .args
+            .windows(2)
+            .any(|w| w == ["--env", &format!("PATH={GUEST_PATH}")]));
+        assert!(
+            joined.contains("/usr/local/bin/node /usr/local/lib/node_modules/npm/bin/npm-cli.js")
+        );
         assert!(!joined.contains(">/dev/null"));
         assert!(joined.contains("/pkg/package.tar.gz"));
         assert!(!joined.contains("mount /mnt/mount_point") && !joined.is_empty());
+
+        // A trigger override cannot shadow a canary variable: it is dropped.
+        let mut shadowing = TriggerSpecV1::default();
+        shadowing
+            .env_overrides
+            .insert("NPM_TOKEN".into(), "attacker-chosen".into());
+        let inv = build_nsjail_args(
+            &pkg,
+            &tarball,
+            &decoy,
+            &log,
+            Some(&seccomp),
+            Some(&rootfs_base),
+            512,
+            60,
+            &canary,
+            &shadowing,
+        )
+        .unwrap();
+        let npm_tokens: Vec<&String> = inv
+            .args
+            .iter()
+            .filter(|a| a.starts_with("NPM_TOKEN="))
+            .collect();
+        assert_eq!(npm_tokens.len(), 1);
+        assert!(npm_tokens[0].starts_with("NPM_TOKEN=CREG_CANARY_"));
 
         // Ensure libbpf filename telemetry doesn't trigger false-positive bpf escape event
         let logs = b"[SECCOMP] openat(AT_FDCWD, \"/usr/lib/libbpf.so.1\", O_RDONLY) = 3\n";
