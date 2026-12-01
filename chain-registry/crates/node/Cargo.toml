@@ -39,7 +39,7 @@ ml-validator = { path = "../ml-validator" }
 consensus = { path = "../consensus" }
 resolver  = { path = "../resolver" }
 registry-view = { path = "../registry-view", features = ["openapi"] }
-threshold-encryption = { path = "../threshold-encryption" }
+threshold-encryption = { path = "../threshold-encryption", optional = true }
 zone-ipc  = { path = "../zone-ipc" }
 
 tokio        = { workspace = true }
@@ -71,7 +71,6 @@ libc         = "0.2"
 urlencoding  = { workspace = true }
 thiserror    = { workspace = true }
 futures      = { workspace = true }
-aes-gcm      = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 libp2p       = { version = "0.56", features = ["tcp", "dns", "websocket", "noise", "yamux", "kad", "gossipsub", "identify", "macros", "tokio"] }
 alloy        = { workspace = true }
@@ -103,6 +102,9 @@ default = []
 embedded-explorer = ["dep:rust-embed", "dep:mime_guess"]
 tls = ["axum-server"]
 phase-c-real-fleet = ["common/phase-c-canonical-transactions", "ml-validator/phase-c-real-fleet"]
+# R7 has feature_flags.threshold_encryption = false, so the share cache type is a
+# placeholder and the crate is not built (WP-5.3 / AUD-23).
+threshold-encryption = ["dep:threshold-encryption"]
 
 [[test]]
 name = "multi_node_testnet_simulation"

@@ -42,6 +42,7 @@ pub mod redact;
 pub mod revocation_gossip;
 pub mod rpc_failover;
 pub mod state;
+pub mod threshold_shares;
 pub mod validator_pipeline;
 pub mod validator_registry_gossip;
 pub mod validator_set_history;

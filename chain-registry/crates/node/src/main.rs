@@ -51,6 +51,7 @@ mod revocation_gossip;
 mod rpc_failover;
 mod state;
 mod sync;
+mod threshold_shares;
 mod validator_pipeline;
 mod validator_registry_gossip;
 mod validator_set_history;
