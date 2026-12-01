@@ -175,25 +175,75 @@ fn has_yara_rules_in_dir(dir: &std::path::Path, depth: usize) -> bool {
     false
 }
 
+/// Mirrors the scanner's fallback when `CREG_YARA_RULES_DIR` is unset.
+const DEFAULT_YARA_RULES_DIR: &str = "rules";
+
+/// Builds the "YARA rules directory" check. `configured` is the raw
+/// `CREG_YARA_RULES_DIR` value (`None` when unset). A relative path is
+/// resolved against `cwd`, the same way the scanner reads it, so the message
+/// names the directory that was actually inspected and where it came from.
+fn yara_rules_check(
+    configured: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    required: bool,
+) -> DoctorCheck {
+    let raw = configured.unwrap_or(DEFAULT_YARA_RULES_DIR);
+    let relative = std::path::Path::new(raw).is_relative();
+    let resolved = match cwd {
+        Some(cwd) if relative => cwd.join(raw),
+        _ => std::path::PathBuf::from(raw),
+    };
+    let origin = match configured {
+        None => format!(
+            "CREG_YARA_RULES_DIR unset; default \"{DEFAULT_YARA_RULES_DIR}\" read from the current directory"
+        ),
+        Some(value) if relative => {
+            format!("CREG_YARA_RULES_DIR={value} read from the current directory")
+        }
+        Some(_) => "from CREG_YARA_RULES_DIR".to_string(),
+    };
+
+    if has_yara_rules_in_dir(&resolved, 0) {
+        return DoctorCheck::pass(
+            "YARA rules directory",
+            false,
+            format!(
+                "{} has .yar/.yara rules ({origin}; use `creg validator doctor` for engine runtime verification)",
+                resolved.display()
+            ),
+        );
+    }
+
+    let problem = if resolved.is_dir() {
+        "has no .yar/.yara rules"
+    } else if resolved.exists() {
+        "is not a directory"
+    } else {
+        "does not exist"
+    };
+    let hint = if relative {
+        "; set CREG_YARA_RULES_DIR to an absolute path"
+    } else {
+        ""
+    };
+    DoctorCheck::fail(
+        "YARA rules directory",
+        required,
+        format!(
+            "{} {problem} ({origin}) — votes would be degraded-yara-missing{hint}",
+            resolved.display()
+        ),
+    )
+}
+
 fn append_fleet_consensus_checks(checks: &mut Vec<DoctorCheck>) {
-    let yara_dir = std::env::var("CREG_YARA_RULES_DIR").unwrap_or_else(|_| "rules".to_string());
-    checks.push(
-        if has_yara_rules_in_dir(std::path::Path::new(&yara_dir), 0) {
-            DoctorCheck::pass(
-                "YARA rules directory",
-                false,
-                format!("{yara_dir} has .yar/.yara rules (use `creg validator doctor` for engine runtime verification)"),
-            )
-        } else {
-            DoctorCheck::fail(
-                "YARA rules directory",
-                is_validator_host(),
-                format!(
-                    "CREG_YARA_RULES_DIR={yara_dir} has no .yar/.yara rules — votes would be degraded-yara-missing"
-                ),
-            )
-        },
-    );
+    let configured = std::env::var("CREG_YARA_RULES_DIR").ok();
+    let cwd = std::env::current_dir().ok();
+    checks.push(yara_rules_check(
+        configured.as_deref(),
+        cwd.as_deref(),
+        is_validator_host(),
+    ));
 
     let osv_epoch = std::env::var("CREG_OSV_SNAPSHOT_EPOCH")
         .ok()
@@ -1402,6 +1452,63 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("sample.yar"), b"rule x { condition: false }").unwrap();
         assert!(has_yara_rules_in_dir(dir.path(), 0));
+    }
+
+    #[test]
+    fn yara_check_names_resolved_default_path_when_env_unset() {
+        let cwd = tempfile::tempdir().unwrap();
+        let check = yara_rules_check(None, Some(cwd.path()), false);
+
+        assert_eq!(check.status, "fail");
+        assert!(!check.required);
+        let expected = cwd.path().join(DEFAULT_YARA_RULES_DIR);
+        assert!(
+            check.message.contains(&expected.display().to_string()),
+            "{}",
+            check.message
+        );
+        assert!(check.message.contains("CREG_YARA_RULES_DIR unset"));
+        assert!(check.message.contains("does not exist"));
+        assert!(check
+            .message
+            .contains("set CREG_YARA_RULES_DIR to an absolute path"));
+    }
+
+    #[test]
+    fn yara_check_resolves_relative_env_value_against_cwd() {
+        let cwd = tempfile::tempdir().unwrap();
+        let rules = cwd.path().join("my-rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("x.yar"), b"rule x { condition: false }").unwrap();
+
+        let check = yara_rules_check(Some("my-rules"), Some(cwd.path()), true);
+
+        assert_eq!(check.status, "pass");
+        assert!(
+            check.message.contains(&rules.display().to_string()),
+            "{}",
+            check.message
+        );
+        assert!(check
+            .message
+            .contains("CREG_YARA_RULES_DIR=my-rules read from the current directory"));
+    }
+
+    #[test]
+    fn yara_check_reports_empty_absolute_dir_without_relative_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let configured = dir.path().display().to_string();
+        let unrelated_cwd = tempfile::tempdir().unwrap();
+
+        let check = yara_rules_check(Some(&configured), Some(unrelated_cwd.path()), true);
+
+        assert_eq!(check.status, "fail");
+        assert!(check.required);
+        assert!(check.message.starts_with(&configured), "{}", check.message);
+        assert!(check.message.contains("has no .yar/.yara rules"));
+        assert!(check.message.contains("from CREG_YARA_RULES_DIR"));
+        assert!(!check.message.contains("current directory"));
+        assert!(!check.message.contains("absolute path"));
     }
 
     #[test]
