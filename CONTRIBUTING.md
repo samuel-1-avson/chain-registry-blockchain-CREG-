@@ -23,12 +23,20 @@ not the protocol.
 ```bash
 # Build the Rust workspace
 cd chain-registry
-cargo build --release -p cli
+cargo build --release -p chain-registry-cli
 
 # Run the public testnet API against your local build
 export CREG_NODE_URL=https://api.testnet.cregnet.dev
 creg doctor
 ```
+
+**Windows prerequisites.** The CLI (`creg`) needs the MSVC toolchain: install
+Visual Studio Build Tools with the C++ workload and build from a shell where
+`vcvars64.bat` has run (`"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"`),
+otherwise the first build fails with ``linker `link.exe` not found``. The node
+(`creg-node`, via `librocksdb-sys`/bindgen) additionally needs LLVM/libclang:
+install LLVM and set `LIBCLANG_PATH` to its `bin` directory. The CLI does not
+need libclang.
 
 Windows helpers:
 
