@@ -225,6 +225,44 @@ pub fn strip_unverified_flag(args: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Pick the real package manager from PATH candidates: the first
+/// entry that is not this very executable (F-15). The shims used to
+/// blindly skip the first `which` hit, which executes ourselves again
+/// (or skips the real PM) whenever PATH order or invocation style
+/// differs from the assumed layout.
+pub fn pick_real_pm(
+    candidates: impl IntoIterator<Item = std::path::PathBuf>,
+    current_exe: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let me = current_exe.and_then(|path| path.canonicalize().ok());
+    candidates.into_iter().find(|candidate| {
+        me.as_ref()
+            .map(|me| candidate.canonicalize().ok().as_ref() != Some(me))
+            .unwrap_or(true)
+    })
+}
+
+/// Find the real `pm` binary for a PATH shim running as that name.
+pub fn find_real_package_manager(pm: &str) -> Option<std::path::PathBuf> {
+    let current = std::env::current_exe().ok();
+    pick_real_pm(which::which_all(pm).ok()?, current.as_deref())
+}
+
+/// Run the real package manager `pm` with `args`, returning its exit
+/// code (127 when no real binary exists). Shared by all PATH shims so
+/// discovery logic lives in exactly one place.
+pub fn run_real_package_manager(pm: &str, args: &[String]) -> i32 {
+    let Some(real) = find_real_package_manager(pm) else {
+        eprintln!("chain-registry: real {pm} not found on PATH");
+        return 127;
+    };
+    std::process::Command::new(real)
+        .args(args)
+        .status()
+        .map(|status| status.code().unwrap_or(1))
+        .unwrap_or(1)
+}
+
 pub fn install_cache_usable(verdict: &TrustVerdict, now: DateTime<Utc>) -> bool {
     // A cached revocation, or a cached quarantine whose deadline has passed,
     // can only ever block, so it stays usable past the freshness window.
@@ -1162,5 +1200,36 @@ mod tests {
                 panic!("expected freshness_rollback after certified revocation, got {other:?}")
             }
         }
+    }
+
+    #[test]
+    fn pick_real_pm_skips_self_wherever_it_sits_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = dir.path().join("npm");
+        let real = dir.path().join("real-npm");
+        std::fs::write(&me, b"shim").unwrap();
+        std::fs::write(&real, b"real").unwrap();
+
+        // Shim first (normal PATH-shim layout): picks the real one.
+        assert_eq!(
+            pick_real_pm([me.clone(), real.clone()], Some(&me)),
+            Some(real.clone())
+        );
+        // Shim invoked by absolute path while real PM sorts first:
+        // must still pick the real one, not skip past it (old bug).
+        assert_eq!(
+            pick_real_pm([real.clone(), me.clone()], Some(&me)),
+            Some(real.clone())
+        );
+        // Only ourselves on PATH: no real PM.
+        assert_eq!(pick_real_pm([me.clone()], Some(&me)), None);
+        // Relative vs canonical spellings of self still match.
+        let dotted = dir.path().join(".").join("npm");
+        assert_eq!(
+            pick_real_pm([dotted, real.clone()], Some(&me)),
+            Some(real.clone())
+        );
+        // No current_exe known: first candidate wins.
+        assert_eq!(pick_real_pm([real.clone()], None), Some(real));
     }
 }

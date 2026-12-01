@@ -59,6 +59,109 @@ impl PackageId {
     }
 }
 
+/// The canonical ecosystem identifiers used in [`PackageId::canonical`].
+pub const CANONICAL_ECOSYSTEMS: [&str; 5] = ["npm", "pypi", "cargo", "rubygems", "maven"];
+
+/// Map a user-supplied ecosystem spelling to its canonical identifier
+/// (F-09). Users type the package-manager names (`pip`, `gem`) at
+/// least as often as the registry names (`pypi`, `rubygems`); every
+/// boundary that accepts an ecosystem string must run it through here
+/// and reject `None` instead of minting a non-canonical `PackageId`
+/// that can never match a chain record.
+pub fn normalize_ecosystem(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "npm" => Some("npm"),
+        "pip" | "pypi" => Some("pypi"),
+        "cargo" => Some("cargo"),
+        "gem" | "rubygems" => Some("rubygems"),
+        "maven" => Some("maven"),
+        _ => None,
+    }
+}
+
+/// Parse user-facing package input into a canonical [`PackageId`] (F-09).
+///
+/// Accepted forms: `name`, `name@version`, `@scope/name@version`,
+/// canonical `ecosystem:name@version` (aliases like `pip:` accepted
+/// and rewritten), and Maven's `groupId:artifactId@version` when the
+/// hint says `maven` — a prefix only counts as an ecosystem when it
+/// actually normalizes to one, so Maven group ids are never mistaken
+/// for an ecosystem. `ecosystem_hint` is canonicalized the same way;
+/// `None` defaults to npm. A qualified prefix that conflicts with the
+/// hint is an error, as is an unrecognized hint.
+pub fn parse_package_input(raw: &str, ecosystem_hint: Option<&str>) -> anyhow::Result<PackageId> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        anyhow::bail!("package name is empty");
+    }
+    let hint = match ecosystem_hint {
+        Some(hint) => Some(normalize_ecosystem(hint).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown ecosystem {hint:?} (expected one of: {}; aliases pip, gem accepted)",
+                CANONICAL_ECOSYSTEMS.join(", ")
+            )
+        })?),
+        None => None,
+    };
+
+    let (ecosystem, rest) = match raw.split_once(':') {
+        Some((prefix, rest)) if !rest.is_empty() => match normalize_ecosystem(prefix) {
+            Some(qualified) => {
+                if let Some(hint) = hint {
+                    anyhow::ensure!(
+                        qualified == hint,
+                        "package ecosystem {qualified} conflicts with --ecosystem {hint}"
+                    );
+                }
+                (qualified, rest)
+            }
+            None => (hint.unwrap_or("npm"), raw),
+        },
+        _ => (hint.unwrap_or("npm"), raw),
+    };
+
+    let (name, version) = split_name_version(rest);
+    if name.is_empty() {
+        anyhow::bail!("package name is empty");
+    }
+    if ecosystem != "maven" && name.contains(':') {
+        anyhow::bail!(
+            "unexpected ':' in package name {name:?} — use the canonical \
+             form {ecosystem}:<name>@<version> or a bare <name>@<version>"
+        );
+    }
+    if let Some(scoped) = name.strip_prefix('@') {
+        if !scoped.contains('/') {
+            anyhow::bail!("scoped package name {name:?} must look like @scope/name");
+        }
+    }
+    if version.as_deref() == Some("") {
+        anyhow::bail!("package version is empty");
+    }
+    Ok(PackageId::new(
+        ecosystem,
+        name,
+        version.unwrap_or_else(|| "latest".to_string()),
+    ))
+}
+
+/// Split `name@version`, keeping a leading `@scope/` with the name.
+fn split_name_version(input: &str) -> (String, Option<String>) {
+    if let Some(rest) = input.strip_prefix('@') {
+        if let Some(idx) = rest.rfind('@') {
+            return (
+                format!("@{}", &rest[..idx]),
+                Some(rest[idx + 1..].to_string()),
+            );
+        }
+        return (input.to_string(), None);
+    }
+    match input.rfind('@') {
+        Some(idx) => (input[..idx].to_string(), Some(input[idx + 1..].to_string())),
+        None => (input.to_string(), None),
+    }
+}
+
 pub fn canonical_publisher_address(publisher_address: &str) -> String {
     let trimmed = publisher_address.trim();
     if trimmed.is_empty() {
@@ -1821,5 +1924,60 @@ mod committee_assignment_tests {
             );
         }
         assert!(validate_ipfs_cid_strict("bafytest").is_err());
+    }
+
+    #[test]
+    fn normalize_ecosystem_accepts_canonical_and_aliases() {
+        assert_eq!(normalize_ecosystem("npm"), Some("npm"));
+        assert_eq!(normalize_ecosystem(" NPM "), Some("npm"));
+        assert_eq!(normalize_ecosystem("pip"), Some("pypi"));
+        assert_eq!(normalize_ecosystem("PyPI"), Some("pypi"));
+        assert_eq!(normalize_ecosystem("cargo"), Some("cargo"));
+        assert_eq!(normalize_ecosystem("gem"), Some("rubygems"));
+        assert_eq!(normalize_ecosystem("rubygems"), Some("rubygems"));
+        assert_eq!(normalize_ecosystem("maven"), Some("maven"));
+        assert_eq!(normalize_ecosystem("nuget"), None);
+        assert_eq!(normalize_ecosystem(""), None);
+        assert_eq!(normalize_ecosystem("unknown"), None);
+    }
+
+    #[test]
+    fn parse_package_input_canonicalizes_all_user_forms() {
+        let canon =
+            |raw: &str, hint: Option<&str>| parse_package_input(raw, hint).unwrap().canonical();
+        assert_eq!(canon("express@4.18.0", None), "npm:express@4.18.0");
+        assert_eq!(canon("express", None), "npm:express@latest");
+        assert_eq!(canon("@scope/pkg@1.0.0", None), "npm:@scope/pkg@1.0.0");
+        assert_eq!(canon("npm:express@4.18.0", None), "npm:express@4.18.0");
+        assert_eq!(
+            canon("requests@2.31.0", Some("pip")),
+            "pypi:requests@2.31.0"
+        );
+        assert_eq!(canon("pip:requests@2.31.0", None), "pypi:requests@2.31.0");
+        assert_eq!(canon("rake@13.0.0", Some("gem")), "rubygems:rake@13.0.0");
+        // Maven coordinates keep their groupId colon in the name.
+        assert_eq!(
+            canon("org.example:lib@1.2.3", Some("maven")),
+            "maven:org.example:lib@1.2.3"
+        );
+        assert_eq!(
+            canon("maven:org.example:lib@1.2.3", None),
+            "maven:org.example:lib@1.2.3"
+        );
+        // Aliased hint matching the qualified prefix is fine.
+        assert_eq!(
+            canon("pypi:requests@2.31.0", Some("pip")),
+            "pypi:requests@2.31.0"
+        );
+    }
+
+    #[test]
+    fn parse_package_input_rejects_unknown_and_conflicting_ecosystems() {
+        assert!(parse_package_input("x@1.0.0", Some("nuget")).is_err());
+        assert!(parse_package_input("npm:x@1.0.0", Some("cargo")).is_err());
+        assert!(parse_package_input("", None).is_err());
+        assert!(parse_package_input("org.example:lib@1.0.0", Some("npm")).is_err());
+        assert!(parse_package_input("@justscope@1.0.0", None).is_err());
+        assert!(parse_package_input("express@", None).is_err());
     }
 }

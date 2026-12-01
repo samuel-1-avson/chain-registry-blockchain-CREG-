@@ -60,6 +60,13 @@ impl VerifiedDownload {
 
 pub struct P2PDownloader {
     pub nodes: Vec<String>,
+    /// IPFS HTTP gateway bases (`{gateway}/ipfs/{cid}`), raced alongside
+    /// node sources (`{node}/v1/ipfs/{cid}`). Gateways matter because
+    /// deployed nodes do not serve `/v1/ipfs/...` (F-22); content-hash
+    /// verification applies identically to every source, so an
+    /// untrusted gateway can only waste an attempt, never substitute
+    /// bytes.
+    pub ipfs_gateways: Vec<String>,
     pub max_bytes: u64,
     pub timeout: Duration,
     temp_root: Option<PathBuf>,
@@ -80,10 +87,36 @@ impl P2PDownloader {
     pub fn with_limits(nodes: Vec<String>, max_bytes: u64, timeout: Duration) -> Self {
         Self {
             nodes,
+            ipfs_gateways: Vec::new(),
             max_bytes: max_bytes.max(1),
             timeout,
             temp_root: None,
         }
+    }
+
+    /// Add IPFS HTTP gateway bases to race alongside the nodes.
+    pub fn with_ipfs_gateways(mut self, gateways: Vec<String>) -> Self {
+        self.ipfs_gateways = gateways
+            .into_iter()
+            .map(|g| g.trim().trim_end_matches('/').to_string())
+            .filter(|g| !g.is_empty())
+            .collect();
+        self
+    }
+
+    /// Every URL that will be raced for `ipfs_cid`, nodes first.
+    fn source_urls(&self, ipfs_cid: &str) -> Vec<String> {
+        let mut urls: Vec<String> = self
+            .nodes
+            .iter()
+            .map(|node| format!("{}/v1/ipfs/{}", node.trim_end_matches('/'), ipfs_cid))
+            .collect();
+        for gateway in &self.ipfs_gateways {
+            urls.push(format!("{gateway}/ipfs/{ipfs_cid}"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        urls.retain(|url| seen.insert(url.clone()));
+        urls
     }
 
     /// Create the private download directories under `root` instead of the
@@ -102,8 +135,8 @@ impl P2PDownloader {
         expected_hash: &str,
         file_name: &str,
     ) -> Result<VerifiedDownload> {
-        if self.nodes.is_empty() {
-            bail!("No P2P nodes available for download");
+        if self.nodes.is_empty() && self.ipfs_gateways.is_empty() {
+            bail!("No P2P nodes or IPFS gateways available for download");
         }
         common::validate_ipfs_cid(ipfs_cid)
             .map_err(|reason| anyhow::anyhow!("refusing to download invalid IPFS CID: {reason}"))?;
@@ -126,19 +159,19 @@ impl P2PDownloader {
             .build()
             .context("build download client")?;
 
+        let urls = self.source_urls(ipfs_cid);
         tracing::info!(
-            "downloading {} from {} node(s) (cap {} bytes)",
+            "downloading {} from {} source(s) (cap {} bytes)",
             ipfs_cid,
-            self.nodes.len(),
+            urls.len(),
             self.max_bytes
         );
 
-        let parts: Vec<PathBuf> = (0..self.nodes.len())
+        let parts: Vec<PathBuf> = (0..urls.len())
             .map(|index| dir.path().join(format!("part-{index}")))
             .collect();
         let mut attempts = FuturesUnordered::new();
-        for (index, node) in self.nodes.iter().enumerate() {
-            let url = format!("{}/v1/ipfs/{}", node.trim_end_matches('/'), ipfs_cid);
+        for (index, url) in urls.into_iter().enumerate() {
             let client = client.clone();
             let part = parts[index].clone();
             let expected = expected.clone();
@@ -165,7 +198,7 @@ impl P2PDownloader {
 
         let Some((index, len)) = winner else {
             bail!(
-                "failed to download or verify package from any node: {}",
+                "failed to download or verify package from any source: {}",
                 failures.join("; ")
             );
         };
@@ -398,6 +431,42 @@ mod tests {
         assert_eq!(entries(download.dir()), 1, "loser partial file left behind");
         drop(download);
         assert_eq!(entries(root.path()), 0);
+    }
+
+    /// F-22: a gateway alone (no nodes) can satisfy a download, and
+    /// source URLs use each base's correct path form.
+    #[tokio::test]
+    async fn gateway_source_downloads_and_url_forms_are_correct() {
+        let root = tempfile::tempdir().unwrap();
+        let body = b"gateway tarball bytes".to_vec();
+        let gateway = serve(Some(body.clone()), None).await;
+        let downloader = P2PDownloader::with_limits(Vec::new(), 1024, Duration::from_secs(10))
+            .with_ipfs_gateways(vec![format!("{gateway}/")])
+            .with_temp_root(root.path().to_path_buf());
+
+        assert_eq!(
+            downloader.source_urls(CID),
+            vec![format!("{gateway}/ipfs/{CID}")]
+        );
+        let mixed = P2PDownloader::with_limits(
+            vec!["http://node.example:8080/".into()],
+            1024,
+            Duration::from_secs(10),
+        )
+        .with_ipfs_gateways(vec!["https://gw.example".into()]);
+        assert_eq!(
+            mixed.source_urls(CID),
+            vec![
+                format!("http://node.example:8080/v1/ipfs/{CID}"),
+                format!("https://gw.example/ipfs/{CID}"),
+            ]
+        );
+
+        let download = downloader
+            .download_verified(CID, &sha(&body), "pkg")
+            .await
+            .expect("gateway download");
+        assert_eq!(std::fs::read(download.path()).unwrap(), body);
     }
 
     #[tokio::test]
