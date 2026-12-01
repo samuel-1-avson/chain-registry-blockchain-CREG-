@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fetch-quarantine-queue"
+description = "Enables the fetch_quarantine_queue command without any pre-configured scope."
+commands.allow = ["fetch_quarantine_queue"]
+
+[[permission]]
+identifier = "deny-fetch-quarantine-queue"
+description = "Denies the fetch_quarantine_queue command without any pre-configured scope."
+commands.deny = ["fetch_quarantine_queue"]

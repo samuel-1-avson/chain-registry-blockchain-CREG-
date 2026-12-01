@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-r7-runtime-status"
+description = "Enables the get_r7_runtime_status command without any pre-configured scope."
+commands.allow = ["get_r7_runtime_status"]
+
+[[permission]]
+identifier = "deny-get-r7-runtime-status"
+description = "Denies the get_r7_runtime_status command without any pre-configured scope."
+commands.deny = ["get_r7_runtime_status"]

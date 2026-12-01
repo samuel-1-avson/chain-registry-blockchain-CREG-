@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-resolve-runtime-target"
+description = "Enables the resolve_runtime_target command without any pre-configured scope."
+commands.allow = ["resolve_runtime_target"]
+
+[[permission]]
+identifier = "deny-resolve-runtime-target"
+description = "Denies the resolve_runtime_target command without any pre-configured scope."
+commands.deny = ["resolve_runtime_target"]

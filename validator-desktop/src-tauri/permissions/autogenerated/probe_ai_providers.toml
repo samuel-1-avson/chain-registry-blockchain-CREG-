@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-probe-ai-providers"
+description = "Enables the probe_ai_providers command without any pre-configured scope."
+commands.allow = ["probe_ai_providers"]
+
+[[permission]]
+identifier = "deny-probe-ai-providers"
+description = "Denies the probe_ai_providers command without any pre-configured scope."
+commands.deny = ["probe_ai_providers"]

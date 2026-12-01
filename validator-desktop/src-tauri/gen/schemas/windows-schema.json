@@ -177,6 +177,318 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the check_ai_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-check-ai-config",
+          "markdownDescription": "Enables the check_ai_config command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the detect_environment command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-detect-environment",
+          "markdownDescription": "Enables the detect_environment command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the fetch_committee_diversity command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-fetch-committee-diversity",
+          "markdownDescription": "Enables the fetch_committee_diversity command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the fetch_node_overview command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-fetch-node-overview",
+          "markdownDescription": "Enables the fetch_node_overview command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the fetch_package_evidence command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-fetch-package-evidence",
+          "markdownDescription": "Enables the fetch_package_evidence command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the fetch_quarantine_queue command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-fetch-quarantine-queue",
+          "markdownDescription": "Enables the fetch_quarantine_queue command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_agent_config_revision command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-agent-config-revision",
+          "markdownDescription": "Enables the get_agent_config_revision command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_build_info command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-build-info",
+          "markdownDescription": "Enables the get_build_info command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_diagnostics command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-diagnostics",
+          "markdownDescription": "Enables the get_diagnostics command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_r7_admission command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-r7-admission",
+          "markdownDescription": "Enables the get_r7_admission command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_r7_logs command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-r7-logs",
+          "markdownDescription": "Enables the get_r7_logs command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_r7_runtime_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-r7-runtime-status",
+          "markdownDescription": "Enables the get_r7_runtime_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_runtime_logs command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-runtime-logs",
+          "markdownDescription": "Enables the get_runtime_logs command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_runtime_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-runtime-status",
+          "markdownDescription": "Enables the get_runtime_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_sse_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-sse-status",
+          "markdownDescription": "Enables the get_sse_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the load_ai_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-ai-config",
+          "markdownDescription": "Enables the load_ai_config command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_validator_onboarding command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-validator-onboarding",
+          "markdownDescription": "Enables the open_validator_onboarding command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the probe_ai_providers command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-probe-ai-providers",
+          "markdownDescription": "Enables the probe_ai_providers command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the resolve_runtime_target command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-resolve-runtime-target",
+          "markdownDescription": "Enables the resolve_runtime_target command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the run_validator_doctor command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-run-validator-doctor",
+          "markdownDescription": "Enables the run_validator_doctor command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_ai_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-ai-config",
+          "markdownDescription": "Enables the save_ai_config command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the start_runtime command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-start-runtime",
+          "markdownDescription": "Enables the start_runtime command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the start_sse_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-start-sse-stream",
+          "markdownDescription": "Enables the start_sse_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the stop_runtime command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stop-runtime",
+          "markdownDescription": "Enables the stop_runtime command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the stop_sse_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stop-sse-stream",
+          "markdownDescription": "Enables the stop_sse_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the teardown_runtime command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-teardown-runtime",
+          "markdownDescription": "Enables the teardown_runtime command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the check_ai_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-check-ai-config",
+          "markdownDescription": "Denies the check_ai_config command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the detect_environment command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-detect-environment",
+          "markdownDescription": "Denies the detect_environment command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the fetch_committee_diversity command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-fetch-committee-diversity",
+          "markdownDescription": "Denies the fetch_committee_diversity command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the fetch_node_overview command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-fetch-node-overview",
+          "markdownDescription": "Denies the fetch_node_overview command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the fetch_package_evidence command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-fetch-package-evidence",
+          "markdownDescription": "Denies the fetch_package_evidence command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the fetch_quarantine_queue command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-fetch-quarantine-queue",
+          "markdownDescription": "Denies the fetch_quarantine_queue command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_agent_config_revision command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-agent-config-revision",
+          "markdownDescription": "Denies the get_agent_config_revision command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_build_info command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-build-info",
+          "markdownDescription": "Denies the get_build_info command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_diagnostics command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-diagnostics",
+          "markdownDescription": "Denies the get_diagnostics command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_r7_admission command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-r7-admission",
+          "markdownDescription": "Denies the get_r7_admission command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_r7_logs command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-r7-logs",
+          "markdownDescription": "Denies the get_r7_logs command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_r7_runtime_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-r7-runtime-status",
+          "markdownDescription": "Denies the get_r7_runtime_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_runtime_logs command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-runtime-logs",
+          "markdownDescription": "Denies the get_runtime_logs command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_runtime_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-runtime-status",
+          "markdownDescription": "Denies the get_runtime_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_sse_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-sse-status",
+          "markdownDescription": "Denies the get_sse_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the load_ai_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-ai-config",
+          "markdownDescription": "Denies the load_ai_config command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_validator_onboarding command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-validator-onboarding",
+          "markdownDescription": "Denies the open_validator_onboarding command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the probe_ai_providers command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-probe-ai-providers",
+          "markdownDescription": "Denies the probe_ai_providers command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the resolve_runtime_target command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-resolve-runtime-target",
+          "markdownDescription": "Denies the resolve_runtime_target command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the run_validator_doctor command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-run-validator-doctor",
+          "markdownDescription": "Denies the run_validator_doctor command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_ai_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-ai-config",
+          "markdownDescription": "Denies the save_ai_config command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the start_runtime command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-start-runtime",
+          "markdownDescription": "Denies the start_runtime command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the start_sse_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-start-sse-stream",
+          "markdownDescription": "Denies the start_sse_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the stop_runtime command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stop-runtime",
+          "markdownDescription": "Denies the stop_runtime command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the stop_sse_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stop-sse-stream",
+          "markdownDescription": "Denies the stop_sse_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the teardown_runtime command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-teardown-runtime",
+          "markdownDescription": "Denies the teardown_runtime command without any pre-configured scope."
+        },
+        {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",
           "type": "string",
           "const": "core:default",

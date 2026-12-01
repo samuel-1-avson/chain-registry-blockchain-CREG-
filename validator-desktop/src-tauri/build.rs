@@ -1,5 +1,9 @@
 use std::process::Command;
 
+// Generated together with the ACL permissions (WP-6.1): one list drives the
+// build-time manifest, the capability file and the drift test in lib.rs.
+include!("src/commands.rs");
+
 /// Embed build identity so the console can show exactly which build it is
 /// (Validator Desktop audit finding 1). Release builds set the values through
 /// the environment; local builds fall back to git and rustc.
@@ -72,5 +76,7 @@ fn main() {
         }
     }
 
-    tauri_build::build();
+    let attributes = tauri_build::Attributes::new()
+        .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS));
+    tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

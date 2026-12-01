@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-validator-onboarding"
+description = "Enables the open_validator_onboarding command without any pre-configured scope."
+commands.allow = ["open_validator_onboarding"]
+
+[[permission]]
+identifier = "deny-open-validator-onboarding"
+description = "Denies the open_validator_onboarding command without any pre-configured scope."
+commands.deny = ["open_validator_onboarding"]

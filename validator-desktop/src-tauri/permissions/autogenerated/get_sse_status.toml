@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-sse-status"
+description = "Enables the get_sse_status command without any pre-configured scope."
+commands.allow = ["get_sse_status"]
+
+[[permission]]
+identifier = "deny-get-sse-status"
+description = "Denies the get_sse_status command without any pre-configured scope."
+commands.deny = ["get_sse_status"]
