@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fetch-node-overview"
+description = "Enables the fetch_node_overview command without any pre-configured scope."
+commands.allow = ["fetch_node_overview"]
+
+[[permission]]
+identifier = "deny-fetch-node-overview"
+description = "Denies the fetch_node_overview command without any pre-configured scope."
+commands.deny = ["fetch_node_overview"]

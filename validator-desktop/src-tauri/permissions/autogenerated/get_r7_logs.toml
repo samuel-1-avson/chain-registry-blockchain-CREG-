@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-r7-logs"
+description = "Enables the get_r7_logs command without any pre-configured scope."
+commands.allow = ["get_r7_logs"]
+
+[[permission]]
+identifier = "deny-get-r7-logs"
+description = "Denies the get_r7_logs command without any pre-configured scope."
+commands.deny = ["get_r7_logs"]

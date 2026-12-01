@@ -8,6 +8,9 @@ pub mod runtime;
 pub mod sse;
 pub mod zones;
 
+#[cfg(test)]
+mod commands;
+
 use ai_config::AiConfigCheckReportV1;
 use chain_client::{NodeOverview, PackageEvidenceBundle, QuarantineQueueView};
 use lifecycle::{LogSnapshot, RuntimeMode, RuntimeStatus, RuntimeTarget, SharedLifecycle};
@@ -465,5 +468,51 @@ pub fn run() {
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod command_surface_tests {
+    use super::commands::COMMANDS;
+    use std::collections::BTreeSet;
+
+    fn granted_permissions() -> BTreeSet<String> {
+        let caps: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("valid capability JSON");
+        caps["permissions"]
+            .as_array()
+            .expect("permissions array")
+            .iter()
+            .filter_map(|value| value.as_str())
+            .filter(|permission| permission.starts_with("allow-"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn capability_grants_exactly_the_registered_commands() {
+        let expected: BTreeSet<String> = COMMANDS
+            .iter()
+            .map(|command| format!("allow-{}", command.replace('_', "-")))
+            .collect();
+        assert_eq!(granted_permissions(), expected);
+    }
+
+    #[test]
+    fn command_list_matches_generate_handler() {
+        let source = include_str!("lib.rs");
+        let marker = "generate_handler![";
+        let start = source.find(marker).expect("generate_handler! present");
+        let tail = &source[start + marker.len()..];
+        let end = tail.find(']').expect("handler list closes");
+        let registered: BTreeSet<String> = tail[..end]
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        let expected: BTreeSet<String> = COMMANDS.iter().map(|name| (*name).to_string()).collect();
+        assert_eq!(registered, expected);
     }
 }

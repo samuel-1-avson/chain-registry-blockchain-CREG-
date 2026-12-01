@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fetch-committee-diversity"
+description = "Enables the fetch_committee_diversity command without any pre-configured scope."
+commands.allow = ["fetch_committee_diversity"]
+
+[[permission]]
+identifier = "deny-fetch-committee-diversity"
+description = "Denies the fetch_committee_diversity command without any pre-configured scope."
+commands.deny = ["fetch_committee_diversity"]

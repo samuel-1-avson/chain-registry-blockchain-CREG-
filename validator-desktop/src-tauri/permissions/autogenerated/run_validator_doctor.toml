@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-run-validator-doctor"
+description = "Enables the run_validator_doctor command without any pre-configured scope."
+commands.allow = ["run_validator_doctor"]
+
+[[permission]]
+identifier = "deny-run-validator-doctor"
+description = "Denies the run_validator_doctor command without any pre-configured scope."
+commands.deny = ["run_validator_doctor"]

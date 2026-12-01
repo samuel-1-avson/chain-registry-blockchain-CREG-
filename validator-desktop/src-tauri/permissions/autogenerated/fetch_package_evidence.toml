@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fetch-package-evidence"
+description = "Enables the fetch_package_evidence command without any pre-configured scope."
+commands.allow = ["fetch_package_evidence"]
+
+[[permission]]
+identifier = "deny-fetch-package-evidence"
+description = "Denies the fetch_package_evidence command without any pre-configured scope."
+commands.deny = ["fetch_package_evidence"]
