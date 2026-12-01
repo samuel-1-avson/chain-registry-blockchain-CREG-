@@ -260,7 +260,7 @@ async fn generate_key(role: &str) -> Result<()> {
     println!("  Generating {} key...", role);
 
     // Call keygen module
-    crate::keygen::run(Some(&key_path), role)?;
+    crate::keygen::run(Some(&key_path), role, None)?;
 
     println!("  {} Key saved to {}", "✓".green(), key_path.display());
 

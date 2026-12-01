@@ -198,11 +198,15 @@ fn lagrange_interpolate_gf256(points: &[(u8, u8)], x: u8) -> u8 {
 // ────────────────────────────────────────────────────────────────────────────
 
 /// `creg recovery split` — split a private key into guardian shares.
+///
+/// `passphrase` decrypts an encrypted source key non-interactively
+/// when supplied; otherwise an encrypted key prompts on the terminal.
 pub fn run_split(
     key_path: &Path,
     guardians: &[String],
     threshold: u8,
     output_dir: &Path,
+    passphrase: Option<String>,
 ) -> Result<()> {
     use crate::keygen;
     use colored::Colorize;
@@ -212,10 +216,16 @@ pub fn run_split(
         let content = std::fs::read_to_string(key_path)
             .with_context(|| format!("Cannot read key file: {}", key_path.display()))?;
         if content.starts_with("CREG-ENC-V1") {
-            let pw = dialoguer::Password::new()
-                .with_prompt("Enter passphrase to decrypt the key")
-                .interact()
-                .context("passphrase input")?;
+            let pw = match passphrase {
+                Some(pw) => pw,
+                None => dialoguer::Password::new()
+                    .with_prompt("Enter passphrase to decrypt the key")
+                    .interact()
+                    .context(
+                        "Failed to read passphrase (no interactive terminal?). \
+                         Pass --passphrase-file <path> or --passphrase-ref env:VAR.",
+                    )?,
+            };
             keygen::decrypt_key_file(key_path, &pw)?
         } else {
             content.trim().to_string()
@@ -263,7 +273,15 @@ pub fn run_split(
 }
 
 /// `creg recovery reconstruct` — reconstruct a private key from guardian shares.
-pub fn run_reconstruct(share_files: &[std::path::PathBuf], output_path: &Path) -> Result<()> {
+///
+/// `passphrase` is `Some` when the caller supplied one non-interactively
+/// (`--passphrase-file`/`--passphrase-ref`; an empty string means no
+/// encryption). `None` prompts on the terminal as before.
+pub fn run_reconstruct(
+    share_files: &[std::path::PathBuf],
+    output_path: &Path,
+    passphrase: Option<String>,
+) -> Result<()> {
     use colored::Colorize;
 
     let mut shares = Vec::new();
@@ -295,13 +313,21 @@ pub fn run_reconstruct(share_files: &[std::path::PathBuf], output_path: &Path) -
         .context("Reconstructed key is not a valid Ed25519 key")?;
     let pubkey_hex = signing_key.public_key().to_hex();
 
-    // Prompt for encryption before saving
-    let passphrase = dialoguer::Password::new()
-        .with_prompt("Enter passphrase to encrypt the recovered key (empty for no encryption)")
-        .allow_empty_password(true)
-        .with_confirmation("Confirm passphrase", "Passphrases do not match")
-        .interact()
-        .context("Failed to read passphrase")?;
+    // Encrypt before saving. Non-interactive callers pass the passphrase
+    // in; interactive runs prompt for it.
+    let passphrase = match passphrase {
+        Some(passphrase) => passphrase,
+        None => dialoguer::Password::new()
+            .with_prompt("Enter passphrase to encrypt the recovered key (empty for no encryption)")
+            .allow_empty_password(true)
+            .with_confirmation("Confirm passphrase", "Passphrases do not match")
+            .interact()
+            .context(
+                "Failed to read passphrase (no interactive terminal?). \
+                 For scripted use pass --passphrase-file <path>, --passphrase-ref env:VAR, \
+                 or --no-encrypt to save the key unencrypted.",
+            )?,
+    };
 
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -371,6 +397,37 @@ mod tests {
                 r != secret // With fewer shares than threshold, result should differ
             }
         );
+    }
+
+    /// F-03 acceptance: the actual CLI entry points roundtrip a key
+    /// with no TTY involved (passphrase supplied programmatically).
+    #[test]
+    fn test_cli_split_reconstruct_roundtrip_noninteractive() {
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("publisher.key");
+        std::fs::write(&key_path, secret).unwrap();
+        let shares_dir = dir.path().join("shares");
+
+        run_split(
+            &key_path,
+            &["alice".to_string(), "bob".to_string(), "carol".to_string()],
+            2,
+            &shares_dir,
+            None,
+        )
+        .unwrap();
+
+        let mut share_files: Vec<std::path::PathBuf> = std::fs::read_dir(&shares_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        share_files.sort();
+        assert_eq!(share_files.len(), 3);
+
+        let out = dir.path().join("recovered.key");
+        run_reconstruct(&share_files[..2], &out, Some(String::new())).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), secret);
     }
 
     #[test]

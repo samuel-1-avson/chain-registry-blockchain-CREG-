@@ -54,21 +54,5 @@ async fn run_verified_install(ecosystem: &str, args: &[String]) -> i32 {
 }
 
 async fn run_real(args: &[String]) -> i32 {
-    let args_str: Vec<&str> = args.iter().map(String::as_str).collect();
-    let real = match which::which_all("cargo").ok().and_then(|mut it| {
-        it.next();
-        it.next()
-    }) {
-        Some(p) => p,
-        None => {
-            eprintln!("chain-registry: real cargo not found");
-            return 127;
-        }
-    };
-
-    std::process::Command::new(real)
-        .args(&args_str)
-        .status()
-        .map(|s| s.code().unwrap_or(1))
-        .unwrap_or(1)
+    resolver::install_gate::run_real_package_manager("cargo", args)
 }

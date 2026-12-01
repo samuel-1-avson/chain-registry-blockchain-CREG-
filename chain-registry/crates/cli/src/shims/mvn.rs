@@ -127,20 +127,5 @@ fn extract_xml_value(line: &str, tag: &str) -> Option<String> {
 }
 
 async fn run_real(args: &[String]) -> i32 {
-    let args_str: Vec<&str> = args.iter().map(String::as_str).collect();
-    let real = match which::which_all("mvn").ok().and_then(|mut it| {
-        it.next();
-        it.next()
-    }) {
-        Some(p) => p,
-        None => {
-            eprintln!("chain-registry: real mvn not found");
-            return 127;
-        }
-    };
-    std::process::Command::new(real)
-        .args(&args_str)
-        .status()
-        .map(|s| s.code().unwrap_or(1))
-        .unwrap_or(1)
+    resolver::install_gate::run_real_package_manager("mvn", args)
 }
