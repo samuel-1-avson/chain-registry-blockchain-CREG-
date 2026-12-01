@@ -8,7 +8,9 @@
 //! 1. Quarantines whose `expires_at_unix <= header.timestamp` become
 //!    `revoked` (fail-closed; `consensus::vote_v4::resolve_quarantine_timeout`).
 //! 2. Transactions, in block order:
-//!    * a publication makes the version `verified`;
+//!    * a publication makes the version `verified`. From activation it must
+//!      carry a committee approval certificate, unless a `QuarantineV1` later
+//!      in the same block holds it (a Class C hold was never approved);
 //!    * a revocation makes it `revoked` (`certified` for an owner/controller
 //!      self-revocation or a committee certificate);
 //!    * `QuarantineV1` holds a verified version for
@@ -334,7 +336,14 @@ impl Transition<'_, '_> {
         Ok(())
     }
 
-    fn apply_publication(&mut self, tx: &Transaction, record: &ChainRecord) -> Result<()> {
+    /// `held` is true when a later `QuarantineV1` in the same block holds this
+    /// version (ADR-019 3c).
+    fn apply_publication(
+        &mut self,
+        tx: &Transaction,
+        record: &ChainRecord,
+        held: bool,
+    ) -> Result<()> {
         let canonical = record.id.canonical();
         if self.active {
             if let Some(existing) = self.overlay.leaf(&canonical)? {
@@ -348,25 +357,36 @@ impl Transition<'_, '_> {
                     bail!("{canonical} is already committed with another content hash");
                 }
             }
-            if let Transaction::PublishAuthorizedV1 {
-                committee_qc: Some(qc),
-                ..
-            } = tx
-            {
-                self.verify_certificate(
-                    qc,
-                    APPROVAL_QC_DOMAIN,
-                    &canonical,
-                    &record.content_hash,
-                    Some(record),
-                )?;
-                if !qc
-                    .evidence_digest
-                    .trim()
-                    .eq_ignore_ascii_case(record.evidence_digest.trim())
-                {
-                    bail!("approval QC does not commit to the record's evidence digest");
+            match tx {
+                Transaction::PublishAuthorizedV1 {
+                    committee_qc: Some(qc),
+                    ..
+                } => {
+                    self.verify_certificate(
+                        qc,
+                        APPROVAL_QC_DOMAIN,
+                        &canonical,
+                        &record.content_hash,
+                        Some(record),
+                    )?;
+                    if !qc
+                        .evidence_digest
+                        .trim()
+                        .eq_ignore_ascii_case(record.evidence_digest.trim())
+                    {
+                        bail!("approval QC does not commit to the record's evidence digest");
+                    }
                 }
+                // A Class C hold was not approved, so it carries no approval
+                // certificate; the `QuarantineV1` that follows it in this
+                // block carries the committee's certificate instead.
+                _ if held => {}
+                // The resolver refuses an uncertified publication at an
+                // activated height (`verify_publication_approval`), so the
+                // chain refuses it too. A legacy `Publish` cannot carry one.
+                _ => bail!(
+                    "{canonical}: a publication after hybrid activation needs a committee approval certificate"
+                ),
             }
         }
         self.overlay
@@ -670,10 +690,25 @@ pub fn apply_block(
         },
     };
     transition.expire_quarantines()?;
+    // Last `QuarantineV1` index per version, so a hold's publication is
+    // recognised before its quarantine is applied. That quarantine must still
+    // verify, or the whole block is refused.
+    let quarantined_at: HashMap<String, usize> = block
+        .transactions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tx)| match tx {
+            Transaction::QuarantineV1 { record, .. } => Some((record.id.canonical(), index)),
+            _ => None,
+        })
+        .collect();
     for (index, tx) in block.transactions.iter().enumerate() {
         let outcome = match tx {
             Transaction::Publish(record) | Transaction::PublishAuthorizedV1 { record, .. } => {
-                transition.apply_publication(tx, record)
+                let held = quarantined_at
+                    .get(&record.id.canonical())
+                    .is_some_and(|&hold| hold > index);
+                transition.apply_publication(tx, record, held)
             }
             Transaction::Revoke { .. } | Transaction::RevokeV2 { .. } => {
                 transition.apply_revocation(index, tx, revocations.get(&index).copied())
@@ -721,7 +756,17 @@ pub(crate) mod test_fixture {
     use crate::namespace_consensus::validate_block_body;
     use chrono::{DateTime, Duration, Utc};
     use common::crypto::SigningKey;
-    use common::{BlockHeader, PackageId, SignedRevocationRequest, ValidatorSet};
+    use common::{
+        BlockHeader, PackageId, PackageManifest, PublisherAuthorizationV1, SignedRevocationRequest,
+        ValidatorSet,
+    };
+
+    pub(crate) const CHAIN_ID: &str = "creg-test";
+    const STAKING_CONTRACT: &str = "0x1111111111111111111111111111111111111111";
+
+    fn genesis_hash() -> String {
+        "0".repeat(64)
+    }
 
     pub(crate) struct Member {
         pub(crate) validator: Validator,
@@ -761,6 +806,38 @@ pub(crate) mod test_fixture {
         }
     }
 
+    /// A CR-07 publisher: its Ed25519 key and the EVM key whose address the
+    /// v4 authorization retains.
+    pub(crate) struct Publisher {
+        pub(crate) ed: SigningKey,
+        evm: k256::ecdsa::SigningKey,
+        address: String,
+    }
+
+    pub(crate) fn publisher(seed: u8) -> Publisher {
+        let evm = k256::ecdsa::SigningKey::from_slice(&[seed.wrapping_add(1).max(1); 32])
+            .expect("EVM key");
+        let point = evm.verifying_key().to_encoded_point(false);
+        let hash = alloy::primitives::keccak256(&point.as_bytes()[1..]);
+        Publisher {
+            ed: SigningKey::from_ed25519_seed(&[seed; 32]),
+            address: format!("0x{}", hex::encode(&hash.as_slice()[12..])),
+            evm,
+        }
+    }
+
+    fn sign_evm(key: &k256::ecdsa::SigningKey, message: &str) -> String {
+        let mut payload = format!("\x19Ethereum Signed Message:\n{}", message.len()).into_bytes();
+        payload.extend_from_slice(message.as_bytes());
+        let digest = alloy::primitives::keccak256(payload);
+        let (signature, recovery) = key
+            .sign_prehash_recoverable(digest.as_slice())
+            .expect("EVM signature");
+        let mut bytes = signature.to_bytes().to_vec();
+        bytes.push(recovery.to_byte() + 27);
+        hex::encode(bytes)
+    }
+
     pub(crate) struct Fixture {
         _dir: tempfile::TempDir,
         pub(crate) store: ChainStore,
@@ -774,6 +851,9 @@ pub(crate) mod test_fixture {
         let store = ChainStore::open(dir.path()).expect("open store");
         let members: Vec<Member> = (1..=4).map(member).collect();
         let config = NamespaceConsensusConfig {
+            chain_id: CHAIN_ID.into(),
+            genesis_hash: genesis_hash(),
+            staking_contract: STAKING_CONTRACT.into(),
             vote_v4_activation_height: activation,
             validator_set_bootstrap: Some(ValidatorSet::new(
                 members.iter().map(|m| m.validator.clone()).collect(),
@@ -860,6 +940,87 @@ pub(crate) mod test_fixture {
             qc
         }
 
+        /// A record for `name` and its CR-07 v4 authorization by `publisher`,
+        /// live from genesis time for an hour.
+        pub(crate) fn authorized(
+            &self,
+            name: &str,
+            publisher: &Publisher,
+            nonce: &str,
+        ) -> (ChainRecord, PublisherAuthorizationV1) {
+            let publisher_pubkey = publisher.ed.public_key().to_hex();
+            let mut record = record(name, &publisher_pubkey);
+            record.ipfs_cid = format!("bafy-{name}");
+            record.threshold = 1;
+            record.publisher_pubkeys = vec![publisher_pubkey.clone()];
+            record.manifest = Some(PackageManifest::default());
+            let manifest = serde_json::to_vec(record.manifest.as_ref().expect("manifest"))
+                .expect("manifest json");
+            let namespace =
+                common::authoritative_package_namespace(&record.id).expect("package namespace");
+            let issued_at = self.start.timestamp();
+            let mut authorization = PublisherAuthorizationV1 {
+                schema_version: common::PUBLISHER_AUTHORIZATION_SCHEMA_VERSION,
+                chain_id: CHAIN_ID.into(),
+                genesis_hash: genesis_hash(),
+                staking_contract: STAKING_CONTRACT.into(),
+                publisher_address: publisher.address.clone(),
+                publisher_ed25519_pubkey: publisher_pubkey,
+                publisher_ed25519_signature: String::new(),
+                publisher_evm_signature: String::new(),
+                nonce: nonce.into(),
+                issued_at,
+                expires_at: u64::try_from(issued_at + 3_600).expect("expiry"),
+                source_hash: "3".repeat(64),
+                manifest_hash: common::sha256_hex(&manifest),
+                ipfs_cid: record.ipfs_cid.clone(),
+                shielded: false,
+                key_bundle_sha256: String::new(),
+                pgp_signature_sha256: String::new(),
+                pgp_public_key_sha256: String::new(),
+                ownership_claim: namespace.trim_end_matches('@').into(),
+                threshold: 1,
+                publisher_pubkeys: record.publisher_pubkeys.clone(),
+                signatures: Vec::new(),
+                publisher_pq_pubkeys: Vec::new(),
+                pq_signatures: Vec::new(),
+                ownership_proof: None,
+                authority_certificate: None,
+            };
+            let message = authorization.signing_message(&record.id, &record.content_hash);
+            let (ed25519, _) =
+                common::publisher_signature::sign_publisher_message(&publisher.ed, &message);
+            authorization.signatures = vec![ed25519];
+            authorization.publisher_evm_signature = sign_evm(&publisher.evm, &message);
+            (record, authorization)
+        }
+
+        /// What the pipeline finalizes after hybrid activation: an authorized
+        /// publish carrying a 3-of-4 committee approval certificate.
+        pub(crate) fn certified_publish(
+            &self,
+            name: &str,
+            publisher: &Publisher,
+            nonce: &str,
+        ) -> (ChainRecord, Transaction) {
+            let (record, authorization) = self.authorized(name, publisher, nonce);
+            let qc = self.qc(
+                APPROVAL_QC_DOMAIN,
+                &record.id.canonical(),
+                &record.content_hash,
+                None,
+                3,
+            );
+            (
+                record.clone(),
+                Transaction::PublishAuthorizedV1 {
+                    record,
+                    authorization,
+                    committee_qc: Some(qc),
+                },
+            )
+        }
+
         pub(crate) fn leaf(&self, canonical: &str) -> StatusLeafV1 {
             self.store
                 .status_leaf(canonical)
@@ -939,9 +1100,9 @@ mod tests {
     #[test]
     fn post_activation_header_must_commit_to_the_status_root() {
         let fx = fixture(Some(1));
-        let rec = record("alpha", "publisher");
+        let (rec, publish) = fx.certified_publish("alpha", &publisher(21), "n-alpha");
         let canonical = rec.id.canonical();
-        let block = fx.block(10, vec![Transaction::Publish(rec.clone())]);
+        let block = fx.block(10, vec![publish]);
 
         let missing = fx.store.insert_block(&block).unwrap_err();
         assert!(
@@ -995,10 +1156,10 @@ mod tests {
     #[test]
     fn quarantine_needs_a_committee_quorum_and_expires_fail_closed() {
         let fx = fixture(Some(1));
-        let rec = record("beta", "publisher");
+        let beta = publisher(22);
+        let (rec, publish) = fx.certified_publish("beta", &beta, "n-beta");
         let canonical = rec.id.canonical();
-        fx.commit(fx.block(10, vec![Transaction::Publish(rec.clone())]))
-            .expect("publish");
+        fx.commit(fx.block(10, vec![publish])).expect("publish");
         let quarantine = |qc| Transaction::QuarantineV1 {
             record: rec.clone(),
             reason_code: CregFindingCategoryV1::Backdoor,
@@ -1030,9 +1191,14 @@ mod tests {
             fx.store.get_package(&canonical).expect("read").expect("record").status,
             PackageStatus::Quarantined { expires_at_unix, .. } if expires_at_unix == deadline
         ));
-        // A held version cannot be republished as verified.
-        let republish = fx.block(30, vec![Transaction::Publish(rec.clone())]);
-        assert!(validate_block_body(&fx.store, &republish, &fx.config).is_err());
+        // A held version cannot be republished as verified, even certified.
+        let (_, again) = fx.certified_publish("beta", &beta, "n-beta-again");
+        let republish = fx.block(30, vec![again]);
+        let error = validate_block_body(&fx.store, &republish, &fx.config).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cannot be republished"),
+            "{error:#}"
+        );
 
         // One second before the deadline the hold stands.
         fx.commit(fx.block(20 + CLASS_C_QUARANTINE_TTL_SECS - 1, vec![]))
@@ -1075,10 +1241,9 @@ mod tests {
     #[test]
     fn resolution_and_validator_revocation_need_matching_certificates() {
         let fx = fixture(Some(1));
-        let rec = record("gamma", "publisher");
+        let (rec, publish) = fx.certified_publish("gamma", &publisher(23), "n-gamma");
         let canonical = rec.id.canonical();
-        fx.commit(fx.block(10, vec![Transaction::Publish(rec.clone())]))
-            .expect("publish");
+        fx.commit(fx.block(10, vec![publish])).expect("publish");
         let hold = fx.qc(QUARANTINE_QC_DOMAIN, &canonical, &rec.content_hash, None, 3);
         fx.commit(fx.block(
             20,
@@ -1183,12 +1348,11 @@ mod tests {
     #[test]
     fn owner_self_revocation_is_certified_without_a_committee() {
         let fx = fixture(Some(1));
-        let owner = SigningKey::from_ed25519_seed(&[77; 32]);
-        let rec = record("delta", &owner.public_key().to_hex());
+        let owner = publisher(77);
+        let (rec, publish) = fx.certified_publish("delta", &owner, "n-delta");
         let canonical = rec.id.canonical();
-        fx.commit(fx.block(10, vec![Transaction::Publish(rec.clone())]))
-            .expect("publish");
-        fx.commit(fx.block(20, vec![revoke_v2(revocation(&owner, &canonical), None)]))
+        fx.commit(fx.block(10, vec![publish])).expect("publish");
+        fx.commit(fx.block(20, vec![revoke_v2(revocation(&owner.ed, &canonical), None)]))
             .expect("owner revocation");
         assert_eq!(
             fx.leaf(&canonical).status,
@@ -1301,5 +1465,125 @@ mod tests {
         .expect("rejection of a never-published submission");
         assert!(fx.store.status_leaf(&unpublished).expect("read").is_none());
         assert!(fx.store.get_package(&unpublished).expect("read").is_none());
+    }
+
+    /// The chain refuses what the resolver refuses
+    /// (`verify_publication_approval`): from activation a publication carries
+    /// a committee approval certificate, so a legacy `Publish` is invalid.
+    #[test]
+    fn publications_after_activation_need_an_approval_certificate() {
+        let refused = |fx: &Fixture, tx: Transaction| {
+            let block = fx.block(20, vec![tx]);
+            format!(
+                "{:#}",
+                validate_block_body(&fx.store, &block, &fx.config).unwrap_err()
+            )
+        };
+
+        // Legacy publishes stay valid before activation and end at it.
+        let boundary = fixture(Some(2));
+        boundary
+            .commit(boundary.block(10, vec![Transaction::Publish(record("early", "publisher"))]))
+            .expect("legacy publish before activation");
+        let error = refused(&boundary, Transaction::Publish(record("late", "publisher")));
+        assert!(error.contains("approval certificate"), "{error}");
+
+        let fx = fixture(Some(1));
+        let omega = publisher(31);
+        let (rec, certified) = fx.certified_publish("omega", &omega, "n-omega");
+        let canonical = rec.id.canonical();
+        let with_qc = |qc: Option<CommitteeQuorumCertificateV1>| match certified.clone() {
+            Transaction::PublishAuthorizedV1 {
+                record,
+                authorization,
+                ..
+            } => Transaction::PublishAuthorizedV1 {
+                record,
+                authorization,
+                committee_qc: qc,
+            },
+            other => other,
+        };
+
+        // An authorized publish without its certificate is refused.
+        let error = refused(&fx, with_qc(None));
+        assert!(error.contains("approval certificate"), "{error}");
+        // Two of four signers are not a certificate.
+        let weak = fx.qc(APPROVAL_QC_DOMAIN, &canonical, &rec.content_hash, None, 2);
+        let error = refused(&fx, with_qc(Some(weak)));
+        assert!(error.contains("valid signer"), "{error}");
+        // A certificate for another decision does not approve.
+        let revoke = fx.qc(REVOKE_QC_DOMAIN, &canonical, &rec.content_hash, None, 4);
+        assert!(validate_block_body(
+            &fx.store,
+            &fx.block(10, vec![with_qc(Some(revoke))]),
+            &fx.config
+        )
+        .is_err());
+        // Nor does one for other evidence.
+        let mut other_evidence = fx.qc(APPROVAL_QC_DOMAIN, &canonical, &rec.content_hash, None, 0);
+        other_evidence.evidence_digest = common::sha256_hex(b"other evidence");
+        for member in fx.members.iter().take(3) {
+            other_evidence
+                .add_signature(other_evidence.sign_member(&member.validator.id, &member.hybrid));
+        }
+        assert!(validate_block_body(
+            &fx.store,
+            &fx.block(10, vec![with_qc(Some(other_evidence))]),
+            &fx.config
+        )
+        .is_err());
+
+        fx.commit(fx.block(10, vec![certified]))
+            .expect("certified publication");
+        assert_eq!(fx.leaf(&canonical).status, StatusLeafStateV1::Verified);
+    }
+
+    /// ADR-019 3c: a Class C hold publishes and quarantines a new version in
+    /// one block. It was never approved, so it carries no approval
+    /// certificate; the quarantine's certificate is what admits it.
+    #[test]
+    fn a_held_publication_needs_no_approval_certificate() {
+        let fx = fixture(Some(1));
+        let rec = record("held", "publisher");
+        let canonical = rec.id.canonical();
+        let hold = |rec: &ChainRecord, signers| Transaction::QuarantineV1 {
+            record: rec.clone(),
+            reason_code: CregFindingCategoryV1::Backdoor,
+            quorum_certificate: fx.qc(
+                QUARANTINE_QC_DOMAIN,
+                &rec.id.canonical(),
+                &rec.content_hash,
+                None,
+                signers,
+            ),
+        };
+        let check = |transactions| {
+            validate_block_body(&fx.store, &fx.block(10, transactions), &fx.config)
+                .map(|_| ())
+                .map_err(|error| format!("{error:#}"))
+        };
+
+        // The hold must follow its publication.
+        assert!(check(vec![hold(&rec, 3), Transaction::Publish(rec.clone())]).is_err());
+        // A hold of another version excuses nothing.
+        let other = record("other", "publisher");
+        let error = check(vec![
+            Transaction::Publish(rec.clone()),
+            Transaction::Publish(other.clone()),
+            hold(&other, 3),
+        ])
+        .unwrap_err();
+        assert!(error.contains("approval certificate"), "{error}");
+        // An uncertified hold refuses the whole block.
+        let error = check(vec![Transaction::Publish(rec.clone()), hold(&rec, 2)]).unwrap_err();
+        assert!(error.contains("valid signer"), "{error}");
+
+        fx.commit(fx.block(10, vec![Transaction::Publish(rec.clone()), hold(&rec, 3)]))
+            .expect("publish + certified hold");
+        assert!(matches!(
+            fx.leaf(&canonical).status,
+            StatusLeafStateV1::Quarantined { .. }
+        ));
     }
 }

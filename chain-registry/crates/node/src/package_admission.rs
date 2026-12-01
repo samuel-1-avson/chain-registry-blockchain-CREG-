@@ -426,6 +426,17 @@ pub async fn admit_publish_request(
                     .into(),
             ));
         }
+        // From hybrid activation a publication must carry a committee
+        // approval certificate, which a legacy publish has no field for.
+        let hybrid_active = state
+            .config
+            .vote_v4_activation_height
+            .is_some_and(|height| next_height >= height);
+        if hybrid_active && request.publisher_authorization_version != 4 {
+            return Err(AdmissionError::InvalidPublisherSignature(
+                "Publisher authorization v4 is required after hybrid activation".into(),
+            ));
+        }
         match state.chain.get_package(&canonical) {
             Ok(Some(record)) => {
                 if matches!(record.status, PackageStatus::Verified) {
@@ -876,6 +887,15 @@ pub async fn precheck_p2p_submission(
     if authority_active && request.publisher_authorization_version != 4 {
         return P2pSubmissionPrecheck::Reject(
             "Publisher authorization v4 is required after namespace-authority activation".into(),
+        );
+    }
+    let hybrid_active = s
+        .config
+        .vote_v4_activation_height
+        .is_some_and(|height| next_height >= height);
+    if hybrid_active && request.publisher_authorization_version != 4 {
+        return P2pSubmissionPrecheck::Reject(
+            "Publisher authorization v4 is required after hybrid activation".into(),
         );
     }
 

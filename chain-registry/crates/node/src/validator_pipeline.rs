@@ -625,6 +625,8 @@ async fn process_package(
     // Whether this member has signed the round's quarantine certificate.
     let mut hold_signed = false;
     let mut hold_reason: Option<String> = None;
+    // Why an approved round is still waiting for its approval certificate.
+    let mut approval_wait: Option<String> = None;
 
     // Get committee for hybrid quorum
     let mut committee = {
@@ -700,6 +702,45 @@ async fn process_package(
                                             final_sigs,
                                             certificate: Box::new(certificate),
                                         });
+                                    }
+                                }
+                            }
+                            // ADR-019 2b: from activation an approval is
+                            // published only with its committee approval
+                            // certificate, which block validation and the
+                            // resolver require. Wait until the gossiped
+                            // member signatures form one.
+                            Ok(Some(RoundDecision::Final(EvidenceVoteOutcome::Verified(
+                                final_sigs,
+                            )))) => {
+                                let probe = ChainRecord {
+                                    id: req.id.clone(),
+                                    content_hash: req.content_hash.clone(),
+                                    evidence_digest: evidence_digest.clone(),
+                                    analysis_committee: Some(committee.clone()),
+                                    ..ChainRecord::default()
+                                };
+                                match crate::committee_qc::approval_qc_for_record(
+                                    &probe,
+                                    round.qc_signatures(),
+                                    sr.chain.data_dir(),
+                                    &sr.validator_set_bootstrap,
+                                    params.hybrid_signature_activation_height,
+                                    height,
+                                ) {
+                                    Ok(_) => {
+                                        decision = Some(RoundDecision::Final(
+                                            EvidenceVoteOutcome::Verified(final_sigs),
+                                        ))
+                                    }
+                                    Err(error) => {
+                                        if approval_wait.is_none() {
+                                            tracing::info!(
+                                                canonical = %canonical,
+                                                "Approved; waiting for the committee approval certificate: {error:#}"
+                                            );
+                                        }
+                                        approval_wait = Some(format!("{error:#}"));
                                     }
                                 }
                             }
@@ -790,6 +831,16 @@ async fn process_package(
             // certificate is not published at all.
             tracing::error!(
                 "Class C hold for {} did not gather a quarantine certificate within {}s ({}); not publishing: {}",
+                canonical,
+                vote_timeout_secs,
+                reason,
+                detail
+            );
+        } else if let Some(reason) = approval_wait {
+            // Fail closed: after activation an approval without its
+            // certificate is refused by every node and every client.
+            tracing::error!(
+                "{} was approved but its committee approval certificate did not form within {}s ({}); not publishing: {}",
                 canonical,
                 vote_timeout_secs,
                 reason,
@@ -954,35 +1005,41 @@ async fn process_package(
                 analysis_mandatory_contributed: mandatory_contributed,
                 analysis_committee: Some(committee_for_record),
             };
-            // ADR-019 part 2b: from hybrid activation, attach the approval
-            // certificate assembled from gossiped member signatures when it
-            // already passes the check block validation applies (same
-            // committee resolution, signer rule and verifier). It is optional
-            // for approvals, so a short certificate is left out rather than
-            // delaying the publication. A held version carries none: it was
-            // not approved.
+            // ADR-019 part 2b: from hybrid activation an approval carries the
+            // certificate assembled from gossiped member signatures, checked
+            // as block validation checks it (same committee resolution, signer
+            // rule and verifier). Block validation and the resolver refuse an
+            // approval without one, so a round that cannot form it is not
+            // published. `None` means the next height is not activated. A
+            // held version carries none: it was not approved.
             let committee_qc = if hold_certificate.is_some() {
                 None
             } else {
-                let s = state.read().await;
-                let height = s.chain.tip_height().unwrap_or(0).saturating_add(1);
-                crate::committee_qc::approval_qc_for_record(
-                    &record,
-                    s.package_round(&canonical)
-                        .into_iter()
-                        .flat_map(|round| round.qc_signatures()),
-                    s.chain.data_dir(),
-                    &s.validator_set_bootstrap,
-                    s.config.vote_v4_activation_height,
-                    height,
-                )
-                .unwrap_or_else(|error| {
-                    tracing::warn!(
-                        canonical = %canonical,
-                        "Publishing without an approval certificate: {error:#}"
-                    );
-                    None
-                })
+                let certificate = {
+                    let s = state.read().await;
+                    let height = s.chain.tip_height().unwrap_or(0).saturating_add(1);
+                    crate::committee_qc::approval_qc_for_record(
+                        &record,
+                        s.package_round(&canonical)
+                            .into_iter()
+                            .flat_map(|round| round.qc_signatures()),
+                        s.chain.data_dir(),
+                        &s.validator_set_bootstrap,
+                        s.config.vote_v4_activation_height,
+                        height,
+                    )
+                };
+                match certificate {
+                    Ok(certificate) => certificate,
+                    Err(error) => {
+                        tracing::error!(
+                            canonical = %canonical,
+                            "Not publishing: the committee approval certificate required after hybrid activation is incomplete: {error:#}"
+                        );
+                        cleanup(&state, &canonical).await;
+                        return;
+                    }
+                }
             };
             // This path runs before canonical block finality. Reward sends are
             // held until a durable, governance-authorized dispatcher can bind
@@ -1013,6 +1070,15 @@ async fn process_package(
                     authorization,
                     committee_qc,
                 }
+            } else if committee_qc.is_some() {
+                // A legacy `Publish` has no field for the certificate, and
+                // after activation an uncertified approval is invalid.
+                tracing::error!(
+                    canonical = %canonical,
+                    "Not publishing: a legacy publisher authorization cannot carry the approval certificate required after hybrid activation"
+                );
+                cleanup(&state, &canonical).await;
+                return;
             } else {
                 Transaction::Publish(record)
             };
