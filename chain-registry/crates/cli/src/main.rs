@@ -87,12 +87,27 @@ struct Cli {
     /// Require v4 quorum certificates even for packages published below hybrid activation.
     #[arg(long, global = true, env = "CREG_REQUIRE_V4_QUORUM")]
     require_v4_quorum: bool,
+
+    /// Maximum accepted age (in seconds) of the proven chain tip block.
+    /// The chain only produces blocks on activity, so an idle network's
+    /// tip can be days old; raising this trades freshness for usability.
+    #[arg(
+        long,
+        global = true,
+        env = "CREG_MAX_TIP_AGE_SECS",
+        value_name = "SECS",
+        value_parser = clap::value_parser!(i64).range(1..)
+    )]
+    max_tip_age_secs: Option<i64>,
 }
 
 fn verify_options_from_cli(cli: &Cli) -> resolver::light_client::VerifyOptions {
     let mut opts = resolver::light_client::VerifyOptions::from_env();
     if cli.require_v4_quorum {
         opts.require_v4_quorum = true;
+    }
+    if let Some(secs) = cli.max_tip_age_secs {
+        opts.max_tip_age_secs = secs;
     }
     opts
 }
@@ -109,7 +124,8 @@ enum Commands {
     Install {
         /// Package name and optional version (e.g. express@4.18.0)
         package: String,
-        /// Ecosystem: npm | pip | cargo | gem (auto-detected from cwd if omitted)
+        /// Ecosystem: npm | pypi (pip) | cargo | rubygems (gem) | maven
+        /// (auto-detected from cwd if omitted)
         #[arg(short, long)]
         ecosystem: Option<String>,
         /// Allow installing unverified (pending-pool) packages with a warning.
@@ -204,7 +220,12 @@ enum Commands {
     },
 
     /// Remove the PATH shims and restore the originals.
-    RemoveShims,
+    RemoveShims {
+        /// Directory the shims were installed into. Defaults to the
+        /// standard shim directory (also removes it from PATH on Windows).
+        #[arg(long)]
+        shim_dir: Option<std::path::PathBuf>,
+    },
 
     /// Show the contents of the local verification cache.
     Cache {
@@ -233,6 +254,22 @@ enum Commands {
         /// Restore key from an existing BIP39 mnemonic phrase.
         #[arg(long)]
         restore: bool,
+        /// File containing the key-encryption passphrase (scripted use;
+        /// prompts on the terminal when omitted).
+        #[arg(long, value_name = "PATH", conflicts_with = "no_encrypt")]
+        passphrase_file: Option<std::path::PathBuf>,
+        /// Passphrase reference: `env:VAR` or `file:PATH`.
+        #[arg(long, value_name = "env:VAR|file:PATH", conflicts_with = "no_encrypt")]
+        passphrase_ref: Option<String>,
+        /// Save the generated key without passphrase encryption.
+        #[arg(long)]
+        no_encrypt: bool,
+        /// File containing the BIP39 mnemonic to restore from.
+        #[arg(long, value_name = "PATH", requires = "restore")]
+        mnemonic_file: Option<std::path::PathBuf>,
+        /// Mnemonic reference: `env:VAR` or `file:PATH`.
+        #[arg(long, value_name = "env:VAR|file:PATH", requires = "restore")]
+        mnemonic_ref: Option<String>,
     },
 
     /// Manage the local pkg-lock.chain file.
@@ -304,12 +341,12 @@ enum Commands {
 
     /// Stake CREG tokens as a publisher or validator (ERC-20 approve + stake).
     Stake {
-        /// Amount of CREG tokens (e.g. "1" publisher, "100" validator).
+        /// Amount of CREG tokens as a plain decimal (e.g. "1" publisher, "100" validator).
         amount: String,
-        /// Role: "publisher" | "validator".
-        #[arg(short, long, default_value = "publisher")]
-        role: String,
-        /// Staking contract address (0x…).
+        /// Role to stake as.
+        #[arg(short, long, value_enum, default_value_t = stake::StakeRole::Publisher)]
+        role: stake::StakeRole,
+        /// Staking contract address (0x…). Defaults to the R7 testnet contract.
         #[arg(long, env = "CREG_STAKING_ADDR")]
         staking_addr: Option<String>,
         /// CREG token (ERC-20) address for the approve step (0x…).
@@ -321,6 +358,12 @@ enum Commands {
         /// Path to file containing the EVM (secp256k1) private key (hex).
         #[arg(long = "key-file", env = "CREG_KEY_FILE")]
         key: Option<std::path::PathBuf>,
+        /// Reference to the EVM private key: `env:VAR` or `file:PATH`.
+        #[arg(long, value_name = "env:VAR|file:PATH")]
+        key_ref: Option<String>,
+        /// Print the equivalent `cast` commands instead of sending.
+        #[arg(long)]
+        print_commands: bool,
     },
 
     /// Launch the validator console.
@@ -420,10 +463,13 @@ enum Commands {
 
     /// Show file-level diff between two published package versions.
     Diff {
-        /// First package version (e.g. express@4.17.0)
+        /// First package version (e.g. express@4.17.0, or npm:express@4.17.0)
         pkg_a: String,
         /// Second package version (e.g. express@4.18.2)
         pkg_b: String,
+        /// Ecosystem for bare names: npm | pypi | cargo | rubygems | maven
+        #[arg(short, long)]
+        ecosystem: Option<String>,
     },
 
     /// Policy management (policy-as-code).
@@ -472,7 +518,8 @@ enum Commands {
         version: Option<String>,
     },
 
-    /// Multi-signature publish workflow.
+    /// Multi-signature publish workflow (legacy: disabled by default —
+    /// use `creg publish --extra-key-file` for authorization v4).
     Multisig {
         #[command(subcommand)]
         command: MultisigCommands,
@@ -854,6 +901,10 @@ enum BatchCommands {
         /// Allow unverified packages
         #[arg(long)]
         unverified: bool,
+        /// Proceed past unknown/unverified packages without prompting
+        /// (required for non-interactive use; revoked packages still abort)
+        #[arg(long)]
+        yes: bool,
     },
     /// Verify all dependencies from manifest file
     VerifyDeps {
@@ -959,7 +1010,7 @@ enum TestnetCommands {
     Drip {
         /// Ethereum address to receive tokens
         address: String,
-        /// Faucet URL (default: http://localhost:8081)
+        /// Faucet URL (default: CREG_FAUCET_URL or http://127.0.0.1:8082)
         #[arg(long)]
         faucet_url: Option<String>,
     },
@@ -1007,11 +1058,14 @@ enum TestnetCommands {
     },
     /// Show testnet documentation
     Docs,
-    /// Show testnet reset instructions
+    /// Delete the local testnet cluster data directory
     Reset {
         /// Data directory to clear
         #[arg(short, long)]
         data_dir: Option<std::path::PathBuf>,
+        /// Confirm deletion of the cluster data directory
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -1031,6 +1085,12 @@ enum RecoveryAction {
         /// Directory to write share files into.
         #[arg(long, default_value = "./recovery-shares")]
         output_dir: std::path::PathBuf,
+        /// File containing the source key's decryption passphrase.
+        #[arg(long, value_name = "PATH")]
+        passphrase_file: Option<std::path::PathBuf>,
+        /// Passphrase reference: `env:VAR` or `file:PATH`.
+        #[arg(long, value_name = "env:VAR|file:PATH")]
+        passphrase_ref: Option<String>,
     },
     /// Reconstruct a private key from guardian shares.
     Reconstruct {
@@ -1038,8 +1098,20 @@ enum RecoveryAction {
         #[arg(required = true)]
         shares: Vec<std::path::PathBuf>,
         /// Output path for the reconstructed key.
-        #[arg(long, default_value = "./recovered-key.enc")]
-        output: std::path::PathBuf,
+        // Named `--output-path`, not `--output`: the global `--output
+        // <FORMAT>` flag owns that clap value id; sharing it panicked (F-03).
+        #[arg(long = "output-path", default_value = "./recovered-key.enc")]
+        output_path: std::path::PathBuf,
+        /// File containing the passphrase for the recovered key (for
+        /// non-interactive use; prompts when omitted).
+        #[arg(long, value_name = "PATH", conflicts_with = "no_encrypt")]
+        passphrase_file: Option<std::path::PathBuf>,
+        /// Passphrase reference: `env:VAR` or `file:PATH`.
+        #[arg(long, value_name = "env:VAR|file:PATH", conflicts_with = "no_encrypt")]
+        passphrase_ref: Option<String>,
+        /// Save the recovered key without passphrase encryption.
+        #[arg(long)]
+        no_encrypt: bool,
     },
 }
 
@@ -1103,13 +1175,30 @@ async fn run(cli: Cli) -> Result<()> {
             ecosystem,
             json,
         } => {
-            let verdict = resolver::resolve_with_options(
+            // Strict resolution (F-04): transport/proof failures are
+            // errors with a non-zero exit, not an UNKNOWN verdict.
+            // UNKNOWN from here means the node answered: no record.
+            let verdict = match resolver::resolve_strict_with_options(
                 &package,
                 ecosystem.as_deref(),
                 cli.node_url.as_deref(),
                 &verify_opts,
             )
-            .await?;
+            .await
+            {
+                Ok(verdict) => verdict,
+                Err(err) => {
+                    if let Some(stale) = resolver::light_client::stale_tip_from_error(&err) {
+                        anyhow::bail!(
+                            "chain tip is stale ({}s old > {}s limit): pass --max-tip-age-secs <SECS> \
+                             or set CREG_MAX_TIP_AGE_SECS to check against an older tip",
+                            stale.age_secs,
+                            stale.max_age_secs,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             if json || json_out {
                 println!("{}", serde_json::to_string_pretty(&verdict)?);
             } else {
@@ -1118,9 +1207,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Performance { id, node_url, json } => {
-            let url = node_url
-                .or_else(|| cli.node_url.clone())
-                .unwrap_or_else(|| "http://localhost:28180".to_string());
+            let url =
+                config_file::effective_node_url(node_url.as_deref().or(cli.node_url.as_deref()));
             let normalized = id.trim().to_ascii_lowercase();
             // Simple query to profile endpoint which now includes performance_score
             let client = reqwest::Client::new();
@@ -1168,8 +1256,8 @@ async fn run(cli: Cli) -> Result<()> {
                     println!("(Higher performance_score = preferred for mandatory analysis committees if resources/capable)");
                 }
             } else {
-                eprintln!(
-                    "Failed to fetch validator performance for {}: {}",
+                anyhow::bail!(
+                    "Failed to fetch validator performance for {}: HTTP {}",
                     normalized,
                     resp.status()
                 );
@@ -1181,9 +1269,8 @@ async fn run(cli: Cli) -> Result<()> {
             node_url,
             json,
         } => {
-            let url = node_url
-                .or_else(|| cli.node_url.clone())
-                .unwrap_or_else(|| "http://localhost:28180".to_string());
+            let url =
+                config_file::effective_node_url(node_url.as_deref().or(cli.node_url.as_deref()));
             let canon = urlencoding::encode(&canonical).into_owned();
             let client = reqwest::Client::new();
             // Fetch full package record; non-JSON mode pretty-prints the entire raw ChainRecord + committee details
@@ -1238,8 +1325,8 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
             } else {
-                eprintln!(
-                    "Failed to fetch ChainRecord for {}: {}",
+                anyhow::bail!(
+                    "Failed to fetch ChainRecord for {}: HTTP {}",
                     canonical,
                     resp.status()
                 );
@@ -1490,18 +1577,45 @@ async fn run(cli: Cli) -> Result<()> {
                 guardians,
                 threshold,
                 output_dir,
+                passphrase_file,
+                passphrase_ref,
             } => {
-                recovery::run_split(&key, &guardians, threshold, &output_dir)?;
+                let passphrase = secret_input::resolve_secret(secret_input::SecretSources {
+                    file: passphrase_file.as_deref(),
+                    reference: passphrase_ref.as_deref(),
+                    argv: None,
+                    argv_flag: "--passphrase",
+                    replacement: "--passphrase-file <path> or --passphrase-ref env:VAR|file:PATH",
+                })?;
+                recovery::run_split(&key, &guardians, threshold, &output_dir, passphrase)?;
             }
-            RecoveryAction::Reconstruct { shares, output } => {
-                recovery::run_reconstruct(&shares, &output)?;
+            RecoveryAction::Reconstruct {
+                shares,
+                output_path,
+                passphrase_file,
+                passphrase_ref,
+                no_encrypt,
+            } => {
+                let passphrase = if no_encrypt {
+                    Some(String::new())
+                } else {
+                    secret_input::resolve_secret(secret_input::SecretSources {
+                        file: passphrase_file.as_deref(),
+                        reference: passphrase_ref.as_deref(),
+                        argv: None,
+                        argv_flag: "--passphrase",
+                        replacement:
+                            "--passphrase-file <path> or --passphrase-ref env:VAR|file:PATH",
+                    })?
+                };
+                recovery::run_reconstruct(&shares, &output_path, passphrase)?;
             }
         },
         Commands::SetupShims { shim_dir } => {
             intercept::setup_shims(shim_dir.as_deref())?;
         }
-        Commands::RemoveShims => {
-            intercept::remove_shims()?;
+        Commands::RemoveShims { shim_dir } => {
+            intercept::remove_shims(shim_dir.as_deref())?;
         }
         Commands::Cache { clear } => {
             if clear {
@@ -1518,30 +1632,67 @@ async fn run(cli: Cli) -> Result<()> {
             rotate,
             mnemonic,
             restore,
-        } => match keygen::parse_keygen_scheme(&scheme)? {
-            common::crypto::SignatureScheme::Ed25519 => {
-                if rotate {
-                    keygen::rotate(key_path.as_deref(), &role)?;
-                } else if mnemonic {
-                    keygen::run_with_mnemonic(key_path.as_deref(), &role, false)?;
-                } else if restore {
-                    keygen::run_with_mnemonic(key_path.as_deref(), &role, true)?;
-                } else {
-                    keygen::run(key_path.as_deref(), &role)?;
+            passphrase_file,
+            passphrase_ref,
+            no_encrypt,
+            mnemonic_file,
+            mnemonic_ref,
+        } => {
+            let passphrase = if no_encrypt {
+                Some(String::new())
+            } else {
+                secret_input::resolve_secret(secret_input::SecretSources {
+                    file: passphrase_file.as_deref(),
+                    reference: passphrase_ref.as_deref(),
+                    argv: None,
+                    argv_flag: "--passphrase",
+                    replacement: "--passphrase-file <path> or --passphrase-ref env:VAR|file:PATH",
+                })?
+            };
+            let mnemonic_phrase = secret_input::resolve_secret(secret_input::SecretSources {
+                file: mnemonic_file.as_deref(),
+                reference: mnemonic_ref.as_deref(),
+                argv: None,
+                argv_flag: "--mnemonic",
+                replacement: "--mnemonic-file <path> or --mnemonic-ref env:VAR|file:PATH",
+            })?;
+            match keygen::parse_keygen_scheme(&scheme)? {
+                common::crypto::SignatureScheme::Ed25519 => {
+                    if rotate {
+                        keygen::rotate(key_path.as_deref(), &role, passphrase)?;
+                    } else if mnemonic {
+                        keygen::run_with_mnemonic(
+                            key_path.as_deref(),
+                            &role,
+                            false,
+                            passphrase,
+                            None,
+                        )?;
+                    } else if restore {
+                        keygen::run_with_mnemonic(
+                            key_path.as_deref(),
+                            &role,
+                            true,
+                            passphrase,
+                            mnemonic_phrase,
+                        )?;
+                    } else {
+                        keygen::run(key_path.as_deref(), &role, passphrase)?;
+                    }
+                }
+                common::crypto::SignatureScheme::HybridEd25519MlDsa44V1 => {
+                    if mnemonic || restore {
+                        anyhow::bail!(
+                            "BIP-39 mnemonic derivation is Ed25519-only; hybrid keys generate independent OS-random Ed25519 and ML-DSA-44 seeds (ADR-017 §4)."
+                        );
+                    }
+                    if rotate {
+                        anyhow::bail!("--rotate is not yet supported for --scheme hybrid");
+                    }
+                    keygen::run_hybrid(key_path.as_deref(), &role, passphrase)?;
                 }
             }
-            common::crypto::SignatureScheme::HybridEd25519MlDsa44V1 => {
-                if mnemonic || restore {
-                    anyhow::bail!(
-                        "BIP-39 mnemonic derivation is Ed25519-only; hybrid keys generate independent OS-random Ed25519 and ML-DSA-44 seeds (ADR-017 §4)."
-                    );
-                }
-                if rotate {
-                    anyhow::bail!("--rotate is not yet supported for --scheme hybrid");
-                }
-                keygen::run_hybrid(key_path.as_deref(), &role)?;
-            }
-        },
+        }
         Commands::Lockfile { clear, dir, diff } => {
             let d = dir.unwrap_or_else(|| {
                 std::env::current_dir().expect("cannot determine current directory")
@@ -1611,10 +1762,9 @@ async fn run(cli: Cli) -> Result<()> {
                 once,
                 interval_secs,
             } => {
-                let node_url = node_url
-                    .or(cli.node_url)
-                    .or_else(|| std::env::var("CREG_NODE_URL").ok())
-                    .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+                let node_url = config_file::effective_node_url(
+                    node_url.as_deref().or(cli.node_url.as_deref()),
+                );
                 witness::run(witness::WitnessRunArgs {
                     node_url,
                     log_id,
@@ -1713,21 +1863,25 @@ async fn run(cli: Cli) -> Result<()> {
             token_addr,
             rpc_url,
             key,
+            key_ref,
+            print_commands,
         } => {
-            use stake::{parse_amount, StakeRole};
-            let tokens = parse_amount(&amount)?;
-            let r = if role == "validator" {
-                StakeRole::Validator
-            } else {
-                StakeRole::Publisher
-            };
+            let amount_wei = secret_input::parse_token_amount_wei(&amount)?;
+            let key = secret_input::resolve_secret(secret_input::SecretSources {
+                file: key.as_deref(),
+                reference: key_ref.as_deref(),
+                argv: None,
+                argv_flag: "--key",
+                replacement: "--key-file <path> or --key-ref env:VAR|file:PATH",
+            })?;
             stake::run(
-                tokens,
-                r,
-                key.as_deref(),
+                amount_wei,
+                role,
+                key,
                 rpc_url.as_deref(),
                 staking_addr.as_deref(),
                 token_addr.as_deref(),
+                print_commands,
             )
             .await?;
         }
@@ -1770,13 +1924,20 @@ async fn run(cli: Cli) -> Result<()> {
                 packages,
                 ecosystem,
             } => {
-                batch::verify_packages(packages, ecosystem.as_deref(), cli.node_url.as_deref())
-                    .await;
+                let results = batch::verify_packages(
+                    packages,
+                    ecosystem.as_deref(),
+                    cli.node_url.as_deref(),
+                    &verify_opts,
+                )
+                .await;
+                std::process::exit(batch::exit_code(&results));
             }
             BatchCommands::Install {
                 packages,
                 ecosystem,
                 unverified,
+                yes,
             } => {
                 let allow_unverified = unverified || cli.unverified;
                 batch::install_batch(
@@ -1784,11 +1945,19 @@ async fn run(cli: Cli) -> Result<()> {
                     ecosystem.as_deref(),
                     allow_unverified,
                     cli.node_url.as_deref(),
+                    &verify_opts,
+                    yes,
                 )
                 .await?;
             }
             BatchCommands::VerifyDeps { manifest } => {
-                batch::verify_dependencies(manifest.as_deref(), cli.node_url.as_deref()).await?;
+                let results = batch::verify_dependencies(
+                    manifest.as_deref(),
+                    cli.node_url.as_deref(),
+                    &verify_opts,
+                )
+                .await?;
+                std::process::exit(batch::exit_code(&results));
             }
         },
 
@@ -1847,8 +2016,19 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await?;
         }
-        Commands::Diff { pkg_a, pkg_b } => {
-            diff::run(&pkg_a, &pkg_b, cli.node_url.as_deref(), json_out).await?;
+        Commands::Diff {
+            pkg_a,
+            pkg_b,
+            ecosystem,
+        } => {
+            diff::run(
+                &pkg_a,
+                &pkg_b,
+                ecosystem.as_deref(),
+                cli.node_url.as_deref(),
+                json_out,
+            )
+            .await?;
         }
         Commands::Policy { command } => match command {
             PolicyCommands::Show { pubkey } => {
@@ -1894,7 +2074,7 @@ async fn run(cli: Cli) -> Result<()> {
             yes,
             version,
         } => {
-            update::run(cli.node_url.as_deref(), check, yes, version.as_deref()).await?;
+            update::run(check, yes, version.as_deref()).await?;
         }
         Commands::Multisig { command } => match command {
             MultisigCommands::Init {
@@ -1981,8 +2161,8 @@ async fn run(cli: Cli) -> Result<()> {
             TestnetCommands::Docs => {
                 testnet::docs();
             }
-            TestnetCommands::Reset { data_dir } => {
-                testnet::reset(data_dir)?;
+            TestnetCommands::Reset { data_dir, yes } => {
+                testnet::reset(data_dir, yes)?;
             }
         },
         Commands::Observer { command } => match command {
@@ -2000,6 +2180,157 @@ async fn run(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-03 regression guard: clap validates the whole command tree,
+    /// including global-arg id collisions across subcommands (the
+    /// `recovery reconstruct` `--output` panic class).
+    #[test]
+    fn cli_command_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    /// Every leaf command must at least parse with its required
+    /// arguments. A derive-level collision or a required-arg mistake
+    /// then fails in CI instead of in a user's terminal.
+    #[test]
+    fn cli_parses_every_leaf_command() {
+        let addr = "0x0000000000000000000000000000000000000001";
+        let cases: &[&[&str]] = &[
+            &["creg", "install", "express@4.18.0"],
+            &["creg", "status", "express@4.18.0"],
+            &["creg", "performance", "validator-1"],
+            &["creg", "chain-record", "npm:express@4.18.0"],
+            &["creg", "publish", "pkg.tgz"],
+            &["creg", "submit-signed", "signed.json"],
+            &[
+                "creg",
+                "recovery",
+                "split",
+                "--key",
+                "k.hex",
+                "--guardians",
+                "a,b",
+            ],
+            &["creg", "recovery", "reconstruct", "s1.json", "s2.json"],
+            &[
+                "creg",
+                "--output",
+                "json",
+                "recovery",
+                "reconstruct",
+                "s1.json",
+                "s2.json",
+                "--output-path",
+                "out.enc",
+                "--passphrase-ref",
+                "env:CREG_TEST_PASS",
+            ],
+            &["creg", "setup-shims"],
+            &["creg", "remove-shims"],
+            &["creg", "cache"],
+            &["creg", "cache", "--clear"],
+            &["creg", "keygen"],
+            &["creg", "keygen", "validator", "--scheme", "hybrid"],
+            &["creg", "lockfile"],
+            &["creg", "audit"],
+            &["creg", "verify", "express@4.18.0"],
+            &[
+                "creg",
+                "witness",
+                "run",
+                "--log-id",
+                "log1",
+                "--log-pubkey",
+                "ab",
+                "--witness-id",
+                "w1",
+            ],
+            &["creg", "evidence", "verify-witness", "w.json"],
+            &["creg", "evidence", "verify-equivocation", "e.json"],
+            &["creg", "watch"],
+            &["creg", "stake", "1"],
+            &["creg", "console"],
+            &["creg", "dashboard"],
+            &["creg", "blocks"],
+            &["creg", "completions", "bash"],
+            &["creg", "config", "init"],
+            &["creg", "config", "show"],
+            &["creg", "config", "get", "node.url"],
+            &["creg", "batch", "verify", "a@1.0.0"],
+            &["creg", "batch", "install", "a@1.0.0"],
+            &["creg", "batch", "verify-deps"],
+            &["creg", "doctor"],
+            &["creg", "search", "express"],
+            &["creg", "info", "express@4.18.0"],
+            &["creg", "graph", "express@4.18.0"],
+            &["creg", "diff", "a@1.0.0", "b@2.0.0"],
+            &["creg", "policy", "show"],
+            &["creg", "policy", "apply", "p.toml"],
+            &["creg", "policy", "init"],
+            &["creg", "sbom"],
+            &["creg", "supply-chain", "check"],
+            &["creg", "update"],
+            &[
+                "creg",
+                "multisig",
+                "init",
+                "t.tgz",
+                "--publisher-address",
+                addr,
+            ],
+            &["creg", "multisig", "sign", "s.json", "-k", "k.hex"],
+            &["creg", "multisig", "submit", "s.json"],
+            &["creg", "init"],
+            &["creg", "testnet", "start"],
+            &["creg", "testnet", "stop"],
+            &["creg", "testnet", "drip", addr],
+            &["creg", "testnet", "status"],
+            &["creg", "testnet", "stake-publisher", "1"],
+            &["creg", "testnet", "stake-validator", "100"],
+            &["creg", "testnet", "docs"],
+            &["creg", "testnet", "reset"],
+            &["creg", "chain-spec", "validate", "spec.json"],
+            &["creg", "chain-spec", "sign-hybrid", "spec.json"],
+            &["creg", "chain-spec", "compute-genesis-hash", "spec.json"],
+            &["creg", "chain-spec", "diff"],
+            &[
+                "creg",
+                "chain-spec",
+                "schedule-hybrid-activation",
+                "spec.json",
+                "--height",
+                "100",
+                "--out",
+                "out.json",
+            ],
+            &["creg", "chain-spec", "publisher-sunset-readiness"],
+            &["creg", "observer", "status"],
+            &["creg", "observer", "probe"],
+            &["creg", "login"],
+            &["creg", "logout"],
+            &["creg", "profile"],
+            &["creg", "profile", "show"],
+            &["creg", "profile", "clear"],
+            &["creg", "ai", "check"],
+            &["creg", "ai", "probe"],
+            &["creg", "validator", "onboard"],
+            &["creg", "validator", "status"],
+            &["creg", "validator", "doctor"],
+            &[
+                "creg",
+                "validator",
+                "concentration",
+                "--placement",
+                "p.json",
+            ],
+        ];
+        for args in cases {
+            assert!(
+                Cli::try_parse_from(*args).is_ok(),
+                "leaf command must parse: {args:?}"
+            );
+        }
+    }
 
     #[test]
     fn cli_parses_operator_diagnostics_and_login_binding_flags() {

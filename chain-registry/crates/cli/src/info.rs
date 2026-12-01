@@ -14,22 +14,9 @@ pub async fn run(
     node_url: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let base = node_url.map(String::from).unwrap_or_else(|| {
-        std::env::var("CREG_NODE_URL").unwrap_or_else(|_| "http://localhost:8080".into())
-    });
+    let base = crate::config_file::effective_node_url(node_url);
 
-    // Build canonical
-    let canonical = if package.contains(':') {
-        package.to_string()
-    } else {
-        let eco = ecosystem.unwrap_or("npm");
-        let (name, version) = if let Some(idx) = package.rfind('@') {
-            (&package[..idx], &package[idx + 1..])
-        } else {
-            (package, "latest")
-        };
-        format!("{}:{}@{}", eco, name, version)
-    };
+    let canonical = common::parse_package_input(package, ecosystem)?.canonical();
 
     let encoded = urlencoding::encode(&canonical);
     let client = reqwest::Client::new();

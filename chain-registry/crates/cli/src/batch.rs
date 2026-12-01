@@ -16,11 +16,15 @@ pub struct BatchResult {
     pub error: Option<String>,
 }
 
-/// Verify multiple packages in parallel
+/// Verify multiple packages in parallel.
+///
+/// Uses strict resolution: transport/proof failures land in each
+/// result's `error` instead of masquerading as an `Unknown` verdict.
 pub async fn verify_packages(
     packages: Vec<String>,
     ecosystem: Option<&str>,
     node_url: Option<&str>,
+    verify_opts: &resolver::light_client::VerifyOptions,
 ) -> Vec<BatchResult> {
     let mut results = Vec::new();
 
@@ -36,9 +40,12 @@ pub async fn verify_packages(
         .map(|pkg| {
             let eco = ecosystem.map(String::from);
             let url = node_url.map(String::from);
+            let opts = *verify_opts;
             tokio::spawn(async move {
                 let eco_ref = eco.as_deref();
-                match resolver::resolve(&pkg, eco_ref, url.as_deref()).await {
+                match resolver::resolve_strict_with_options(&pkg, eco_ref, url.as_deref(), &opts)
+                    .await
+                {
                     Ok(verdict) => BatchResult {
                         package: pkg.clone(),
                         status: verdict.status.clone(),
@@ -74,15 +81,27 @@ pub async fn verify_packages(
     results
 }
 
+/// Aggregate exit code for batch verification: 0 only when every
+/// package verified; any unknown/revoked/quarantined/error fails (F-04).
+pub fn exit_code(results: &[BatchResult]) -> i32 {
+    if results.iter().all(|r| r.success && r.error.is_none()) {
+        0
+    } else {
+        1
+    }
+}
+
 /// Install multiple packages with batch verification
 pub async fn install_batch(
     packages: Vec<String>,
     ecosystem: Option<&str>,
     allow_unverified: bool,
     node_url: Option<&str>,
+    verify_opts: &resolver::light_client::VerifyOptions,
+    assume_yes: bool,
 ) -> Result<()> {
     // First verify all packages
-    let results = verify_packages(packages.clone(), ecosystem, node_url).await;
+    let results = verify_packages(packages.clone(), ecosystem, node_url, verify_opts).await;
 
     // Count statistics
     let verified = results.iter().filter(|r| r.success).count();
@@ -110,7 +129,15 @@ pub async fn install_batch(
         return Err(anyhow::anyhow!("Revoked packages detected"));
     }
 
-    if unknown > 0 && !allow_unverified {
+    if unknown > 0 && !allow_unverified && !assume_yes {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            return Err(anyhow::anyhow!(
+                "{unknown} unknown/unverified package(s) in batch. Refusing to prompt \
+                 without a terminal; pass --yes to proceed anyway (revoked packages \
+                 still abort), or --unverified to skip chain verification entirely."
+            ));
+        }
         use dialoguer::Confirm;
         let proceed = Confirm::new()
             .with_prompt(format!(
@@ -129,7 +156,8 @@ pub async fn install_batch(
     let _ecosystem_str = ecosystem.unwrap_or("npm");
     for pkg in &packages {
         println!("\n{} Installing {}...", "→".cyan(), pkg.bold());
-        crate::install::run(pkg, ecosystem, allow_unverified, node_url).await?;
+        crate::install::run_with_options(pkg, ecosystem, allow_unverified, node_url, verify_opts)
+            .await?;
     }
 
     println!("\n{} Batch installation complete!", "✓".green().bold());
@@ -140,6 +168,7 @@ pub async fn install_batch(
 pub async fn verify_dependencies(
     manifest_path: Option<&Path>,
     node_url: Option<&str>,
+    verify_opts: &resolver::light_client::VerifyOptions,
 ) -> Result<Vec<BatchResult>> {
     let deps = detect_dependencies(manifest_path).await?;
 
@@ -150,7 +179,7 @@ pub async fn verify_dependencies(
 
     println!("{} Found {} dependencies", "→".cyan(), deps.len());
 
-    let results = verify_packages(deps, None, node_url).await;
+    let results = verify_packages(deps, None, node_url, verify_opts).await;
 
     // Print summary
     let verified = results.iter().filter(|r| r.success).count();
@@ -313,5 +342,56 @@ fn print_result(result: &BatchResult) {
         );
     } else {
         println!("  {} {} {}", icon, result.package, status_str);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(status: VerdictStatus, success: bool, error: Option<&str>) -> BatchResult {
+        BatchResult {
+            package: "npm:pkg@1.0.0".into(),
+            status,
+            success,
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn verified() -> BatchResult {
+        result(
+            VerdictStatus::Verified {
+                block_hash: "aa".into(),
+                content_hash: "bb".into(),
+                ipfs_cid: "bafy".into(),
+                findings: Vec::new(),
+            },
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn exit_code_is_zero_only_when_everything_verified() {
+        assert_eq!(exit_code(&[]), 0);
+        assert_eq!(exit_code(&[verified()]), 0);
+        assert_eq!(
+            exit_code(&[result(VerdictStatus::Unverified, false, None)]),
+            1
+        );
+        assert_eq!(exit_code(&[result(VerdictStatus::Unknown, false, None)]), 1);
+        assert_eq!(
+            exit_code(&[result(
+                VerdictStatus::Unknown,
+                false,
+                Some("node unreachable")
+            )]),
+            1
+        );
+        assert_eq!(
+            exit_code(&[verified(), result(VerdictStatus::Unknown, false, None)]),
+            1,
+            "one failure fails the batch"
+        );
     }
 }

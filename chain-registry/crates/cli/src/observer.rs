@@ -31,6 +31,7 @@ pub async fn status(lb_url: &str, replicas: &[String]) -> Result<()> {
     println!("{}", "1. Load Balancer Routing Probe".bold().yellow());
     println!("  Endpoint: {}", lb_url.cyan());
 
+    let mut lb_reachable = false;
     let start_lb = Instant::now();
     match client.get(format!("{}/lb-status", lb_url)).send().await {
         Ok(resp) if resp.status().is_success() => {
@@ -59,6 +60,7 @@ pub async fn status(lb_url: &str, replicas: &[String]) -> Result<()> {
     // Probe public API through load balancer
     match client.get(format!("{}/v1/health", lb_url)).send().await {
         Ok(resp) if resp.status().is_success() => {
+            lb_reachable = true;
             let upstream = resp
                 .headers()
                 .get("x-proxy-upstream")
@@ -186,6 +188,16 @@ pub async fn status(lb_url: &str, replicas: &[String]) -> Result<()> {
     }
 
     println!();
+
+    // A health command must be usable as a CI gate (F-04): nothing
+    // reachable at all is a failure, not a successful report.
+    if !lb_reachable && healthy_count == 0 {
+        bail!(
+            "observer pool unreachable: load balancer at {lb_url} did not answer \
+             and 0/{} replicas are operational",
+            targets.len()
+        );
+    }
     Ok(())
 }
 

@@ -49,19 +49,7 @@ struct GithubAsset {
     digest: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct NodeReleaseRecord {
-    version: String,
-    download_url: String,
-    sha256: String,
-}
-
-pub async fn run(
-    node_url: Option<&str>,
-    check_only: bool,
-    confirm: bool,
-    requested_version: Option<&str>,
-) -> Result<()> {
+pub async fn run(check_only: bool, confirm: bool, requested_version: Option<&str>) -> Result<()> {
     let current = compiled_version();
     let requested_tag = requested_version.map(|value| value.trim().to_string());
     let requested = requested_tag.as_deref().map(normalize_tag).transpose()?;
@@ -73,44 +61,15 @@ pub async fn run(
         "→".cyan(),
         current
     );
+    if is_dev_build() {
+        println!(
+            "{} This is a development build (no CREG_RELEASE_VERSION at build time); \
+             updating replaces it with the latest published release binary.",
+            "ℹ".blue()
+        );
+    }
 
-    // Preserve support for nodes that publish a release record, but use the
-    // GitHub release API when the node is offline or does not expose one.
-    let configured_node_url = node_url
-        .map(str::to_owned)
-        .or_else(|| std::env::var("CREG_NODE_URL").ok());
-    let candidate = if requested.is_none() {
-        if let Some(url) = configured_node_url.as_deref() {
-            match fetch_node_release(url, &current).await {
-                Ok(candidate) if candidate.version > current => Some(candidate),
-                Ok(candidate) => {
-                    println!(
-                        "{} Node advertises {} or older; checking GitHub for newer releases...",
-                        "ℹ".blue(),
-                        candidate.tag
-                    );
-                    None
-                }
-                Err(error) => {
-                    println!(
-                        "{} Node release metadata unavailable ({}); checking GitHub...",
-                        "ℹ".blue(),
-                        redact_error(&error)
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let candidate = match candidate {
-        Some(candidate) => candidate,
-        None => fetch_github_release(&repo, requested_tag.as_deref()).await?,
-    };
+    let candidate = fetch_github_release(&repo, requested_tag.as_deref()).await?;
 
     if requested.is_none() && candidate.version <= current {
         println!(
@@ -159,44 +118,68 @@ fn normalize_tag(value: &str) -> Result<Version> {
         .with_context(|| format!("release version is not valid semver: {value}"))
 }
 
-fn redact_error(error: &anyhow::Error) -> String {
-    let text = error.to_string();
-    text.split_once("?")
-        .map(|(prefix, _)| format!("{prefix}?<redacted>"))
-        .unwrap_or(text)
+/// True when this binary was built without `CREG_RELEASE_VERSION`
+/// (plain `cargo build`): the effective version falls back to the
+/// crate version, so it says nothing about release currency.
+fn is_dev_build() -> bool {
+    env!("CREG_EFFECTIVE_VERSION") == env!("CARGO_PKG_VERSION")
 }
 
-async fn fetch_node_release(node_url: &str, current: &Version) -> Result<ReleaseCandidate> {
-    let url = format!("{}/v1/releases/cli/latest", node_url.trim_end_matches('/'));
-    let client = http_client()?;
-    let record = client
-        .get(url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .context("node release request failed")?
-        .error_for_status()
-        .context("node did not publish a usable release record")?
-        .json::<NodeReleaseRecord>()
-        .await
-        .context("node release record was not valid JSON")?;
-    let version = normalize_tag(&record.version)?;
-    if version <= *current {
-        return Ok(ReleaseCandidate {
-            tag: format!("v{}", version),
-            version,
-            asset_name: "node-published-artifact".into(),
-            download_url: record.download_url,
-            expected_sha256: canonical_sha256(&record.sha256)?,
-        });
+/// Pick the newest non-draft semver release that actually ships a
+/// `creg` archive for this platform (F-16). Newest overall is not
+/// enough: e.g. `v0.4.10-testnet` ships only the Validator Console, so
+/// taking the semver maximum and then failing on its missing archive
+/// broke every update check; skip it and fall back to the newest
+/// release with a matching asset. With `explicit` (a user-requested
+/// tag) there is exactly one candidate and its missing archive is an
+/// error that names that tag.
+fn pick_release_with_asset(
+    releases: Vec<GithubRelease>,
+    explicit: bool,
+) -> Result<(GithubRelease, GithubAsset)> {
+    let mut parsed: Vec<(Version, GithubRelease)> = releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .filter_map(|release| {
+            let version = normalize_tag(&release.tag_name).ok()?;
+            Some((version, release))
+        })
+        .collect();
+    parsed.sort_by(|left, right| left.0.cmp(&right.0));
+
+    if explicit {
+        let (_, release) = parsed
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("requested release is not a semver release"))?;
+        let asset = select_platform_asset(&release.assets, &release.tag_name)?;
+        return Ok((release, asset));
     }
-    Ok(ReleaseCandidate {
-        tag: record.version,
-        version,
-        asset_name: "node-published-artifact".into(),
-        download_url: record.download_url,
-        expected_sha256: canonical_sha256(&record.sha256)?,
-    })
+
+    let mut skipped_newest: Option<String> = None;
+    while let Some((_, release)) = parsed.pop() {
+        match select_platform_asset(&release.assets, &release.tag_name) {
+            Ok(asset) => {
+                if let Some(skipped) = skipped_newest {
+                    println!(
+                        "{} Release {} ships no creg archive for this platform; using {} instead.",
+                        "ℹ".blue(),
+                        skipped,
+                        release.tag_name
+                    );
+                }
+                return Ok((release, asset));
+            }
+            Err(_) => {
+                if skipped_newest.is_none() {
+                    skipped_newest = Some(release.tag_name.clone());
+                }
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "no GitHub release ships a creg archive for this platform"
+    ))
 }
 
 async fn fetch_github_release(repo: &str, requested: Option<&str>) -> Result<ReleaseCandidate> {
@@ -227,20 +210,8 @@ async fn fetch_github_release(repo: &str, requested: Option<&str>) -> Result<Rel
             .context("GitHub release list was not valid JSON")?
     };
 
-    let mut parsed = releases
-        .into_iter()
-        .filter(|release| !release.draft)
-        .filter_map(|release| {
-            let version = normalize_tag(&release.tag_name).ok()?;
-            Some((version, release))
-        })
-        .collect::<Vec<_>>();
-    parsed.sort_by(|left, right| left.0.cmp(&right.0));
-    let (_, release) = parsed
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("no semver GitHub releases were found"))?;
+    let (release, asset) = pick_release_with_asset(releases, requested.is_some())?;
     let version = normalize_tag(&release.tag_name)?;
-    let asset = select_platform_asset(&release.assets, &release.tag_name)?;
     let expected_sha256 = match asset.digest.as_deref() {
         Some(digest) => canonical_sha256(digest.strip_prefix("sha256:").unwrap_or(digest))?,
         None => {
@@ -569,6 +540,61 @@ mod tests {
     fn invalid_checksums_are_rejected() {
         assert!(canonical_sha256("not-a-digest").is_err());
         assert!(checksum_for_asset(b"deadbeef  other.zip\n", "creg.zip").is_err());
+    }
+
+    fn release(tag: &str, assets: &[&str]) -> GithubRelease {
+        GithubRelease {
+            tag_name: tag.into(),
+            draft: false,
+            assets: assets
+                .iter()
+                .map(|name| GithubAsset {
+                    name: (*name).into(),
+                    browser_download_url: format!("https://example.invalid/{name}"),
+                    digest: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn creg_assets(tag: &str) -> Vec<String> {
+        [
+            "linux-amd64.tar.gz",
+            "macos-amd64.tar.gz",
+            "windows-amd64.zip",
+        ]
+        .iter()
+        .map(|suffix| format!("chain-registry-{tag}-{suffix}"))
+        .collect()
+    }
+
+    #[test]
+    fn pick_release_skips_newest_without_creg_archive() {
+        // Mirrors the live repo: newest semver is desktop-only (F-16).
+        let v49_owned = creg_assets("v0.4.9-testnet");
+        let v49: Vec<&str> = v49_owned.iter().map(String::as_str).collect();
+        let releases = vec![
+            release("v0.4.9-testnet", &v49),
+            release("v0.4.10-testnet", &["creg-validator-console.zip"]),
+            release("testnet-r29", &["explorer.tar.gz"]),
+        ];
+        let (picked, asset) = pick_release_with_asset(releases, false).unwrap();
+        assert_eq!(picked.tag_name, "v0.4.9-testnet");
+        assert!(asset.name.contains("v0.4.9-testnet"), "{}", asset.name);
+    }
+
+    #[test]
+    fn pick_release_explicit_tag_without_archive_is_an_error() {
+        let releases = vec![release("v0.4.10-testnet", &["console.zip"])];
+        let err = pick_release_with_asset(releases, true).unwrap_err();
+        assert!(err.to_string().contains("0.4.10"), "{err:#}");
+    }
+
+    #[test]
+    fn pick_release_errors_when_none_ship_an_archive() {
+        let releases = vec![release("v1.0.0", &["notes.txt"])];
+        assert!(pick_release_with_asset(releases, false).is_err());
+        assert!(pick_release_with_asset(Vec::new(), false).is_err());
     }
 
     #[test]

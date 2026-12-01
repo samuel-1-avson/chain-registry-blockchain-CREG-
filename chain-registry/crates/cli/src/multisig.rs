@@ -183,8 +183,7 @@ pub async fn init(
     ensure_legacy_multisig_allowed()?;
     let publisher_address = crate::publish::canonicalize_publisher_address(publisher_address)?;
 
-    let ipfs_url =
-        std::env::var("CREG_IPFS_URL").unwrap_or_else(|_| "http://127.0.0.1:5001".into());
+    let ipfs_url = crate::config_file::effective_ipfs_url(None);
 
     println!(
         "{} Initializing multisig publish session (threshold: {}/N)...",
@@ -251,15 +250,14 @@ pub async fn init(
             "crate" => "cargo",
             "whl" | "tar" => "pypi",
             "jar" => "maven",
-            "gem" => "gem",
+            "gem" => "rubygems",
             _ => "npm",
         }
         .to_string()
     });
-    let ecosystem = match ecosystem.trim().to_ascii_lowercase().as_str() {
-        "pip" | "pypi" => "pypi".to_string(),
-        canonical => canonical.to_string(),
-    };
+    let ecosystem = common::normalize_ecosystem(&ecosystem)
+        .unwrap_or("npm")
+        .to_string();
 
     let session = MultisigSession {
         canonical: format!("{}:{}@{}", ecosystem, name, version),
@@ -371,9 +369,7 @@ pub async fn submit(
         );
     }
 
-    let base = node_url.map(String::from).unwrap_or_else(|| {
-        std::env::var("CREG_NODE_URL").unwrap_or_else(|_| "http://localhost:8080".into())
-    });
+    let base = crate::config_file::effective_node_url(node_url);
 
     println!(
         "{} Submitting multisig package ({}/{} signatures)...",

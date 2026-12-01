@@ -292,11 +292,7 @@ pub async fn run_verify_witness(args: VerifyWitnessArgs<'_>) -> Result<()> {
         let canonical = args.package.context(
             "when verifying a witness by digest, pass --package <ecosystem:name@version>",
         )?;
-        let node = args
-            .node_url
-            .map(String::from)
-            .or_else(|| std::env::var("CREG_NODE_URL").ok())
-            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+        let node = crate::config_file::effective_node_url(args.node_url);
         let bundle = resolver::light_client::fetch_proof_bundle(canonical, &node)
             .await?
             .with_context(|| format!("no proof bundle found for '{canonical}' at {node}"))?;
@@ -478,10 +474,7 @@ pub struct VerifyEquivocationArgs<'a> {
 }
 
 fn evidence_node_url(node_url: Option<&str>) -> String {
-    node_url
-        .map(String::from)
-        .or_else(|| std::env::var("CREG_NODE_URL").ok())
-        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
+    crate::config_file::effective_node_url(node_url)
         .trim_end_matches('/')
         .to_string()
 }

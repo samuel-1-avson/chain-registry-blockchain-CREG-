@@ -57,7 +57,10 @@ pub enum ChainSpecCommands {
         #[arg(value_name = "FILE")]
         path: String,
     },
-    /// Diff the live spec against your cached copy.
+    /// Diff the live signed spec against the last verified spec this
+    /// machine cached (written whenever a spec verifies). Prints
+    /// differences and exits 1 when the live spec has changed; with
+    /// no prior cache, establishes the baseline and exits 0.
     Diff,
     /// Write an unsigned spec that schedules hybrid Ed25519 + ML-DSA-44
     /// signatures on a running chain (ADR-017 decision 6).
@@ -110,6 +113,27 @@ pub enum ChainSpecCommands {
 /// Default lead for `schedule-hybrid-activation`: one hour at 5 s blocks.
 pub const DEFAULT_ACTIVATION_LEAD_BLOCKS: u64 = 720;
 
+/// Map an HTTP response from a capability route to an actionable
+/// error: a 404 here almost always means the node/fleet is older
+/// than this CLI (the route exists in current source), not that the
+/// requested object is missing (F-19).
+async fn capability_or_error(
+    response: reqwest::Response,
+    api_base: &str,
+    route: &str,
+) -> Result<reqwest::Response> {
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!(
+            "node at {api_base} does not implement {route} (HTTP 404) — \
+             it is running an older build than this CLI expects. \
+             Upgrade the node/fleet, or use a CLI release from the same era."
+        );
+    }
+    response
+        .error_for_status()
+        .with_context(|| format!("request to {route} failed"))
+}
+
 pub async fn run(cmd: ChainSpecCommands) -> Result<()> {
     match cmd {
         ChainSpecCommands::Validate {
@@ -144,19 +168,7 @@ pub async fn run(cmd: ChainSpecCommands) -> Result<()> {
             println!("{}", hash);
             Ok(())
         }
-        ChainSpecCommands::Diff => {
-            let cache_dir = dirs::cache_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-            let cache_path = cache_dir.join("creg").join("chain-spec.cached.json");
-            if !cache_path.exists() {
-                anyhow::bail!("No cached spec found at {}", cache_path.display());
-            }
-            let cached = std::fs::read_to_string(&cache_path)?;
-            let spec: common::ChainSpec = serde_json::from_str(&cached)?;
-            let hash = spec.compute_genesis_hash()?;
-            println!("Cached spec: {} (genesis_hash: {})", spec.chain_id, hash);
-            // TODO: fetch live spec and diff
-            Ok(())
-        }
+        ChainSpecCommands::Diff => diff_cached_vs_live().await,
         ChainSpecCommands::ScheduleHybridActivation {
             path,
             height,
@@ -172,6 +184,199 @@ pub async fn run(cmd: ChainSpecCommands) -> Result<()> {
     }
 }
 
+/// `creg chain-spec diff`: compare the last verified spec this
+/// machine cached against the currently published signed spec.
+/// Loading the live spec refreshes the cache, so the prior copy is
+/// read first. With no prior cache this establishes the baseline.
+/// Differences are printed and the process exits 1 (like `diff`).
+async fn diff_cached_vs_live() -> Result<()> {
+    let cache_path = resolver::light_client::cached_spec_path()
+        .context("cannot determine the cache directory on this platform")?;
+    let prior: Option<common::ChainSpec> = if cache_path.is_file() {
+        let raw = std::fs::read_to_string(&cache_path)
+            .with_context(|| format!("read cached spec {}", cache_path.display()))?;
+        Some(
+            serde_json::from_str(&raw)
+                .with_context(|| format!("cached spec at {} is not valid", cache_path.display()))?,
+        )
+    } else {
+        None
+    };
+
+    // Verifies signature + pin; as a side effect refreshes the cache.
+    let live = resolver::light_client::load_verified_chain_spec().await?;
+
+    let Some(prior) = prior else {
+        println!(
+            "No prior cached spec. Baseline established at {}:",
+            cache_path.display()
+        );
+        println!("  chain_id:     {}", live.chain_id);
+        println!("  genesis_hash: {}", live.genesis_hash);
+        println!("Rerun later to diff future spec revisions against this baseline.");
+        return Ok(());
+    };
+
+    println!(
+        "Cached spec: {} (genesis_hash: {})",
+        prior.chain_id, prior.genesis_hash
+    );
+    println!(
+        "Live spec:   {} (genesis_hash: {})",
+        live.chain_id, live.genesis_hash
+    );
+    let lines = spec_diff_lines(&prior, &live)?;
+    if lines.is_empty() {
+        println!("✓ No differences.");
+        return Ok(());
+    }
+    println!("\nDifferences (cached → live):");
+    for line in &lines {
+        println!("  {line}");
+    }
+    println!("\nThe cache now holds the live revision; rerun to confirm no further changes.");
+    std::process::exit(1);
+}
+
+/// Field-level differences between two specs, as display lines.
+/// Pure — unit-tested below.
+pub fn spec_diff_lines(prior: &common::ChainSpec, live: &common::ChainSpec) -> Result<Vec<String>> {
+    let prior_v = serde_json::to_value(prior)?;
+    let live_v = serde_json::to_value(live)?;
+    let (Some(prior_obj), Some(live_obj)) = (prior_v.as_object(), live_v.as_object()) else {
+        return Ok(vec!["specs differ (non-object serialization)".into()]);
+    };
+    let mut keys: Vec<&str> = prior_obj
+        .keys()
+        .chain(live_obj.keys())
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+
+    let mut lines = Vec::new();
+    for key in keys {
+        let old = prior_obj.get(key);
+        let new = live_obj.get(key);
+        if old == new {
+            continue;
+        }
+        match key {
+            "validator_set" => lines.extend(validator_set_diff_lines(old, new)),
+            "contracts" | "feature_flags" | "consensus_params" | "consensus_upgrades"
+            | "services" | "signing" => {
+                lines.extend(object_diff_lines(key, old, new));
+            }
+            _ => lines.push(format!(
+                "{key}: {} → {}",
+                short_value(old),
+                short_value(new)
+            )),
+        }
+    }
+    Ok(lines)
+}
+
+fn short_value(value: Option<&serde_json::Value>) -> String {
+    let text = match value {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+        None => "(absent)".to_string(),
+    };
+    if text.chars().count() > 72 {
+        let truncated: String = text.chars().take(69).collect();
+        format!("{truncated}...")
+    } else {
+        text
+    }
+}
+
+fn object_diff_lines(
+    section: &str,
+    old: Option<&serde_json::Value>,
+    new: Option<&serde_json::Value>,
+) -> Vec<String> {
+    let empty = serde_json::Map::new();
+    let old_obj = old.and_then(|v| v.as_object()).unwrap_or(&empty);
+    let new_obj = new.and_then(|v| v.as_object()).unwrap_or(&empty);
+    let mut keys: Vec<&str> = old_obj
+        .keys()
+        .chain(new_obj.keys())
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut lines = Vec::new();
+    for key in keys {
+        let (o, n) = (old_obj.get(key), new_obj.get(key));
+        if o != n {
+            lines.push(format!(
+                "{section}.{key}: {} → {}",
+                short_value(o),
+                short_value(n)
+            ));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(format!("{section}: changed"));
+    }
+    lines
+}
+
+fn validator_ids(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(|v| v.get("validators"))
+        .and_then(|v| v.as_array())
+        .map(|validators| {
+            validators
+                .iter()
+                .filter_map(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn validator_set_diff_lines(
+    old: Option<&serde_json::Value>,
+    new: Option<&serde_json::Value>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for field in ["version", "epoch_block_height", "last_updated"] {
+        let (o, n) = (
+            old.and_then(|v| v.get(field)),
+            new.and_then(|v| v.get(field)),
+        );
+        if o != n {
+            lines.push(format!(
+                "validator_set.{field}: {} → {}",
+                short_value(o),
+                short_value(n)
+            ));
+        }
+    }
+    let old_ids = validator_ids(old);
+    let new_ids = validator_ids(new);
+    for id in &new_ids {
+        if !old_ids.contains(id) {
+            lines.push(format!("validator added: {id}"));
+        }
+    }
+    for id in &old_ids {
+        if !new_ids.contains(id) {
+            lines.push(format!("validator removed: {id}"));
+        }
+    }
+    if old.and_then(|v| v.get("validators")) != new.and_then(|v| v.get("validators"))
+        && old_ids == new_ids
+    {
+        lines.push("validator entries changed (same ids; keys/stake/status differ)".into());
+    }
+    if lines.is_empty() {
+        lines.push("validator_set: changed".into());
+    }
+    lines
+}
+
 async fn publisher_sunset_readiness(
     node_url: Option<&str>,
     json: bool,
@@ -180,16 +385,16 @@ async fn publisher_sunset_readiness(
     let api_base = crate::config_file::effective_node_url(node_url)
         .trim_end_matches('/')
         .to_string();
+    let response = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?
+        .get(format!("{api_base}/v1/public/consensus/publisher-sunset"))
+        .send()
+        .await
+        .context("fetch publisher sunset readiness")?;
     let report: common::publisher_signature::PublisherSunsetReadinessV1 =
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()?
-            .get(format!("{api_base}/v1/public/consensus/publisher-sunset"))
-            .send()
-            .await
-            .context("fetch publisher sunset readiness")?
-            .error_for_status()
-            .context("publisher sunset readiness request failed")?
+        capability_or_error(response, &api_base, "/v1/public/consensus/publisher-sunset")
+            .await?
             .json()
             .await
             .context("publisher sunset readiness response is not valid")?;
@@ -283,19 +488,22 @@ async fn schedule_hybrid_activation(
     let api_base = crate::config_file::effective_node_url(node_url)
         .trim_end_matches('/')
         .to_string();
-    let readiness: common::validator_signature::HybridActivationReadinessV1 =
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()?
-            .get(format!("{api_base}/v1/public/consensus/hybrid-activation"))
-            .send()
-            .await
-            .context("fetch hybrid activation readiness")?
-            .error_for_status()
-            .context("hybrid activation readiness request failed")?
-            .json()
-            .await
-            .context("hybrid activation readiness response is not valid")?;
+    let response = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?
+        .get(format!("{api_base}/v1/public/consensus/hybrid-activation"))
+        .send()
+        .await
+        .context("fetch hybrid activation readiness")?;
+    let readiness: common::validator_signature::HybridActivationReadinessV1 = capability_or_error(
+        response,
+        &api_base,
+        "/v1/public/consensus/hybrid-activation",
+    )
+    .await?
+    .json()
+    .await
+    .context("hybrid activation readiness response is not valid")?;
     let scheduled = plan_hybrid_activation(&spec, height, min_lead, &readiness)?;
     let mut json = serde_json::to_string_pretty(&scheduled)?;
     json.push('\n');
@@ -568,7 +776,10 @@ pub fn validate_spec(
             computed
         );
     }
-    spec.validate_consensus_identity()?;
+    // The CLI is a standalone client: use the ECA-08 client variant so
+    // validating a Phase C spec does not require this build to have
+    // `common/phase-c-canonical-transactions` compiled in (F-02).
+    spec.validate_consensus_identity_for_client()?;
 
     let sig_path = resolve_signature_path(path, signature);
     match (&sig_path, require_signature, skip_signature) {
@@ -603,7 +814,7 @@ pub fn validate_spec(
     println!("  genesis_hash:  {}", computed);
     println!(
         "  block_zero:    {}",
-        spec.canonical_genesis_block()?.hash()
+        spec.canonical_genesis_block_for_client()?.hash()
     );
     println!(
         "  encoding:      {:?}",
@@ -654,6 +865,43 @@ mod tests {
         let mut foreign = report;
         foreign.schema = "something-else".into();
         assert!(publisher_sunset_summary(&foreign).is_err());
+    }
+
+    #[test]
+    fn spec_diff_reports_contract_flag_and_validator_changes() {
+        let prior: common::ChainSpec = serde_json::from_str(&minimal_unsigned_spec_json()).unwrap();
+        let mut live = prior.clone();
+        assert!(spec_diff_lines(&prior, &live).unwrap().is_empty());
+
+        live.contracts.insert(
+            "staking".into(),
+            "0x000000000000000000000000000000000000dEaD".into(),
+        );
+        live.feature_flags.ml_validation = !live.feature_flags.ml_validation;
+        if let Some(first) = live.validator_set.validators.first().cloned() {
+            let mut added = first;
+            added.id = "validator-added".into();
+            live.validator_set.validators.push(added);
+        }
+        let lines = spec_diff_lines(&prior, &live).unwrap();
+        assert!(
+            lines.iter().any(|l| l.starts_with("contracts.staking:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("feature_flags.ml_validation:")),
+            "{lines:?}"
+        );
+        if !prior.validator_set.validators.is_empty() {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l == "validator added: validator-added"),
+                "{lines:?}"
+            );
+        }
     }
 
     fn minimal_unsigned_spec_json() -> String {
