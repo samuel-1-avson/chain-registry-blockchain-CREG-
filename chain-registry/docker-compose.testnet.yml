@@ -49,7 +49,7 @@ x-node-base: &node-base
     - ./circuits:/app/circuits:ro
     - ./validators:/app/validators:ro
     - ./models:/app/models:ro
-    - /var/run/docker.sock:/var/run/docker.sock
+    # SBX-01: no host Docker socket in validators - creg-node refuses to start with one.
     - ./testnet/certs:/app/certs:ro
   environment: &node-env
     CREG_TESTNET: "true"
@@ -206,7 +206,7 @@ services:
       - ./circuits:/app/circuits:ro
       - ./validators:/app/validators:ro
       - ./models:/app/models:ro
-      - /var/run/docker.sock:/var/run/docker.sock
+      # SBX-01: no host Docker socket in validators - creg-node refuses to start with one.
       - ./testnet/certs:/app/certs:ro
     depends_on:
       ipfs:

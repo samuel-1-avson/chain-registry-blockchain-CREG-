@@ -578,6 +578,16 @@ async fn main() -> Result<()> {
              See docs/CREG_LIMITATIONS_PUBLIC_READINESS_PLAN.md (MAL-001)."
         );
     }
+    let docker_socket_errors = config.validate_no_docker_socket();
+    if !docker_socket_errors.is_empty() {
+        for err in &docker_socket_errors {
+            tracing::error!("  ✗ {}", err);
+        }
+        anyhow::bail!(
+            "Cannot start node: SBX-01 Docker socket policy violated (see the errors above)."
+        );
+    }
+
     if config.is_validator && config::creg_public_validator() {
         let sandbox = validator::sandbox::engine_status().await;
         if sandbox.dev_bypass {

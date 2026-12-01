@@ -57,7 +57,8 @@ try{
  if($LASTEXITCODE -ne 0){throw 'V1 did not stop cleanly.'}
  & docker rename $container $preserved|Out-Null
  if($LASTEXITCODE -ne 0){throw 'Could not preserve prior V1 container.'}
- $run=@('run','-d','--name',$container,'--restart','unless-stopped','--privileged','--env-file',$envPath,'-p','18080:8080','-p','9001:9000','--mount',"type=bind,source=$data,target=/data",'--mount',"type=bind,source=$newScanner,target=/scanner,readonly",'-v','/var/run/docker.sock:/var/run/docker.sock',$imageId)
+ # SBX-01: no host Docker socket in validators - creg-node refuses to start with one.
+ $run=@('run','-d','--name',$container,'--restart','unless-stopped','--privileged','--env-file',$envPath,'-p','18080:8080','-p','9001:9000','--mount',"type=bind,source=$data,target=/data",'--mount',"type=bind,source=$newScanner,target=/scanner,readonly",$imageId)
  & docker @run|Out-Null
  if($LASTEXITCODE -ne 0){throw 'V1 scanner-profile container did not start.'}
  $started=$true

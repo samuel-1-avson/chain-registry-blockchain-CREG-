@@ -113,8 +113,8 @@ args=(run -d --name "$container" --restart unless-stopped --env-file "$env_file"
   --mount "type=bind,source=$data,target=/data"
   --mount "type=bind,source=$scanner,target=/scanner,readonly")
 if [[ $role == validator ]]; then
- docker_group=$(stat -c '%g' /var/run/docker.sock)
- args+=(--privileged --group-add "$docker_group" --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock)
+ # SBX-01: no host Docker socket (and no docker group) in validators - creg-node refuses to start with one.
+ args+=(--privileged)
 fi
 docker "${args[@]}" "$image" >/dev/null
 

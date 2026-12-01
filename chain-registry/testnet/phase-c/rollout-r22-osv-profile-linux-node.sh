@@ -110,12 +110,12 @@ trap rollback EXIT
 sudo docker stop --time 20 "$container" >/dev/null
 sudo docker rename "$container" "$preserved"
 if [[ "$role" == validator ]]; then
- group=$(stat -c '%g' /var/run/docker.sock)
+ # SBX-01: no host Docker socket (and no docker group) in validators - creg-node refuses to start with one.
  sudo docker run -d --name "$container" --restart unless-stopped --env-file "$env_file" \
   -p "$api_port:8080" -p "$p2p_port:9000" \
   --mount "type=bind,source=$data,target=/data" \
   --mount "type=bind,source=$scanner,target=/scanner,readonly" \
-  --privileged --group-add "$group" -v /var/run/docker.sock:/var/run/docker.sock "$image" >/dev/null
+  --privileged "$image" >/dev/null
 else
  sudo docker run -d --name "$container" --restart unless-stopped --env-file "$env_file" \
   -p "$api_port:8080" -p "$p2p_port:9000" \

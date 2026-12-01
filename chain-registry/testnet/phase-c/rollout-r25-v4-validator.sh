@@ -31,13 +31,12 @@ cat /tmp/creg-r25-v4-preflight.json
 
 sudo docker stop --time 30 "$container" >/dev/null
 sudo docker rename "$container" "$preserved"
-docker_group=$(stat -c '%g' /var/run/docker.sock)
+# SBX-01: no host Docker socket (and no docker group) in validators - creg-node refuses to start with one.
 sudo docker run -d --name "$container" --restart unless-stopped \
   --env-file "$base/node.env" -p 8080:8080 -p 9000:9000 \
   --mount "type=bind,source=$base/data,target=/data" \
   --mount "type=bind,source=$scanner,target=/scanner,readonly" \
-  --privileged --group-add "$docker_group" \
-  --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock \
+  --privileged \
   "$image" >/dev/null
 
 deadline=$((SECONDS + 360))

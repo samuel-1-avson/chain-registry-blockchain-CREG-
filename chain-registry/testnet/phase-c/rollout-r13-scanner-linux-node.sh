@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# HISTORICAL (SBX-01): superseded rollout script, kept for provenance only. It still
+# mounts the host Docker socket; current creg-node refuses to start with one. Do not use.
 # Replace one real R7 Linux node with the fresh R13 scanner bundle. Persistent
 # chain data, identity, and validator signing journal stay on the host.
 set -euo pipefail
