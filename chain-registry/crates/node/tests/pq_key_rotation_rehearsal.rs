@@ -22,11 +22,7 @@ use alloy::{
     primitives::keccak256,
     signers::{local::PrivateKeySigner, Signer as _},
 };
-use chrono::Utc;
-use common::{
-    AnalysisBundleRefs, ChainRecord, DeterministicRiskSummary, PackageId, PackageStatus,
-    Transaction, Validator, ValidatorSet, ValidatorSignature, ValidatorVote,
-};
+use common::{SignedRevocationRequest, Transaction, Validator, ValidatorSet};
 use ed25519_dalek::{Signer as _, SigningKey};
 use node::{
     api, block_producer,
@@ -109,63 +105,31 @@ impl ValidatorKeys {
     }
 }
 
-/// A legacy publish with Ed25519 package votes, valid on both sides of the
-/// activation height (it is only rejected after namespace activation).
-fn signed_publish_tx(name: &str, signers: &[ValidatorKeys]) -> Transaction {
-    let canonical = format!("npm:{name}@1.0.0");
-    let content_hash = common::sha256_hex(format!("pq-rotation-{name}").as_bytes());
-    let model_version = "creg-detect-v1.0.0".to_string();
-    let analysis_bundles = AnalysisBundleRefs {
-        policy_bundle_id: "policy-v1".into(),
-        feature_schema_id: "features-v1".into(),
-        expert_bundle_id: "experts-v1".into(),
-        embedding_model_id: "embeddings-v1".into(),
-        index_epoch: "index-epoch-1".into(),
-        threshold_profile_id: "thresholds-v1".into(),
-        llm_prompt_profile_id: "llm-prompt-v1".into(),
-        osv_snapshot_epoch: "osv-off".into(),
+/// A validator's rejection of a never-published submission: valid on both
+/// sides of the activation height, and it needs no committee certificate
+/// because it changes no committed state (ADR-019 2b). A publication would
+/// need a CR-07 authorization bound to a Staking contract, and configuring
+/// one makes the admission loop this rehearsal runs poll L1.
+fn rejection_tx(name: &str, keys: &ValidatorKeys, genesis_hash: &str) -> Transaction {
+    let signer = common::crypto::SigningKey::from_ed25519_seed(&keys.ed_seed);
+    let mut request = SignedRevocationRequest {
+        chain_id: CHAIN_ID.into(),
+        genesis_hash: genesis_hash.into(),
+        package_canonical: format!("npm:{name}@1.0.0"),
+        reason: "rejected by the analysis committee".into(),
+        revoker_pubkey: keys.ed_pubkey(),
+        signature: String::new(),
+        signature_version: 1,
+        revoker_pq_pubkey: None,
+        pq_signature: None,
     };
-    let validator_signatures = signers
-        .iter()
-        .map(|keys| {
-            let validator_pubkey = keys.ed_pubkey();
-            let evidence_digest =
-                common::sha256_hex(format!("{canonical}:{content_hash}:evidence").as_bytes());
-            let scanner_profile = common::scanner_profile_digest(&model_version, &analysis_bundles);
-            let msg = node::gossip::canonical_vote_message(
-                &canonical,
-                &content_hash,
-                true,
-                &validator_pubkey,
-                &scanner_profile,
-                &evidence_digest,
-            );
-            ValidatorSignature {
-                validator_id: keys.id.clone(),
-                validator_pubkey,
-                signature: hex::encode(keys.ed.sign(msg.as_bytes()).to_bytes()),
-                vote: ValidatorVote::Approve,
-                signed_at: Utc::now(),
-                ml_model_version: model_version.clone(),
-                analysis_bundles: analysis_bundles.clone(),
-                evidence_digest,
-                deterministic_risk: DeterministicRiskSummary::default(),
-                is_mandatory: true,
-                ..Default::default()
-            }
-        })
-        .collect();
-    Transaction::Publish(ChainRecord {
-        id: PackageId::new("npm", name, "1.0.0"),
-        content_hash,
-        ipfs_cid: "bafypqrotation".into(),
-        publisher_pubkey: "pk-pq-rotation".into(),
-        block_hash: "0".repeat(64),
-        published_at: Utc::now(),
-        validator_signatures,
-        status: PackageStatus::Verified,
-        ..Default::default()
-    })
+    request.signature = signer.sign(request.signing_message().as_bytes()).to_hex();
+    Transaction::RevokeV2 {
+        request,
+        evidence_hash: common::sha256_hex(format!("pq-rotation-{name}:evidence").as_bytes()),
+        witness: None,
+        quorum_certificate: None,
+    }
 }
 
 /// The registration `creg validator onboard --rotate-pq-key` sends: the
@@ -376,7 +340,14 @@ where
 }
 
 async fn produce_block(nodes: &[NodeHarness], keys: &[ValidatorKeys], height: u64) {
-    let tx = signed_publish_tx(&format!("pq-rotation-{height}"), keys);
+    let genesis_hash = nodes[0]
+        .state
+        .read()
+        .await
+        .config
+        .network_genesis_hash
+        .clone();
+    let tx = rejection_tx(&format!("pq-rotation-{height}"), &keys[1], &genesis_hash);
     for node in nodes {
         node.tx_sender.send(tx.clone()).await.unwrap();
     }

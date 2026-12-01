@@ -798,10 +798,9 @@ mod tests {
     #[test]
     fn views_follow_the_committed_status_lattice() {
         let fx = fixture(Some(1));
-        let rec = record("viewpkg", "publisher");
+        let (rec, publish) = fx.certified_publish("viewpkg", &publisher(41), "n-viewpkg");
         let canonical = rec.id.canonical();
-        fx.commit(fx.block(10, vec![Transaction::Publish(rec.clone())]))
-            .expect("publish");
+        fx.commit(fx.block(10, vec![publish])).expect("publish");
         let now = fx.start.timestamp() + 10;
 
         let view = package_view(&fx.store, &canonical, now, None)
@@ -811,7 +810,8 @@ mod tests {
             view.status,
             PackageStatusViewV1::Verified { height: 1, .. }
         ));
-        assert_eq!(view.quorum, QuorumLabelV1::LegacyV3Quorum);
+        // From activation every publication carries its approval certificate.
+        assert_eq!(view.quorum, QuorumLabelV1::V4Quorum);
         assert!(package_view(&fx.store, "npm:absent@1.0.0", now, None)
             .expect("view")
             .is_none());
@@ -891,10 +891,9 @@ mod tests {
     #[test]
     fn proof_bundle_verifies_against_the_tip_status_root() {
         let fx = fixture(Some(1));
-        let rec = record("proofpkg", "publisher");
+        let (rec, publish) = fx.certified_publish("proofpkg", &publisher(42), "n-proofpkg");
         let canonical = rec.id.canonical();
-        fx.commit(fx.block(10, vec![Transaction::Publish(rec.clone())]))
-            .expect("publish");
+        fx.commit(fx.block(10, vec![publish])).expect("publish");
         fx.commit(fx.block(20, vec![])).expect("empty block");
 
         let bundle = proof_bundle(&fx.store, &canonical)
@@ -1024,7 +1023,8 @@ mod tests {
         .expect("record future transition");
 
         // Block 2: release pkg-q and publish pkg-r.
-        let rec_r = record("revoked-pkg", "publisher");
+        let (rec_r, publish_r) =
+            fx.certified_publish("revoked-pkg", &publisher(43), "n-revoked-pkg");
         let can_r = rec_r.id.canonical();
         let release_qc = fx.qc(
             QUARANTINE_RESOLUTION_QC_DOMAIN,
@@ -1042,7 +1042,7 @@ mod tests {
                     outcome: QuarantineOutcomeV1::Release,
                     quorum_certificate: release_qc,
                 },
-                Transaction::Publish(rec_r.clone()),
+                publish_r,
             ],
         ))
         .expect("release + publish r");
@@ -1127,10 +1127,8 @@ mod tests {
     #[test]
     fn block_events_have_unique_ordered_ids_ending_with_the_block() {
         let fx = fixture(Some(1));
-        let rec = record("eventpkg", "publisher");
-        let block = fx
-            .commit(fx.block(10, vec![Transaction::Publish(rec.clone())]))
-            .expect("publish");
+        let (_, publish) = fx.certified_publish("eventpkg", &publisher(44), "n-eventpkg");
+        let block = fx.commit(fx.block(10, vec![publish])).expect("publish");
         let events = registry_view::block_events(&block);
         let ids: Vec<&str> = events.iter().map(|event| event.id.as_str()).collect();
         assert_eq!(ids, vec!["1.0", "1.1"]);

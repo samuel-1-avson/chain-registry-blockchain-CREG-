@@ -8,14 +8,17 @@
 //! 2. blocks 1 and 2 carry classical Ed25519 certificates only;
 //! 3. from block 3 every certificate signature is hybrid over the
 //!    domain-separated message, and its Ed25519 half alone does not verify;
-//! 4. all four nodes agree on every block;
-//! 5. the adoption record refuses a later move of the height, and a lost
+//! 4. from block 3 every publication carries a hybrid committee approval
+//!    certificate (ADR-019 2b): a legacy publish is refused at `H`;
+//! 5. all four nodes agree on every block;
+//! 6. the adoption record refuses a later move of the height, and a lost
 //!    record is rebuilt from the hybrid history.
 
 use chrono::Utc;
 use common::{
-    ActivationSource, AnalysisBundleRefs, ChainRecord, DeterministicRiskSummary, PackageId,
-    PackageStatus, Transaction, Validator, ValidatorSet, ValidatorSignature, ValidatorVote,
+    ActivationSource, AnalysisBundleRefs, ChainRecord, CommitteeQuorumCertificateV1,
+    DeterministicRiskSummary, PackageId, PackageManifest, PackageStatus, PublisherAuthorizationV1,
+    Transaction, Validator, ValidatorSet, ValidatorSignature, ValidatorVote, APPROVAL_QC_DOMAIN,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
 use node::{
@@ -42,6 +45,10 @@ use tokio::{sync::RwLock, task::JoinHandle};
 const CHAIN_ID: &str = "creg-hybrid-rehearsal";
 const ACTIVATION: u64 = 3;
 const BLOCKS: u64 = 5;
+/// The Staking contract a CR-07 publisher authorization binds. Nothing here
+/// talks to L1: the rehearsal runs no admission or validator-set sync loop.
+const STAKING_CONTRACT: &str = "0x1111111111111111111111111111111111111111";
+const MODEL_VERSION: &str = "creg-detect-v1.0.0";
 
 fn free_loopback_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
@@ -70,14 +77,8 @@ fn validator_keys(index: u8) -> ValidatorKeys {
     }
 }
 
-/// A legacy publish carrying Ed25519 package votes. Package votes are not
-/// consensus signatures, and legacy publishes stay valid until namespace
-/// activation, so the same transaction shape works on both sides of `H`.
-fn signed_publish_tx(name: &str, signers: &[&ValidatorKeys]) -> Transaction {
-    let canonical = format!("npm:{name}@1.0.0");
-    let content_hash = common::sha256_hex(format!("hybrid-rehearsal-{name}").as_bytes());
-    let model_version = "creg-detect-v1.0.0".to_string();
-    let analysis_bundles = AnalysisBundleRefs {
+fn analysis_bundles() -> AnalysisBundleRefs {
+    AnalysisBundleRefs {
         policy_bundle_id: "policy-v1".into(),
         feature_schema_id: "features-v1".into(),
         expert_bundle_id: "experts-v1".into(),
@@ -86,7 +87,16 @@ fn signed_publish_tx(name: &str, signers: &[&ValidatorKeys]) -> Transaction {
         threshold_profile_id: "thresholds-v1".into(),
         llm_prompt_profile_id: "llm-prompt-v1".into(),
         osv_snapshot_epoch: "osv-off".into(),
-    };
+    }
+}
+
+/// A legacy publish carrying Ed25519 package votes. Valid before `H` only:
+/// it has no field for the committee approval certificate.
+fn signed_publish_tx(name: &str, signers: &[&ValidatorKeys]) -> Transaction {
+    let canonical = format!("npm:{name}@1.0.0");
+    let content_hash = common::sha256_hex(format!("hybrid-rehearsal-{name}").as_bytes());
+    let model_version = MODEL_VERSION.to_string();
+    let analysis_bundles = analysis_bundles();
     let validator_signatures = signers
         .iter()
         .map(|keys| {
@@ -129,6 +139,159 @@ fn signed_publish_tx(name: &str, signers: &[&ValidatorKeys]) -> Transaction {
         status: PackageStatus::Verified,
         ..Default::default()
     })
+}
+
+/// `personal_sign` over `message` with `key`, as a wallet signs a publish.
+fn sign_evm(key: &k256::ecdsa::SigningKey, message: &str) -> String {
+    let mut payload = format!("\x19Ethereum Signed Message:\n{}", message.len()).into_bytes();
+    payload.extend_from_slice(message.as_bytes());
+    let digest = alloy::primitives::keccak256(payload);
+    let (signature, recovery) = key
+        .sign_prehash_recoverable(digest.as_slice())
+        .expect("EVM signature");
+    let mut bytes = signature.to_bytes().to_vec();
+    bytes.push(recovery.to_byte() + 27);
+    hex::encode(bytes)
+}
+
+/// What the pipeline finalizes from `H`: a CR-07 publish whose package votes
+/// bind the publisher authorization, carrying the committee approval
+/// certificate signed with the members' hybrid keys. Block validation refuses
+/// a publication at or after `H` without one.
+fn certified_publish_tx(
+    name: &str,
+    signers: &[&ValidatorKeys],
+    genesis_hash: &str,
+    authority: &[Validator],
+) -> Transaction {
+    let id = PackageId::new("npm", name, "1.0.0");
+    let canonical = id.canonical();
+    let content_hash = common::sha256_hex(format!("hybrid-rehearsal-{name}").as_bytes());
+    let evidence_digest =
+        common::sha256_hex(format!("{canonical}:{content_hash}:evidence").as_bytes());
+
+    // The publisher's keys, derived from the package name.
+    let publisher = common::crypto::SigningKey::from_ed25519_seed(&common::sha256(
+        format!("publisher-ed25519:{name}").as_bytes(),
+    ));
+    let publisher_pubkey = publisher.public_key().to_hex();
+    let evm = k256::ecdsa::SigningKey::from_slice(&common::sha256(
+        format!("publisher-evm:{name}").as_bytes(),
+    ))
+    .expect("EVM key");
+    let point = evm.verifying_key().to_encoded_point(false);
+    let address_hash = alloy::primitives::keccak256(&point.as_bytes()[1..]);
+    let publisher_address = format!("0x{}", hex::encode(&address_hash.as_slice()[12..]));
+
+    let mut record = ChainRecord {
+        id: id.clone(),
+        content_hash: content_hash.clone(),
+        ipfs_cid: format!("bafy-{name}"),
+        publisher_pubkey: publisher_pubkey.clone(),
+        publisher_pubkeys: vec![publisher_pubkey.clone()],
+        threshold: 1,
+        manifest: Some(PackageManifest::default()),
+        block_hash: "0".repeat(64),
+        published_at: Utc::now(),
+        evidence_digest: evidence_digest.clone(),
+        status: PackageStatus::Verified,
+        ..Default::default()
+    };
+    let manifest = serde_json::to_vec(record.manifest.as_ref().unwrap()).unwrap();
+    let namespace = common::authoritative_package_namespace(&id).unwrap();
+    let issued_at = Utc::now().timestamp() - 60;
+    let mut authorization = PublisherAuthorizationV1 {
+        schema_version: common::PUBLISHER_AUTHORIZATION_SCHEMA_VERSION,
+        chain_id: CHAIN_ID.into(),
+        genesis_hash: genesis_hash.into(),
+        staking_contract: STAKING_CONTRACT.into(),
+        publisher_address,
+        publisher_ed25519_pubkey: publisher_pubkey,
+        publisher_ed25519_signature: String::new(),
+        publisher_evm_signature: String::new(),
+        nonce: format!("nonce-{name}"),
+        issued_at,
+        expires_at: u64::try_from(issued_at + 3_600).unwrap(),
+        source_hash: "3".repeat(64),
+        manifest_hash: common::sha256_hex(&manifest),
+        ipfs_cid: record.ipfs_cid.clone(),
+        shielded: false,
+        key_bundle_sha256: String::new(),
+        pgp_signature_sha256: String::new(),
+        pgp_public_key_sha256: String::new(),
+        ownership_claim: namespace.trim_end_matches('@').into(),
+        threshold: 1,
+        publisher_pubkeys: record.publisher_pubkeys.clone(),
+        signatures: Vec::new(),
+        publisher_pq_pubkeys: Vec::new(),
+        pq_signatures: Vec::new(),
+        ownership_proof: None,
+        authority_certificate: None,
+    };
+    let message = authorization.signing_message(&id, &content_hash);
+    let (ed25519, _) = common::publisher_signature::sign_publisher_message(&publisher, &message);
+    authorization.signatures = vec![ed25519];
+    authorization.publisher_evm_signature = sign_evm(&evm, &message);
+
+    // Package votes bind the authorization and the vote metadata.
+    let authorization_digest = authorization.authorization_digest(&id, &content_hash);
+    let analysis_bundles = analysis_bundles();
+    let scanner_profile = common::scanner_profile_digest(MODEL_VERSION, &analysis_bundles);
+    let vote_metadata = consensus::vote_accumulator::vote_metadata_digest(
+        true,
+        &DeterministicRiskSummary::default(),
+        None,
+    );
+    record.validator_signatures = signers
+        .iter()
+        .map(|keys| {
+            let validator_pubkey = hex::encode(keys.ed.verifying_key().as_bytes());
+            let msg = consensus::vote_accumulator::canonical_authorized_vote_message(
+                &canonical,
+                &content_hash,
+                true,
+                &validator_pubkey,
+                &scanner_profile,
+                &evidence_digest,
+                &authorization_digest,
+                &vote_metadata,
+            );
+            ValidatorSignature {
+                validator_id: keys.id.clone(),
+                validator_pubkey,
+                signature: hex::encode(keys.ed.sign(msg.as_bytes()).to_bytes()),
+                vote: ValidatorVote::Approve,
+                signed_at: Utc::now(),
+                ml_model_version: MODEL_VERSION.into(),
+                analysis_bundles: analysis_bundles.clone(),
+                evidence_digest: evidence_digest.clone(),
+                deterministic_risk: DeterministicRiskSummary::default(),
+                is_mandatory: true,
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    // The record names no analysis committee, so the full active set at the
+    // authority height signs.
+    let mut committee_qc = CommitteeQuorumCertificateV1::new(
+        APPROVAL_QC_DOMAIN,
+        &canonical,
+        &content_hash,
+        &evidence_digest,
+        &consensus::vote_v4::full_set_committee(authority),
+        1,
+    );
+    for keys in signers {
+        let hybrid = common::crypto::SigningKey::hybrid_from_seeds(&keys.ed_seed, &keys.pq_seed);
+        committee_qc.add_signature(committee_qc.sign_member(&keys.id, &hybrid));
+    }
+
+    Transaction::PublishAuthorizedV1 {
+        record,
+        authorization,
+        committee_qc: Some(committee_qc),
+    }
 }
 
 struct NodeHarness {
@@ -194,6 +357,7 @@ async fn spawn_validator(keys: &ValidatorKeys, bootstrap: &ValidatorSet) -> Node
         is_testnet: true,
         block_interval_secs: 1,
         validator_set: bootstrap.clone(),
+        staking_addr: STAKING_CONTRACT.into(),
         ..Default::default()
     };
     for validator in &mut cfg.validator_set.validators {
@@ -403,10 +567,23 @@ async fn four_validators_cross_a_signed_hybrid_activation() {
     assert_eq!(readiness.required_validators, 3);
     assert!(readiness.ready && readiness.not_enrolled.is_empty());
 
-    // 2. Produce blocks 1..=5, one transaction each, across H = 3.
+    // 2. Produce blocks 1..=5, one publication each, across H = 3: legacy
+    //    before H, certified from it.
     let signers: Vec<&ValidatorKeys> = keys.iter().collect();
+    let genesis_hash = nodes[0]
+        .state
+        .read()
+        .await
+        .config
+        .network_genesis_hash
+        .clone();
     for height in 1..=BLOCKS {
-        let tx = signed_publish_tx(&format!("hybrid-rehearsal-{height}"), &signers);
+        let name = format!("hybrid-rehearsal-{height}");
+        let tx = if height < ACTIVATION {
+            signed_publish_tx(&name, &signers)
+        } else {
+            certified_publish_tx(&name, &signers, &genesis_hash, &bootstrap.validators)
+        };
         for node in &nodes {
             node.tx_sender.send(tx.clone()).await.unwrap();
         }
@@ -446,6 +623,25 @@ async fn four_validators_cross_a_signed_hybrid_activation() {
             hybrid,
             "status_root follows the activation at height {height}"
         );
+        if hybrid {
+            assert!(
+                reference.transactions.iter().any(|tx| matches!(
+                    tx,
+                    Transaction::PublishAuthorizedV1 {
+                        committee_qc: Some(_),
+                        ..
+                    }
+                )),
+                "a certified publication at height {height}"
+            );
+            assert!(
+                !reference
+                    .transactions
+                    .iter()
+                    .any(|tx| matches!(tx, Transaction::Publish(_))),
+                "no legacy publication at height {height}"
+            );
+        }
         assert_eq!(
             hybrid_activation::block_has_hybrid_certificate(&reference),
             hybrid,
