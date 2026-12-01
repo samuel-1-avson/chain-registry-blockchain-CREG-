@@ -1,3 +1,5 @@
+# HISTORICAL (SBX-01): superseded rollout script, kept for provenance only. It still
+# mounts the host Docker socket; current creg-node refuses to start with one. Do not use.
 param(
     [string]$EvidencePath = (Join-Path (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path 'docs/testnet-heal-evidence/2026-09-27-production-pipeline-cutover/scanner-r13-live-rollout/v1-local-rollout.json')
 )

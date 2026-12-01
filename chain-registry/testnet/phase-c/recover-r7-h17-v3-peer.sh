@@ -99,13 +99,12 @@ PY
 grep -Fxq "$new_peers" "$env_file"
 docker stop --time 30 "$container" >/dev/null
 docker rename "$container" "$preserved"
-docker_group=$(stat -c '%g' /var/run/docker.sock)
+# SBX-01: no host Docker socket (and no docker group) in validators - creg-node refuses to start with one.
 run_args=(run -d --name "$container" --restart unless-stopped --env-file "$env_file"
   -p 8080:8080 -p 9000:9000
   --mount "type=bind,source=$data,target=/data"
   --mount "type=bind,source=$scanner,target=/scanner,readonly"
-  --privileged --group-add "$docker_group"
-  --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock)
+  --privileged)
 docker "${run_args[@]}" "$image" >/dev/null
 
 deadline=$((SECONDS+300))

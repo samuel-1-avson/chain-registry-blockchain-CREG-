@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# HISTORICAL (SBX-01): superseded rollout script, kept for provenance only. It still
+# mounts the host Docker socket; current creg-node refuses to start with one. Do not use.
 # Replace one real R7 node with an immutable R14 OSV profile. The node image,
 # chain store, P2P identity, PBFT signer journal and network attachments persist.
 set -euo pipefail

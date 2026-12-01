@@ -1133,6 +1133,34 @@ impl NodeConfig {
         errors
     }
 
+    /// SBX-01 (P0-02): a validator must not hold the host Docker socket. The
+    /// node never uses it (the sandbox is nsjail/Firecracker, not Docker), but
+    /// anyone who reaches it owns the host. Refuse to start when the socket
+    /// exists in this mount namespace, unless this is an explicit testnet lab
+    /// opt-out (`CREG_TESTNET=true` and `CREG_ALLOW_DOCKER_SOCKET=true`).
+    pub fn validate_no_docker_socket(&self) -> Vec<String> {
+        if !self.is_validator {
+            return Vec::new();
+        }
+        if self.is_testnet && env_flag_sandbox("CREG_ALLOW_DOCKER_SOCKET") {
+            return Vec::new();
+        }
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        if std::path::Path::new("/var/run/docker.sock").exists()
+            || mountinfo_has_docker_socket(&mountinfo)
+        {
+            return vec![
+                "SBX-01: the host Docker socket is present in this validator's mount \
+                 namespace (/var/run/docker.sock). Remove the socket mount and the docker \
+                 group from the launch configuration; the sandbox does not need it. \
+                 Isolated testnet labs may set CREG_TESTNET=true and \
+                 CREG_ALLOW_DOCKER_SOCKET=true."
+                    .into(),
+            ];
+        }
+        Vec::new()
+    }
+
     /// Reject unsafe configuration. The wildcard-CORS check applies to
     /// validators on any network; the remaining checks apply when
     /// `CREG_TESTNET` is not true.
@@ -1402,6 +1430,12 @@ fn env_flag_sandbox(name: &str) -> bool {
 
 pub(crate) fn creg_public_validator() -> bool {
     env_flag_sandbox("CREG_PUBLIC_VALIDATOR")
+}
+
+/// True when `/proc/self/mountinfo` content shows a `docker.sock` mount in
+/// this namespace (either the mount point or the bind source names it).
+pub(crate) fn mountinfo_has_docker_socket(mountinfo: &str) -> bool {
+    mountinfo.lines().any(|line| line.contains("docker.sock"))
 }
 
 pub(crate) fn allow_isolated_empty_p2p_seeds(is_testnet: bool) -> bool {
@@ -1679,6 +1713,28 @@ mod tests {
             "expected missing key error, got: {:?}",
             errors
         );
+    }
+
+    #[test]
+    fn mountinfo_detects_docker_socket_mounts() {
+        // Real mountinfo shapes: bind mount of the host socket (validator
+        // containers before SBX-01) and ordinary container mounts.
+        let with_socket = "36 25 0:31 / / rw,relatime shared:1 - overlay overlay rw\n\
+             45 36 0:38 /var/run/docker.sock /var/run/docker.sock rw,relatime shared:20 - tmpfs tmpfs rw\n\
+             46 36 0:39 / /proc rw,nosuid,nodev,noexec,relatime shared:21 - proc proc rw\n";
+        assert!(mountinfo_has_docker_socket(with_socket));
+        let without_socket = "36 25 0:31 / / rw,relatime shared:1 - overlay overlay rw\n\
+             46 36 0:39 / /proc rw,nosuid,nodev,noexec,relatime shared:21 - proc proc rw\n\
+             47 36 0:40 /data /data rw,relatime shared:22 - ext4 /dev/sda1 rw\n";
+        assert!(!mountinfo_has_docker_socket(without_socket));
+        assert!(!mountinfo_has_docker_socket(""));
+    }
+
+    #[test]
+    fn docker_socket_guard_ignores_observers() {
+        let mut cfg = base_config();
+        cfg.is_validator = false;
+        assert!(cfg.validate_no_docker_socket().is_empty());
     }
 
     #[test]

@@ -110,7 +110,7 @@ services:
       - ./config/sandbox:/app/config/sandbox:ro
       - ./rules:/app/rules:ro
       - ./testnet/certs:/app/certs:ro
-      - /var/run/docker.sock:/var/run/docker.sock
+      # SBX-01: no host Docker socket in validators - creg-node refuses to start with one.
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/v1/health"]
       interval: 10s

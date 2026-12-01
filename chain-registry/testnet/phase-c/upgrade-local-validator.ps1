@@ -18,11 +18,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $privateRoot 'node.env'))) { throw '
 if (-not (Test-Path -LiteralPath (Join-Path $dataDir 'p2p\identity.key'))) { throw 'P2P identity is missing.' }
 & docker rename creg-phase-c-v1 creg-phase-c-v1-r1
 if ($LASTEXITCODE -ne 0) { throw 'Could not preserve first-run container.' }
+# SBX-01: no host Docker socket in validators - creg-node refuses to start with one.
 & docker run -d --name creg-phase-c-v1 --restart unless-stopped --privileged `
     --env-file (Join-Path $privateRoot 'node.env') `
     -p 18080:8080 -p 9001:9000 `
     --mount "type=bind,source=$dataDir,target=/data" `
-    -v /var/run/docker.sock:/var/run/docker.sock $Image
+    $Image
 if ($LASTEXITCODE -ne 0) { throw 'Repaired laptop candidate did not start.' }
 $actual = (& docker inspect creg-phase-c-v1 --format '{{.Image}}')
 if ($actual -ne $ExpectedImageId) { throw 'Running laptop candidate image digest mismatch.' }

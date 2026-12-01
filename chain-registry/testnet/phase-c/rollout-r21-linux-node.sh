@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# HISTORICAL (SBX-01): superseded rollout script, kept for provenance only. It still
+# mounts the host Docker socket; current creg-node refuses to start with one. Do not use.
 # Replace one stopped Phase C R7 container with the pinned R21 image.
 # The chain database, node identity, scanner bundle, environment, and signer
 # journal remain in place; the prior container is preserved for rollback.

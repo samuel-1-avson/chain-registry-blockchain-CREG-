@@ -1,3 +1,5 @@
+# HISTORICAL (SBX-01): superseded rollout script, kept for provenance only. It still
+# mounts the host Docker socket; current creg-node refuses to start with one. Do not use.
 param([Parameter(Mandatory)][string]$GenesisHash)
 $ErrorActionPreference = 'Stop'
 $image = 'creg-node:phase-c-secure-r4'
