@@ -6,6 +6,9 @@
 // `creg evidence verify-equivocation <id|file>` — offline verification of
 // ADR-016 equivocation evidence against the signed chain spec and the
 // quorum-certified validator-set history (ADR-017 Increment 5a).
+//
+// `creg evidence slash-proposal <id|file>` — the same verification, then the
+// ADR-016 phase 1 Governance proposal payload (offline; never signs or sends).
 
 use crate::evidence_panel;
 use anyhow::{bail, ensure, Context, Result};
@@ -356,6 +359,10 @@ pub struct EquivocationVerifyReportV1 {
     pub evidence_id: String,
     pub evidence_version: u8,
     pub validator_id: String,
+    /// The accused's EVM (staking) address in the certified set at the
+    /// evidence height — the account a Governance slash proposal names.
+    #[serde(default)]
+    pub eth_address: String,
     pub phase: String,
     pub height: u64,
     pub require_hybrid: bool,
@@ -449,6 +456,7 @@ pub fn verify_equivocation_offline(
         evidence_id: evidence.evidence_id.clone(),
         evidence_version: evidence.version,
         validator_id: evidence.validator_id.clone(),
+        eth_address: validator.eth_address.trim().to_ascii_lowercase(),
         phase: evidence.phase.as_str().to_string(),
         height,
         require_hybrid: common::validator_signature::hybrid_signatures_required(activation, height),
@@ -493,11 +501,16 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
         .with_context(|| format!("decode the response from {url}"))
 }
 
-pub async fn run_verify_equivocation(args: VerifyEquivocationArgs<'_>) -> Result<()> {
-    let spec = load_signed_chain_spec(args.spec_path, args.spec_sig_path, args.spec_pubkey)?;
-    let node = evidence_node_url(args.node_url);
-
-    let target_path = Path::new(args.target);
+/// Load equivocation evidence (file or node by id) and the certified
+/// validator-set history (file or node). The history only has to be
+/// authentic, not trusted: the timeline re-verifies every certificate
+/// from the signed spec's genesis set.
+async fn load_evidence_and_history(
+    target: &str,
+    history_path: Option<&Path>,
+    node: &str,
+) -> Result<(EquivocationEvidence, Vec<AuthenticatedValidatorSetSnapshot>)> {
+    let target_path = Path::new(target);
     let evidence: EquivocationEvidence = if target_path.exists() {
         let raw = read_bounded_json_up_to(target_path, MAX_EVIDENCE_FILE_BYTES)?;
         serde_json::from_str(&raw).with_context(|| {
@@ -506,25 +519,22 @@ pub async fn run_verify_equivocation(args: VerifyEquivocationArgs<'_>) -> Result
                 target_path.display()
             )
         })?
-    } else if is_64_hex(args.target) {
-        let id = args
-            .target
+    } else if is_64_hex(target) {
+        let id = target
             .trim()
             .strip_prefix("sha256:")
-            .or_else(|| args.target.trim().strip_prefix("0x"))
-            .unwrap_or(args.target.trim())
+            .or_else(|| target.trim().strip_prefix("0x"))
+            .unwrap_or(target.trim())
             .to_ascii_lowercase();
         fetch_json(&format!("{node}/v1/public/evidence/equivocation/{id}")).await?
     } else {
         bail!(
             "target '{}' is neither an existing evidence file nor a 64-char hex evidence id",
-            evidence_panel::safe_text(args.target)
+            evidence_panel::safe_text(target)
         );
     };
 
-    // The history only has to be authentic, not trusted: the timeline
-    // re-verifies every certificate from the signed spec's genesis set.
-    let history: Vec<AuthenticatedValidatorSetSnapshot> = match args.history_path {
+    let history: Vec<AuthenticatedValidatorSetSnapshot> = match history_path {
         Some(path) => {
             let raw = read_bounded_json_up_to(path, MAX_HISTORY_FILE_BYTES)?;
             serde_json::from_str(&raw).with_context(|| {
@@ -536,6 +546,15 @@ pub async fn run_verify_equivocation(args: VerifyEquivocationArgs<'_>) -> Result
         }
         None => fetch_json(&format!("{node}/v1/public/validator-set-transitions")).await?,
     };
+
+    Ok((evidence, history))
+}
+
+pub async fn run_verify_equivocation(args: VerifyEquivocationArgs<'_>) -> Result<()> {
+    let spec = load_signed_chain_spec(args.spec_path, args.spec_sig_path, args.spec_pubkey)?;
+    let node = evidence_node_url(args.node_url);
+    let (evidence, history) =
+        load_evidence_and_history(args.target, args.history_path, &node).await?;
 
     let report = verify_equivocation_offline(&evidence, &spec, &history)?;
 
@@ -551,11 +570,274 @@ pub async fn run_verify_equivocation(args: VerifyEquivocationArgs<'_>) -> Result
             "  validator  {}",
             evidence_panel::safe_text(&report.validator_id)
         );
+        println!("  evm        {}", report.eth_address);
         println!(
             "  offense    {} at height {} (version {}, hybrid={})",
             report.phase, report.height, report.evidence_version, report.require_hybrid
         );
         println!("  reason     {}", report.slash_reason);
+        println!();
+    }
+
+    Ok(())
+}
+
+/// A Governance proposal payload for slashing one proven equivocation
+/// (ADR-016 phase 1). Built offline from a verified report: this tool
+/// never holds a key and never sends a transaction. A Governance signer
+/// reviews it and calls `Governance.submit(target, call_data,
+/// description)` with their own wallet tooling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashProposalV1 {
+    pub schema_version: u16,
+    pub evidence_id: String,
+    pub validator_id: String,
+    pub eth_address: String,
+    pub slash_reason: String,
+    /// `slashSeverity` or `slash` (exact amount, for an unbonding accused).
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_amount_wei: Option<String>,
+    /// `Governance` contract the signer submits to (signed spec).
+    pub governance: String,
+    /// `Governance.submit` target: the `Staking` contract (signed spec).
+    pub target: String,
+    /// Staking function the proposal calls.
+    pub function: String,
+    /// ABI-encoded call for `Governance.submit`'s `callData`, `0x` hex.
+    pub call_data: String,
+    pub description: String,
+    pub verification: EquivocationVerifyReportV1,
+}
+
+fn parse_evm_address(value: &str, what: &str) -> Result<[u8; 20]> {
+    let clean = value.trim().strip_prefix("0x").unwrap_or(value.trim());
+    ensure!(
+        clean.len() == 40 && clean.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{what} '{value}' is not a 20-byte hex EVM address"
+    );
+    let bytes = hex::decode(clean).with_context(|| format!("decode {what} address"))?;
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&bytes);
+    ensure!(out != [0u8; 20], "{what} must not be the zero address");
+    Ok(out)
+}
+
+/// Parse a non-negative decimal integer into a 32-byte big-endian word.
+fn parse_u256_decimal(value: &str) -> Result<[u8; 32]> {
+    let clean = value.trim();
+    ensure!(
+        !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit()),
+        "exact amount '{value}' is not a non-negative decimal integer"
+    );
+    let mut out = [0u8; 32];
+    for digit in clean.bytes() {
+        let mut carry = u32::from(digit - b'0');
+        for byte in out.iter_mut().rev() {
+            let next = u32::from(*byte) * 10 + carry;
+            *byte = (next & 0xff) as u8;
+            carry = next >> 8;
+        }
+        ensure!(carry == 0, "exact amount '{value}' exceeds uint256");
+    }
+    Ok(out)
+}
+
+fn abi_word_address(address: &[u8; 20]) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[12..].copy_from_slice(address);
+    word
+}
+
+fn abi_word_u64(value: u64) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[24..].copy_from_slice(&value.to_be_bytes());
+    word
+}
+
+/// ABI-encode `(address, uint, string)`: selector, two head words, the
+/// string offset (0x60), then length-prefixed padded string bytes.
+fn abi_encode_address_uint_string(
+    signature: &str,
+    address: &[u8; 20],
+    uint_word: [u8; 32],
+    reason: &str,
+) -> Vec<u8> {
+    use sha3::Digest;
+    let digest = sha3::Keccak256::digest(signature.as_bytes());
+    let mut out = Vec::with_capacity(4 + 32 * 4 + reason.len().div_ceil(32) * 32);
+    out.extend_from_slice(&digest[..4]);
+    out.extend_from_slice(&abi_word_address(address));
+    out.extend_from_slice(&uint_word);
+    out.extend_from_slice(&abi_word_u64(0x60));
+    out.extend_from_slice(&abi_word_u64(reason.len() as u64));
+    out.extend_from_slice(reason.as_bytes());
+    let padding = (32 - reason.len() % 32) % 32;
+    out.extend(std::iter::repeat_n(0u8, padding));
+    out
+}
+
+fn severity_word(value: &str) -> Result<(u8, &'static str)> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "low" => Ok((0, "Low")),
+        "medium" => Ok((1, "Medium")),
+        "critical" => Ok((2, "Critical")),
+        other => bail!("unknown severity '{other}' (expected low, medium or critical)"),
+    }
+}
+
+/// Build the Phase 1 proposal payload from a verified report. Contract
+/// addresses come from the signed spec unless overridden for a
+/// redeployment rehearsal. Exactly one of `severity` (the
+/// `slashSeverity` path, for an Active accused) or `exact_amount_wei`
+/// (the `slash` path, required for an unbonding accused because
+/// `slashSeverity` percentages use publisher stake off the Active path)
+/// is used; `exact_amount_wei` wins when present.
+pub fn build_slash_proposal(
+    report: &EquivocationVerifyReportV1,
+    spec: &ChainSpec,
+    staking_override: Option<&str>,
+    governance_override: Option<&str>,
+    severity: &str,
+    exact_amount_wei: Option<&str>,
+) -> Result<SlashProposalV1> {
+    ensure!(
+        report.ok,
+        "refusing to build a proposal from a failed report"
+    );
+    let accused = parse_evm_address(&report.eth_address, "accused validator EVM address")?;
+
+    let spec_contract = |name: &str| -> Result<String> {
+        spec.contracts
+            .get(name)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .with_context(|| format!("signed chain spec has no '{name}' contract address"))
+    };
+    let target = staking_override
+        .map(|value| value.trim().to_ascii_lowercase())
+        .map(Ok)
+        .unwrap_or_else(|| spec_contract("staking"))?;
+    let governance = governance_override
+        .map(|value| value.trim().to_ascii_lowercase())
+        .map(Ok)
+        .unwrap_or_else(|| spec_contract("governance"))?;
+    parse_evm_address(&target, "staking contract address")?;
+    parse_evm_address(&governance, "governance contract address")?;
+
+    let (mode, severity_name, amount, function, call_data) = match exact_amount_wei {
+        Some(amount) => {
+            let word = parse_u256_decimal(amount)?;
+            ensure!(word != [0u8; 32], "exact amount must be greater than zero");
+            let function = "slash(address,uint256,string)";
+            let encoded =
+                abi_encode_address_uint_string(function, &accused, word, &report.slash_reason);
+            (
+                "slash",
+                None,
+                Some(amount.trim().to_string()),
+                function,
+                encoded,
+            )
+        }
+        None => {
+            let (value, name) = severity_word(severity)?;
+            let function = "slashSeverity(address,uint8,string)";
+            let encoded = abi_encode_address_uint_string(
+                function,
+                &accused,
+                abi_word_u64(u64::from(value)),
+                &report.slash_reason,
+            );
+            (
+                "slashSeverity",
+                Some(name.to_string()),
+                None,
+                function,
+                encoded,
+            )
+        }
+    };
+
+    let description = format!(
+        "ADR-016 equivocation slash ({mode}): {} evidence {} ({} h{}, v{}) reason {}",
+        report.validator_id,
+        report.evidence_id,
+        report.phase,
+        report.height,
+        report.evidence_version,
+        report.slash_reason
+    );
+
+    Ok(SlashProposalV1 {
+        schema_version: 1,
+        evidence_id: report.evidence_id.clone(),
+        validator_id: report.validator_id.clone(),
+        eth_address: format!("0x{}", hex::encode(accused)),
+        slash_reason: report.slash_reason.clone(),
+        mode: mode.to_string(),
+        severity: severity_name,
+        exact_amount_wei: amount,
+        governance,
+        target,
+        function: function.to_string(),
+        call_data: format!("0x{}", hex::encode(call_data)),
+        description,
+        verification: report.clone(),
+    })
+}
+
+pub struct SlashProposalArgs<'a> {
+    pub target: &'a str,
+    pub spec_path: Option<&'a Path>,
+    pub spec_sig_path: Option<&'a Path>,
+    pub spec_pubkey: Option<&'a str>,
+    pub history_path: Option<&'a Path>,
+    pub node_url: Option<&'a str>,
+    pub staking: Option<&'a str>,
+    pub governance: Option<&'a str>,
+    pub severity: &'a str,
+    pub exact_amount_wei: Option<&'a str>,
+    pub json: bool,
+}
+
+pub async fn run_slash_proposal(args: SlashProposalArgs<'_>) -> Result<()> {
+    let spec = load_signed_chain_spec(args.spec_path, args.spec_sig_path, args.spec_pubkey)?;
+    let node = evidence_node_url(args.node_url);
+    let (evidence, history) =
+        load_evidence_and_history(args.target, args.history_path, &node).await?;
+    let report = verify_equivocation_offline(&evidence, &spec, &history)?;
+    let proposal = build_slash_proposal(
+        &report,
+        &spec,
+        args.staking,
+        args.governance,
+        args.severity,
+        args.exact_amount_wei,
+    )?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&proposal)?);
+    } else {
+        println!(
+            "\n  {} Slash proposal built offline (nothing signed, nothing sent)",
+            "✓".green().bold()
+        );
+        println!("  evidence    {}", proposal.evidence_id);
+        println!(
+            "  validator   {} ({})",
+            evidence_panel::safe_text(&proposal.validator_id),
+            proposal.eth_address
+        );
+        println!("  governance  {}", proposal.governance);
+        println!("  target      {}", proposal.target);
+        println!("  function    {}", proposal.function);
+        println!("  call_data   {}", proposal.call_data);
+        println!("  description {}", proposal.description);
+        println!(
+            "  next        a Governance signer reviews and calls submit(target, call_data, description)"
+        );
         println!();
     }
 
@@ -809,6 +1091,7 @@ mod tests {
         assert_eq!(report.evidence_version, 1);
         assert!(!report.require_hybrid);
         assert_eq!(report.slash_reason, classical.slash_reason());
+        assert_eq!(report.eth_address, format!("0x{}", "01".repeat(20)));
 
         let hybrid_key = SigningKey::hybrid_from_seeds(&[2u8; 32], &[3u8; 32]);
         let hybrid_spec = build_spec_with_validator("val-h", &hybrid_key, Some(10));
@@ -887,5 +1170,111 @@ mod tests {
         assert!(wire_len > MAX_TRIGGER_WITNESS_WIRE_BYTES);
         let err = verify_witness_offline(&witness, &spec, &[], 1).unwrap_err();
         assert!(format!("{err:#}").contains("wire"));
+    }
+
+    fn word(data: &[u8], index: usize) -> &[u8] {
+        &data[4 + index * 32..4 + (index + 1) * 32]
+    }
+
+    fn spec_with_contracts() -> (ChainSpec, EquivocationVerifyReportV1) {
+        let key = SigningKey::from_ed25519_seed(&[1u8; 32]);
+        let mut spec = build_spec_with_validator("val-1", &key, None);
+        spec.contracts.insert(
+            "staking".into(),
+            "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        );
+        spec.contracts.insert(
+            "governance".into(),
+            "0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+        );
+        spec.genesis_hash = spec.compute_genesis_hash().unwrap();
+        let evidence = double_vote(&key, "val-1", 5);
+        let report = verify_equivocation_offline(&evidence, &spec, &[]).unwrap();
+        (spec, report)
+    }
+
+    #[test]
+    fn slash_proposal_encodes_slash_severity_for_governance_submit() {
+        let (spec, report) = spec_with_contracts();
+        let proposal = build_slash_proposal(&report, &spec, None, None, "critical", None).unwrap();
+
+        assert_eq!(proposal.mode, "slashSeverity");
+        assert_eq!(proposal.severity.as_deref(), Some("Critical"));
+        assert_eq!(proposal.target, format!("0x{}", "aa".repeat(20)));
+        assert_eq!(proposal.governance, format!("0x{}", "bb".repeat(20)));
+        assert_eq!(proposal.eth_address, format!("0x{}", "01".repeat(20)));
+        assert!(proposal.description.contains(&report.evidence_id));
+        assert!(proposal.description.contains(&report.slash_reason));
+
+        let data = hex::decode(proposal.call_data.strip_prefix("0x").unwrap()).unwrap();
+        use sha3::Digest;
+        let selector = sha3::Keccak256::digest(b"slashSeverity(address,uint8,string)");
+        assert_eq!(&data[..4], &selector[..4], "function selector");
+        assert_eq!(word(&data, 0)[12..], [0x01u8; 20], "accused address word");
+        assert_eq!(word(&data, 1)[31], 2, "Severity::Critical word");
+        assert_eq!(word(&data, 2)[31], 0x60, "string offset word");
+        let reason = report.slash_reason.as_bytes();
+        assert_eq!(word(&data, 3)[24..], (reason.len() as u64).to_be_bytes());
+        assert_eq!(&data[4 + 4 * 32..4 + 4 * 32 + reason.len()], reason);
+        assert_eq!(
+            data.len(),
+            4 + 4 * 32 + reason.len().div_ceil(32) * 32,
+            "tail is padded to a 32-byte boundary"
+        );
+    }
+
+    #[test]
+    fn slash_proposal_exact_amount_uses_slash_for_unbonding_accused() {
+        let (spec, report) = spec_with_contracts();
+        let amount = "30000000000000000000"; // 30 * 10^18 wei
+        let proposal =
+            build_slash_proposal(&report, &spec, None, None, "critical", Some(amount)).unwrap();
+
+        assert_eq!(proposal.mode, "slash");
+        assert_eq!(proposal.severity, None);
+        assert_eq!(proposal.exact_amount_wei.as_deref(), Some(amount));
+
+        let data = hex::decode(proposal.call_data.strip_prefix("0x").unwrap()).unwrap();
+        use sha3::Digest;
+        let selector = sha3::Keccak256::digest(b"slash(address,uint256,string)");
+        assert_eq!(&data[..4], &selector[..4], "function selector");
+        let mut expected = [0u8; 32];
+        expected[16..].copy_from_slice(&(30u128 * 10u128.pow(18)).to_be_bytes());
+        assert_eq!(word(&data, 1), expected, "uint256 amount word");
+
+        assert!(build_slash_proposal(&report, &spec, None, None, "critical", Some("0")).is_err());
+        assert!(build_slash_proposal(&report, &spec, None, None, "bogus", None).is_err());
+    }
+
+    #[test]
+    fn slash_proposal_refuses_missing_contracts_and_bad_addresses() {
+        let key = SigningKey::from_ed25519_seed(&[1u8; 32]);
+        let spec = build_spec_with_validator("val-1", &key, None); // no contracts
+        let evidence = double_vote(&key, "val-1", 5);
+        let report = verify_equivocation_offline(&evidence, &spec, &[]).unwrap();
+        let err = build_slash_proposal(&report, &spec, None, None, "critical", None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("staking"),
+            "unexpected: {err:#}"
+        );
+
+        let (spec, mut report) = spec_with_contracts();
+        report.eth_address = "0x0000000000000000000000000000000000000000".into();
+        assert!(build_slash_proposal(&report, &spec, None, None, "critical", None).is_err());
+        report.eth_address = "not-an-address".into();
+        assert!(build_slash_proposal(&report, &spec, None, None, "critical", None).is_err());
+    }
+
+    #[test]
+    fn parse_u256_decimal_bounds() {
+        assert_eq!(parse_u256_decimal("0").unwrap(), [0u8; 32]);
+        assert_eq!(parse_u256_decimal(" 42 ").unwrap()[31], 42);
+        assert!(parse_u256_decimal("").is_err());
+        assert!(parse_u256_decimal("-1").is_err());
+        assert!(parse_u256_decimal("1.5").is_err());
+        assert!(
+            parse_u256_decimal(&"9".repeat(79)).is_err(),
+            "above uint256"
+        );
     }
 }

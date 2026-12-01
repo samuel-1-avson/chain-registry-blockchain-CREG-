@@ -343,7 +343,7 @@ pub struct NodeState {
     /// In-memory cache of publisher staked balances: Address -> (staked_balance, cached_at).
     pub publisher_stake_cache: HashMap<Address, (U256, Instant)>,
     /// Detection-only watch for validators signing conflicting PBFT votes
-    /// (ADR-016). Disabled unless `CREG_EQUIVOCATION_DETECTION` is set.
+    /// (ADR-016). Opt-in: disabled unless `CREG_EQUIVOCATION_DETECTION=true`.
     pub equivocation: crate::equivocation_monitor::EquivocationMonitor,
 }
 
