@@ -16,6 +16,10 @@
 //! host-only file, setup failures become `SB-ENGINE-FAILED`, a startup
 //! self-test (`nsjail_self_test`) gates the reported engine status, and package
 //! output is captured with hard bounds.
+//!
+//! Once the jail ran, nsjail's file mount targets stayed in the rootfs and every
+//! later digest check failed; the check now tolerates exactly those empty files
+//! (`NSJAIL_FILE_MOUNT_TARGETS`) and the self-test re-verifies after its run.
 
 use super::canary::CanaryProfile;
 use super::schema::{
@@ -100,9 +104,83 @@ pub fn normalize_sandbox_ecosystem(ecosystem: &str) -> Result<&'static str> {
     }
 }
 
+/// Bind-mount targets that nsjail creates inside the chroot directory when they
+/// are missing: the file mounts in `nsjail-seccomp.cfg` and the package bind
+/// ([`GUEST_PKG_PATH`]). nsjail creates each one as an empty regular file and
+/// mounts over it. The rootfs directory sits in the container's writable layer,
+/// so the files stay after the first jail run, and the pinned digests were
+/// computed without them. Found 2026-12-01 (`docker diff` after the first
+/// validator restart): without this, the first run (the startup self-test)
+/// made every later run fail its digest check.
+pub const NSJAIL_FILE_MOUNT_TARGETS: &[&str] = &["dev/null", "dev/urandom", "pkg/package.tar.gz"];
+
+/// One hashed entry of a rootfs tree, in `CREG-ROOTFS-TREE-V1` line form.
+struct RootfsTreeEntry {
+    rel: String,
+    line: String,
+    regular: bool,
+    empty_file: bool,
+}
+
+fn rootfs_tree_digest<'a>(entries: impl Iterator<Item = &'a RootfsTreeEntry>) -> (String, usize) {
+    let mut tree_hasher = Sha256::new();
+    tree_hasher.update(b"CREG-ROOTFS-TREE-V1\n");
+    let mut regular_files = 0usize;
+    for entry in entries {
+        if entry.regular {
+            regular_files += 1;
+        }
+        tree_hasher.update(entry.line.as_bytes());
+    }
+    (hex::encode(tree_hasher.finalize()), regular_files)
+}
+
 /// Deterministic SHA-256 over a rootfs directory tree without following
 /// symlinks (immune to symlink escape loops and cross-host inode differences).
 pub fn compute_directory_tree_sha256(dir: &Path) -> Result<(String, usize)> {
+    let entries = rootfs_tree_entries(dir)?;
+    Ok(rootfs_tree_digest(entries.iter()))
+}
+
+/// Whether `dir` matches `pinned`, where each of [`NSJAIL_FILE_MOUNT_TARGETS`]
+/// may be present as an empty regular file or absent. Everything else must
+/// match exactly, including those paths if they hold any content. Also returns
+/// the exact digest and regular-file count, for error messages.
+fn rootfs_matches_pin(dir: &Path, pinned: &RootfsDigestEntry) -> Result<(bool, String, usize)> {
+    let entries = rootfs_tree_entries(dir)?;
+    let (exact_sha, exact_count) = rootfs_tree_digest(entries.iter());
+    if exact_sha == pinned.sha256 && exact_count == pinned.file_count {
+        return Ok((true, exact_sha, exact_count));
+    }
+    let optional: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.empty_file && NSJAIL_FILE_MOUNT_TARGETS.contains(&e.rel.as_str()))
+        .map(|(i, _)| i)
+        .collect();
+    // Each target may be pinned or created by nsjail: at most 2^3 combinations.
+    for mask in 1u32..(1u32 << optional.len()) {
+        let skip: HashSet<usize> = optional
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| mask & (1 << bit) != 0)
+            .map(|(_, &i)| i)
+            .collect();
+        let (sha, count) = rootfs_tree_digest(
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !skip.contains(i))
+                .map(|(_, e)| e),
+        );
+        if sha == pinned.sha256 && count == pinned.file_count {
+            return Ok((true, exact_sha, exact_count));
+        }
+    }
+    Ok((false, exact_sha, exact_count))
+}
+
+fn rootfs_tree_entries(dir: &Path) -> Result<Vec<RootfsTreeEntry>> {
     if !dir.is_dir() {
         anyhow::bail!("rootfs path '{}' is not a directory", dir.display());
     }
@@ -134,19 +212,27 @@ pub fn compute_directory_tree_sha256(dir: &Path) -> Result<(String, usize)> {
 
     rel_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut tree_hasher = Sha256::new();
-    tree_hasher.update(b"CREG-ROOTFS-TREE-V1\n");
-    let mut regular_files = 0usize;
-
+    let mut entries = Vec::with_capacity(rel_entries.len());
     for (rel, full_path, ft) in rel_entries {
         if ft.is_symlink() {
             let target = std::fs::read_link(&full_path)?;
             let target_str = target.to_string_lossy().replace('\\', "/");
-            tree_hasher.update(format!("l {} {}\n", rel, target_str).as_bytes());
+            let line = format!("l {} {}\n", rel, target_str);
+            entries.push(RootfsTreeEntry {
+                rel,
+                line,
+                regular: false,
+                empty_file: false,
+            });
         } else if ft.is_dir() {
-            tree_hasher.update(format!("d {}\n", rel).as_bytes());
+            let line = format!("d {}\n", rel);
+            entries.push(RootfsTreeEntry {
+                rel,
+                line,
+                regular: false,
+                empty_file: false,
+            });
         } else if ft.is_file() {
-            regular_files += 1;
             let mut f = std::fs::File::open(&full_path)?;
             let mut file_hasher = Sha256::new();
             let mut buf = [0u8; 16 * 1024];
@@ -160,11 +246,16 @@ pub fn compute_directory_tree_sha256(dir: &Path) -> Result<(String, usize)> {
                 file_hasher.update(&buf[..n]);
             }
             let digest = hex::encode(file_hasher.finalize());
-            tree_hasher.update(format!("f {} {} {}\n", rel, size, digest).as_bytes());
+            let line = format!("f {} {} {}\n", rel, size, digest);
+            entries.push(RootfsTreeEntry {
+                rel,
+                line,
+                regular: true,
+                empty_file: size == 0,
+            });
         }
     }
-
-    Ok((hex::encode(tree_hasher.finalize()), regular_files))
+    Ok(entries)
 }
 
 /// Strictly resolve and verify an ecosystem rootfs directory against
@@ -205,15 +296,15 @@ pub fn resolve_rootfs_strict(rootfs_base: &Path, ecosystem: &str) -> Result<Veri
     })?;
 
     let eco_dir = rootfs_base.join(eco);
-    let (actual_sha256, actual_files) =
-        compute_directory_tree_sha256(&eco_dir).with_context(|| {
+    let (matches, actual_sha256, actual_files) = rootfs_matches_pin(&eco_dir, pinned)
+        .with_context(|| {
             format!(
                 "KB-ROOTFS-DIGEST-MISMATCH: ecosystem rootfs '{}' invalid or missing",
                 eco_dir.display()
             )
         })?;
 
-    if actual_sha256 != pinned.sha256 || actual_files != pinned.file_count {
+    if !matches {
         anyhow::bail!(
             "KB-ROOTFS-DIGEST-MISMATCH: rootfs '{}' digest/count mismatch (expected {} / {}, got {} / {})",
             eco_dir.display(),
@@ -224,11 +315,13 @@ pub fn resolve_rootfs_strict(rootfs_base: &Path, ecosystem: &str) -> Result<Veri
         );
     }
 
+    // The pinned identity, not the on-disk one: identical on every validator
+    // whether or not nsjail's mount targets exist yet.
     Ok(VerifiedRootfs {
         ecosystem: eco.to_string(),
         rootfs_dir: eco_dir,
-        sha256: actual_sha256,
-        file_count: actual_files,
+        sha256: pinned.sha256.clone(),
+        file_count: pinned.file_count,
     })
 }
 
@@ -949,6 +1042,11 @@ pub async fn nsjail_self_test(
             run.exit_code
         ));
     }
+    // Every run re-verifies the rootfs first, so a run that leaves it
+    // unverifiable breaks all later runs. Check that here, where it shows in
+    // health, instead of on the next package (found 2026-12-01).
+    resolve_rootfs_strict(base, &ecosystem)
+        .map_err(|e| format!("rootfs fails verification after a jail run: {e:#}"))?;
     Ok(())
 }
 
@@ -1068,6 +1166,146 @@ mod tests {
             assert!(
                 cfg.contains(killed),
                 "`{killed}` must stay on the KILL list"
+            );
+        }
+    }
+
+    /// A pristine npm-like rootfs: the directories every rootfs Dockerfile
+    /// creates, no `dev/null`, `dev/urandom` or `pkg/package.tar.gz`.
+    fn pristine_rootfs(base: &Path) {
+        let eco = base.join("npm");
+        for d in ["bin", "dev", "pkg", "home/sandbox", "tmp", "proc"] {
+            std::fs::create_dir_all(eco.join(d)).unwrap();
+        }
+        std::fs::write(eco.join("bin/sh"), b"#!/bin/busybox").unwrap();
+        std::fs::write(eco.join("etc-hostname"), b"").unwrap();
+    }
+
+    /// What one nsjail run leaves in the chroot directory (measured with
+    /// `docker diff` on v1 and v2, 2026-12-01).
+    fn leave_mount_targets(base: &Path) {
+        for target in NSJAIL_FILE_MOUNT_TARGETS {
+            std::fs::write(base.join("npm").join(target), b"").unwrap();
+        }
+    }
+
+    /// Regression: the startup self-test (the first jail run) left nsjail's
+    /// mount targets in the rootfs, so every later run and the next start's
+    /// self-test failed with KB-ROOTFS-DIGEST-MISMATCH and packages were
+    /// dropped without a vote.
+    #[test]
+    fn rootfs_still_verifies_after_jail_runs_leave_mount_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        pristine_rootfs(base);
+        let pinned = write_rootfs_digest_manifest(base, &["npm"])
+            .unwrap()
+            .ecosystems["npm"]
+            .clone();
+
+        let first = resolve_rootfs_strict(base, "npm").expect("pristine rootfs verifies");
+        leave_mount_targets(base); // first run
+        let second = resolve_rootfs_strict(base, "npm").expect("second run must still verify");
+        leave_mount_targets(base); // second run (files already there)
+        let third = resolve_rootfs_strict(base, "npm").expect("third run must still verify");
+
+        for verified in [&first, &second, &third] {
+            assert_eq!(
+                verified.sha256, pinned.sha256,
+                "reported identity is the pinned one"
+            );
+            assert_eq!(verified.file_count, pinned.file_count);
+        }
+    }
+
+    #[test]
+    fn rootfs_mount_target_tolerance_stays_narrow() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        pristine_rootfs(base);
+        write_rootfs_digest_manifest(base, &["npm"]).unwrap();
+        leave_mount_targets(base);
+        let eco = base.join("npm");
+
+        // Content written into a mount target is tampering, not a mount point.
+        std::fs::write(eco.join("dev/null"), b"payload").unwrap();
+        let err = resolve_rootfs_strict(base, "npm").unwrap_err().to_string();
+        assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
+        std::fs::write(eco.join("dev/null"), b"").unwrap();
+        resolve_rootfs_strict(base, "npm").unwrap();
+
+        // An empty file anywhere else is still an unexpected change.
+        std::fs::write(eco.join("pkg/other.tar.gz"), b"").unwrap();
+        let err = resolve_rootfs_strict(base, "npm").unwrap_err().to_string();
+        assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
+        std::fs::remove_file(eco.join("pkg/other.tar.gz")).unwrap();
+
+        // A changed binary still fails.
+        std::fs::write(eco.join("bin/sh"), b"#!/bin/evil").unwrap();
+        let err = resolve_rootfs_strict(base, "npm").unwrap_err().to_string();
+        assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
+    }
+
+    /// A rootfs built with some mount targets already present (pinned as empty
+    /// files) still verifies once nsjail adds the others.
+    #[test]
+    fn rootfs_pinned_with_a_mount_target_accepts_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        pristine_rootfs(base);
+        std::fs::write(base.join("npm/dev/null"), b"").unwrap();
+        let pinned = write_rootfs_digest_manifest(base, &["npm"])
+            .unwrap()
+            .ecosystems["npm"]
+            .clone();
+        leave_mount_targets(base);
+        let verified = resolve_rootfs_strict(base, "npm").unwrap();
+        assert_eq!(verified.sha256, pinned.sha256);
+        // A pinned target that disappears is a real change.
+        std::fs::remove_file(base.join("npm/dev/null")).unwrap();
+        assert!(resolve_rootfs_strict(base, "npm").is_err());
+    }
+
+    /// Every bind mount in the shipped config, and the package bind, must be in
+    /// the tolerated list, or the first run that creates it breaks later runs.
+    #[test]
+    fn mount_target_list_covers_config_binds_and_package_bind() {
+        assert!(NSJAIL_FILE_MOUNT_TARGETS.contains(&GUEST_PKG_PATH.trim_start_matches('/')));
+        let cfg = shipped_policy();
+        let mut binds = Vec::new();
+        let (mut dst, mut is_bind) = (None::<String>, false);
+        for line in cfg.lines().map(str::trim) {
+            if line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with("mount {") || line == "mount{" {
+                dst = None;
+                is_bind = false;
+            } else if let Some(v) = line.strip_prefix("dst:") {
+                dst = Some(
+                    v.trim()
+                        .trim_matches('"')
+                        .trim_start_matches('/')
+                        .to_string(),
+                );
+            } else if line == "is_bind: true" {
+                is_bind = true;
+            } else if line == "}" {
+                if let (Some(d), true) = (dst.take(), is_bind) {
+                    binds.push(d);
+                }
+                is_bind = false;
+            }
+        }
+        assert!(
+            !binds.is_empty(),
+            "no bind mounts parsed from the shipped config"
+        );
+        for bind in &binds {
+            assert!(
+                NSJAIL_FILE_MOUNT_TARGETS.contains(&bind.as_str()),
+                "bind mount target `{bind}` is not in NSJAIL_FILE_MOUNT_TARGETS; nsjail creates it \
+                 in the rootfs on the first run and later digest checks would fail"
             );
         }
     }
