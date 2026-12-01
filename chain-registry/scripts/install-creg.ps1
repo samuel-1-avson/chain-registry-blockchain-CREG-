@@ -7,13 +7,13 @@
 #   irm https://spec.testnet.cregnet.dev/install.ps1 | iex
 #
 # Options:
-#   .\scripts\install-creg.ps1 -Version v0.4.9-testnet
+#   .\scripts\install-creg.ps1 -Version v0.4.11-testnet
 #   .\scripts\install-creg.ps1 -BuildFromSource
 #   .\scripts\install-creg.ps1 -InstallDir "C:\Custom\Path"
 # ==============================================================================
 
 param(
-    [string]$Version = "v0.4.9-testnet",
+    [string]$Version = "v0.4.11-testnet",
     [switch]$BuildFromSource,
     [string]$InstallDir = "$env:USERPROFILE\.creg\bin",
     [string]$ConfigDir = "$env:USERPROFILE\.creg",
@@ -83,9 +83,12 @@ if ($BuildFromSource) {
         $env:CREG_SPEC_SIGNING_PUBKEY = "3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01"
     }
     $env:CREG_RELEASE_VERSION = $Version
-    cargo build --locked --release --package chain-registry-cli --bin creg --features common/phase-c-canonical-transactions
+    cargo build --locked --release --package chain-registry-cli --bins --features common/phase-c-canonical-transactions
     if ($LASTEXITCODE -ne 0) { throw 'CLI compilation failed; installation was not changed.' }
     Copy-Item "target\release\creg.exe" (Join-Path $InstallDir "creg.exe") -Force
+    foreach ($shim in 'npm','pip','cargo-shim','gem','mvn') {
+        Copy-Item "target\release\$shim.exe" (Join-Path $InstallDir "$shim.exe") -Force
+    }
     Write-Host "Installed to $InstallDir" -ForegroundColor Green
     exit 0
 }
@@ -186,6 +189,10 @@ $installedCli = Join-Path $InstallDir 'creg.exe'
 $installedSpec = Join-Path $ConfigDir 'chain-spec.sepolia.json'
 $installedSignature = Join-Path $ConfigDir 'chain-spec.sepolia.json.sig'
 Copy-Item -LiteralPath $stagedCli -Destination $installedCli -Force
+foreach ($shim in 'npm','pip','cargo-shim','gem','mvn') {
+    $stagedShim = Join-Path $stageDir "$shim.exe"
+    if (Test-Path $stagedShim) { Copy-Item -LiteralPath $stagedShim -Destination (Join-Path $InstallDir "$shim.exe") -Force }
+}
 Copy-Item -LiteralPath $stagedSpec -Destination $installedSpec -Force
 Copy-Item -LiteralPath $stagedSignature -Destination $installedSignature -Force
 $installedTestnetDir = Join-Path $InstallDir 'testnet'

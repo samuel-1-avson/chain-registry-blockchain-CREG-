@@ -43,9 +43,11 @@ build_into() {
   # path-dependent noise.
   rm -rf "$target_dir"
   CARGO_TARGET_DIR="$target_dir" cargo build --locked --release \
-    --package chain-registry-cli --bin creg \
+    --package chain-registry-cli --bins \
     --features common/phase-c-canonical-transactions
-  install -m 0755 "$target_dir/release/creg" "$ART/creg-${label}"
+  for bin in creg npm pip cargo-shim gem mvn; do
+    install -m 0755 "$target_dir/release/$bin" "$ART/$bin-${label}"
+  done
 }
 
 echo "release-assurance: build A (SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH})"
@@ -54,13 +56,15 @@ build_into a "$TARGET_DIR"
 echo "release-assurance: build B"
 build_into b "$TARGET_DIR"
 
-if ! cmp -s "$ART/creg-a" "$ART/creg-b"; then
-  echo "release-assurance: creg binaries differ between builds" >&2
-  exit 1
-fi
+for bin in creg npm pip cargo-shim gem mvn; do
+  if ! cmp -s "$ART/$bin-a" "$ART/$bin-b"; then
+    echo "release-assurance: $bin binaries differ between builds" >&2
+    exit 1
+  fi
+done
 {
   echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
-  sha256sum "$ART/creg-a"
+  sha256sum "$ART/creg-a" "$ART/npm-a" "$ART/pip-a" "$ART/cargo-shim-a" "$ART/gem-a" "$ART/mvn-a"
 } > "$ART/sha256sum.txt"
 
 echo "release-assurance: OK — reproducible release binaries verified"

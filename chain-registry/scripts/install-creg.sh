@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-DEFAULT_VERSION="v0.4.9-testnet"
+DEFAULT_VERSION="v0.4.11-testnet"
 SPEC_HOST="${CREG_SPEC_HOST:-https://spec.testnet.cregnet.dev}"
 [[ "$SPEC_HOST" == https://* ]] || { echo 'CREG_SPEC_HOST must use HTTPS' >&2; exit 1; }
 GITHUB_REPO="${CREG_GITHUB_REPO:-samuel-1-avson/chain-registry-blockchain-CREG-}"
@@ -83,7 +83,7 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       echo "CREG Installer Usage:"
       echo "  curl -fsSL https://spec.testnet.cregnet.dev/install.sh | bash"
-      echo "  curl -fsSL https://spec.testnet.cregnet.dev/install.sh | bash -s -- --version v0.4.9-testnet"
+      echo "  curl -fsSL https://spec.testnet.cregnet.dev/install.sh | bash -s -- --version v0.4.11-testnet"
       echo "  curl -fsSL https://spec.testnet.cregnet.dev/install.sh | bash -s -- --docker"
       echo "  ./scripts/install-creg.sh --build"
       exit 0
@@ -129,8 +129,9 @@ if [[ "$BUILD" -eq 1 ]]; then
   cd "$REPO_ROOT"
   export CREG_SPEC_SIGNING_PUBKEY="${CREG_SPEC_SIGNING_PUBKEY:-3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01}"
   export CREG_RELEASE_VERSION="$VERSION"
-  cargo build --locked --release --package chain-registry-cli --bin creg --features common/phase-c-canonical-transactions
+  cargo build --locked --release --package chain-registry-cli --bins --features common/phase-c-canonical-transactions
   install -m 755 target/release/creg "$INSTALL_DIR/"
+  for shim in npm pip cargo-shim gem mvn; do install -m 755 "target/release/$shim" "$INSTALL_DIR/$shim"; done
   echo -e "${GREEN}✓ Successfully built and installed to $INSTALL_DIR${NC}"
   exit 0
 fi
@@ -292,6 +293,9 @@ curl -fsSL "${SPEC_HOST}/phase-c/r7/chain-spec.json.sig" -o "$TMP/chain-spec.sep
   --signature "$TMP/chain-spec.sepolia.json.sig" --require-signature \
   --pubkey 3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01
 install -m 755 "$TMP/bin/creg" "$INSTALL_DIR/creg"
+for shim in npm pip cargo-shim gem mvn; do
+  [[ -f "$TMP/bin/$shim" ]] && install -m 755 "$TMP/bin/$shim" "$INSTALL_DIR/$shim"
+done
 install -m 644 "$TMP/chain-spec.sepolia.json" "$CONFIG_DIR/chain-spec.sepolia.json"
 install -m 644 "$TMP/chain-spec.sepolia.json.sig" "$CONFIG_DIR/chain-spec.sepolia.json.sig"
 mkdir -p "$INSTALL_DIR/testnet"

@@ -339,8 +339,8 @@ async fn install_update(candidate: &ReleaseCandidate) -> Result<()> {
     let staging = unique_staging_dir(&current_exe)?;
     fs::create_dir_all(&staging)?;
     let result = (|| -> Result<()> {
-        let staged_binary = extract_binary(&candidate.asset_name, &bytes, &staging)?;
-        install_staged_binary(&current_exe, &staged_binary)?;
+        let staged = extract_binaries(&candidate.asset_name, &bytes, &staging)?;
+        install_staged_binaries(&current_exe, &staging, &staged)?;
         #[cfg(not(windows))]
         fs::remove_dir_all(&staging).context("could not remove update staging directory")?;
         Ok(())
@@ -366,9 +366,38 @@ fn unique_staging_dir(current_exe: &Path) -> Result<PathBuf> {
     Ok(parent.join(name))
 }
 
-fn extract_binary(asset_name: &str, bytes: &[u8], staging: &Path) -> Result<PathBuf> {
-    let target_name = if cfg!(windows) { "creg.exe" } else { "creg" };
-    let destination = staging.join(target_name);
+/// Binaries a release archive carries next to `creg` itself: the
+/// PATH shim binaries. Updates must refresh them together with the
+/// CLI or shims silently keep gating with an older build.
+const COMPANION_BINARIES: [&str; 5] = ["npm", "pip", "cargo-shim", "gem", "mvn"];
+
+fn binary_file_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Extract `creg` and any companion shim binaries present in the
+/// archive into `staging`. Returns the staged file names (creg
+/// first); older archives containing only `creg` still work.
+fn extract_binaries(asset_name: &str, bytes: &[u8], staging: &Path) -> Result<Vec<String>> {
+    let wanted: Vec<String> = std::iter::once("creg")
+        .chain(COMPANION_BINARIES)
+        .map(binary_file_name)
+        .collect();
+    let mut extracted: Vec<String> = Vec::new();
+    let mut extract_one = |name: &str, read: &mut dyn FnMut(&Path) -> Result<()>| -> Result<()> {
+        if wanted.iter().any(|w| w == name) && !extracted.iter().any(|e: &String| e == name) {
+            let destination = staging.join(name);
+            read(&destination)?;
+            set_executable(&destination)?;
+            extracted.push(name.to_string());
+        }
+        Ok(())
+    };
+
     if asset_name.ends_with(".zip") {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
             .context("update archive is not a valid ZIP")?;
@@ -382,18 +411,17 @@ fn extract_binary(asset_name: &str, bytes: &[u8], staging: &Path) -> Result<Path
             let Some(name) = Path::new(entry_name.as_ref())
                 .file_name()
                 .and_then(|n| n.to_str())
+                .map(str::to_string)
             else {
                 continue;
             };
-            if name == target_name {
-                let mut output = File::create(&destination)?;
+            extract_one(&name, &mut |destination| {
+                let mut output = File::create(destination)?;
                 io::copy(&mut entry, &mut output)?;
                 output.flush()?;
-                set_executable(&destination)?;
-                return Ok(destination);
-            }
+                Ok(())
+            })?;
         }
-        bail!("update ZIP does not contain {target_name}")
     } else if asset_name.ends_with(".tar.gz") || asset_name.ends_with(".tgz") {
         let decoder = flate2::read::GzDecoder::new(Cursor::new(bytes));
         let mut archive = tar::Archive::new(decoder);
@@ -407,22 +435,31 @@ fn extract_binary(asset_name: &str, bytes: &[u8], staging: &Path) -> Result<Path
             else {
                 continue;
             };
-            if name == target_name {
-                let mut output = File::create(&destination)?;
+            extract_one(&name, &mut |destination| {
+                let mut output = File::create(destination)?;
                 io::copy(&mut entry, &mut output)?;
                 output.flush()?;
-                set_executable(&destination)?;
-                return Ok(destination);
-            }
+                Ok(())
+            })?;
         }
-        bail!("update tarball does not contain {target_name}")
     } else {
-        let mut output = File::create(&destination)?;
-        output.write_all(bytes)?;
-        output.flush()?;
-        set_executable(&destination)?;
-        Ok(destination)
+        // Bare-binary asset (historical): it is the creg binary itself.
+        let creg_name = binary_file_name("creg");
+        extract_one(&creg_name.clone(), &mut |destination| {
+            let mut output = File::create(destination)?;
+            output.write_all(bytes)?;
+            output.flush()?;
+            Ok(())
+        })?;
     }
+
+    let creg_name = binary_file_name("creg");
+    if !extracted.contains(&creg_name) {
+        bail!("update archive does not contain {creg_name}");
+    }
+    // Keep creg first for the installers below.
+    extracted.sort_by_key(|name| name != &creg_name);
+    Ok(extracted)
 }
 
 fn set_executable(path: &Path) -> Result<()> {
@@ -436,35 +473,70 @@ fn set_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn install_staged_binary(current: &Path, staged: &Path) -> Result<()> {
+/// Install every staged binary next to the current executable.
+/// `creg` itself gets the backup/replace dance; companion shim
+/// binaries are replaced in place. Refreshes the install directory
+/// only — copies previously made into a shim directory are refreshed
+/// by re-running `creg setup-shims`, which we remind about.
+fn install_staged_binaries(current: &Path, staging: &Path, staged_names: &[String]) -> Result<()> {
+    let creg_name = binary_file_name("creg");
+    #[cfg(not(windows))]
+    let install_dir = current
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("current executable has no parent directory"))?;
+
     #[cfg(windows)]
     {
-        install_windows(current, staged)
+        install_windows(current, staging, staged_names, &creg_name)
     }
     #[cfg(not(windows))]
     {
-        let backup = current.with_extension("previous");
-        let _ = fs::remove_file(&backup);
-        fs::rename(current, &backup).context("could not stage the current creg binary")?;
-        if let Err(error) = fs::rename(staged, current) {
-            let _ = fs::rename(&backup, current);
-            return Err(error).context("could not install the updated creg binary");
+        for name in staged_names {
+            let staged = staging.join(name);
+            let dest = install_dir.join(name);
+            if name == &creg_name {
+                let backup = current.with_extension("previous");
+                let _ = fs::remove_file(&backup);
+                fs::rename(current, &backup).context("could not stage the current creg binary")?;
+                if let Err(error) = fs::rename(&staged, current) {
+                    let _ = fs::rename(&backup, current);
+                    return Err(error).context("could not install the updated creg binary");
+                }
+                let _ = fs::remove_file(backup);
+            } else {
+                // Rename overwrites atomically on Unix.
+                fs::rename(&staged, &dest)
+                    .with_context(|| format!("could not install updated {name}"))?;
+            }
         }
-        let _ = fs::remove_file(backup);
         println!(
             "{} creg updated; restart the command to use {}",
             "✓".green().bold(),
             current.display()
         );
+        if staged_names.len() > 1 {
+            println!(
+                "  Companion shim binaries updated in the install directory; \
+                 if you use PATH shims from a shim directory, rerun `creg setup-shims` to refresh those copies."
+            );
+        }
         Ok(())
     }
 }
 
 #[cfg(windows)]
-fn install_windows(current: &Path, staged: &Path) -> Result<()> {
+fn install_windows(
+    current: &Path,
+    staging: &Path,
+    _staged_names: &[String],
+    creg_name: &str,
+) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let staged = staging.join(creg_name);
     let script = staged.with_extension("ps1");
+    // The helper replaces creg.exe after this process exits, then
+    // copies any other staged *.exe (the shim binaries) beside it.
     fs::write(
         &script,
         r#"param([int]$ParentPid,[string]$Current,[string]$Staged,[string]$Script)
@@ -481,8 +553,13 @@ try {
   }
   exit 1
 }
+$StageDir = Split-Path -Parent $Staged
+$InstallDir = Split-Path -Parent $Current
+Get-ChildItem -LiteralPath $StageDir -Filter *.exe -File -ErrorAction SilentlyContinue | ForEach-Object {
+  Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Force
+}
 Remove-Item -LiteralPath $Script -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath (Split-Path -Parent $Staged) -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
 "#,
     )?;
     let parent_pid = std::process::id().to_string();
@@ -505,6 +582,9 @@ Remove-Item -LiteralPath (Split-Path -Parent $Staged) -Recurse -Force -ErrorActi
         .arg(&script_arg)
         .spawn()
         .context("could not start the Windows updater helper")?;
+    println!(
+        "  Companion shim binaries are staged with it; if you use PATH shims from a shim directory, rerun `creg setup-shims` after the update to refresh those copies."
+    );
     println!(
         "{} Update verified and staged; the helper will replace the binary after this process exits.",
         "✓".green().bold()
@@ -534,6 +614,63 @@ mod tests {
             .unwrap(),
             digest
         );
+    }
+
+    #[test]
+    fn extract_binaries_pulls_creg_and_shims_only() {
+        use std::io::Write as _;
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, body) in [
+                ("creg", "cli-bytes"),
+                ("npm", "shim-bytes"),
+                ("cargo-shim", "shim-bytes"),
+                ("testnet/chain-spec.json", "{}"),
+                ("README.txt", "ignore me"),
+            ] {
+                let file_name = if name.contains('/') {
+                    name.to_string()
+                } else {
+                    binary_file_name(name)
+                };
+                zip.start_file(file_name, opts).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let staged = extract_binaries("creg.zip", buf.get_ref(), dir.path()).unwrap();
+        assert_eq!(staged[0], binary_file_name("creg"), "creg stays first");
+        assert!(staged.contains(&binary_file_name("npm")), "{staged:?}");
+        assert!(
+            staged.contains(&binary_file_name("cargo-shim")),
+            "{staged:?}"
+        );
+        assert_eq!(staged.len(), 3, "only creg + present shims: {staged:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(binary_file_name("npm"))).unwrap(),
+            "shim-bytes"
+        );
+    }
+
+    #[test]
+    fn extract_binaries_requires_creg() {
+        use std::io::Write as _;
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.start_file(
+                binary_file_name("npm"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(b"shim only").unwrap();
+            zip.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(extract_binaries("creg.zip", buf.get_ref(), dir.path()).is_err());
     }
 
     #[test]
