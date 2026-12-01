@@ -8,7 +8,7 @@
 
 A decentralized package registry that replaces single-authority trust (npm, PyPI, Cargo, and similar) with **independent validator consensus**. Packages are content-addressed, analyzed through a multi-stage security pipeline, and finalized by PBFT quorum. Sepolia hosts staking, registry, and governance contracts. This is a **public alpha**, not mainnet, and not operational Byzantine fault tolerance.
 
-**Network:** `creg-phase-c-testnet-2026-09-26-r7` on Sepolia · **Phase:** public alpha · **Live status (observed 2026-11-30):** the public API serves the R7 chain at finalized height 23 with seven active validators, all run by the maintainer on concentrated hosting; L1 validator-set sync healthy; faucet claims open — see [status](#status-november-2026) and the [v0.5.0 whitepaper](docs/WHITEPAPER.md)
+**Network:** `creg-phase-c-testnet-2026-09-26-r7` on Sepolia · **Phase:** public alpha · **Live status (observed 2026-12-01):** the public API serves the R7 chain at finalized height 23 with seven active validators, all run by the maintainer on concentrated hosting; L1 validator-set sync `synced` (cursor 12,249,217); the faucet is not running in the operator stack today — see [status](#status-november-2026) and the [v0.5.0 whitepaper](docs/WHITEPAPER.md)
 
 ---
 
@@ -145,15 +145,15 @@ This repository follows the same pattern as other open blockchains: **protocol c
 
 ## Status (November 2026)
 
-Live values below were read from the public API, explorer and faucet on 2026-11-30. The protocol description and status tags are in the [v0.5.0 whitepaper](docs/WHITEPAPER.md); the previous assessment is [docs/CREG-DEEP-DIVE-AUDIT-2026-11-14.md](docs/CREG-DEEP-DIVE-AUDIT-2026-11-14.md).
+Live values below were read from the public API and the running containers on 2026-12-01 (tip and finalized height 23, 11 packages = 8 revoked + 3 verified, validator-set sync `synced` at L1 block 12,249,217). The faucet row keeps its last observed state and says when it was last running. The protocol description and status tags are in the [v0.5.0 whitepaper](docs/WHITEPAPER.md); the previous assessment is [docs/CREG-DEEP-DIVE-AUDIT-2026-11-14.md](docs/CREG-DEEP-DIVE-AUDIT-2026-11-14.md).
 
 | Milestone | Status |
 |-----------|--------|
 | Sepolia contracts | Fresh Phase C deployment — addresses in [`phase-c/r7/chain-spec.json`](chain-registry/testnet/phase-c/r7/chain-spec.json) and [`deployment-manifest.json`](chain-registry/testnet/phase-c/deployment-manifest.json). Staking, Registry and ValidatorRewards predate the current source (the 2026-11-14 fixes are not deployed); Governance is the original 2-of-3 `Governance.sol` without a timelock |
 | Validator set | Seven voting validators (5-of-7 PBFT), grown from four through automatic admission and certified transitions at heights 22–24, plus four non-voting observers. **All operated by the maintainer**, with concentrated hosting: real finality, but not independent Byzantine fault tolerance |
 | Real sandbox engine | Done (Tier 2 nsjail with seccomp-BPF and a digest-pinned rootfs; no development bypass) |
-| Public API | Serves R7 at finalized h23 (blocks 21–23 on 2026-11-26/27; no blocks while idle); 11 packages (8 revoked in September, 3 verified internal test packages); validator-set sync `synced` |
-| Faucet | Open — ledger reconciled; 100 tCREG per claim, 24 h cooldown, 100 tCREG lifetime cap per address |
+| Public API | Serves R7 at finalized h23 (blocks 21–23 on 2026-11-26/27; no blocks while idle — 24 blocks total); 11 packages (8 revoked in September, 3 verified internal test packages); validator-set sync `synced`, cursor at L1 block 12,249,217 (read 2026-12-01) |
+| Faucet | Not running in the operator stack at the time of reading (2026-12-01). Last observed live (2026-11-30): open, ledger reconciled; 100 tCREG per claim, 24 h cooldown, 100 tCREG lifetime cap per address |
 | Slashing, rewards, fees | Not live — equivocation is detected (one observer) but not penalized; no rewards paid |
 | Post-quantum signatures | Hybrid Ed25519 + ML-DSA-44 built (ADR-017); no activation height scheduled |
 | Binary release | [v0.4.8-testnet](https://github.com/samuel-1-avson/chain-registry-blockchain-CREG-/releases/tag/v0.4.8-testnet) (Windows, Linux, and macOS); [v0.4.10-testnet](https://github.com/samuel-1-avson/chain-registry-blockchain-CREG-/releases/tag/v0.4.10-testnet) Validator Console 0.1.0 for Windows |

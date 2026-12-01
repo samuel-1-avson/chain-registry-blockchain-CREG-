@@ -1,6 +1,6 @@
 # ADR-019: Agentic-Era Ecosystem Re-Architecture (Proof-Carrying Clients, Operator Tooling, Indexer, L1 Services, Explorer & Hub)
 
-- **Status:** Proposed (Phase 0 blueprint, 2026-11-23). Awaiting maintainer sign-off on [Section 11](#11-open-decisions-for-maintainer-sign-off). Increment 1 implemented 2026-11-23; see [Section 13](#13-implementation-status).
+- **Status:** Proposed (Phase 0 blueprint, 2026-11-23). Awaiting maintainer sign-off on [Section 11](#11-open-decisions-for-maintainer-sign-off). **Increments 1-7 are implemented** (2026-11-23 to 2026-11-25); [Section 13](#13-implementation-status) opens with the commit map.
 - **Baseline commit audited:** `1445d3b` (`main`, ADR-018 Increments 1–7 complete).
 - **Extends / aligns with:** [ADR-005](./ADR-005-EVIDENCE-AND-POLICY.md) (Evidence & Policy), [ADR-010](./ADR-010-CLIENT-FRESHNESS.md) (Client Freshness), [ADR-015](./ADR-015-ECOSYSTEM-INTEGRATION.md) (Ecosystem Integration), [ADR-017](./ADR-017-HYBRID-POST-QUANTUM-SIGNATURES.md) (Hybrid PQ), [ADR-018](./ADR-018-AGENTIC-KERNEL-VALIDATOR-ARCHITECTURE.md) (Agentic Kernel-Isolated Validator).
 - **Remediates:** All 42 findings (`ECA-01` – `ECA-42`) in [ECOSYSTEM_DEEP_DIVE_AUDIT.md](../architecture/ECOSYSTEM_DEEP_DIVE_AUDIT.md).
@@ -731,6 +731,19 @@ Every increment must pass, from `chain-registry/` with `$env:LIBCLANG_PATH` and 
 ---
 
 ## 13. Implementation Status
+
+Summary of the seven increments (`git log --oneline --grep ADR-019`; the sections below keep the per-finding detail):
+
+| Increment | Scope | Implementation commit(s) | Date |
+|---|---|---|---|
+| 1 | Client and edge stop-bleed | `47ea7b9`, follow-ups `c7b226c` | 2026-11-23 |
+| 2 | v4 wire layer, producer, status index, reads and SSE, Lane C | `79def55`, `35c5c50`, `be6493c`, `ed6804e`, `994a742`, `85fce10` | 2026-11-23 |
+| 3 | Proof-carrying resolver spine (4a-4c) | `0a9a26e`, `608bf8a`, `cce35f4` | 2026-11-24 |
+| 4 | CLI/operator tooling and four-zone diagnostics (5a-5d) | `1288dd4`, `97ddd30`, `89c95aa`, `2c98005`, `f6424af` | 2026-11-24 |
+| 5 | Standalone indexer and chain sources | `0eb56e5` | 2026-11-23 |
+| 6 | L1 services and supply-chain burn-down | `eb0013a` | 2026-11-23 |
+| 7 | Explorer and hub agentic-era UI | `03fcb7f` | 2026-11-25 |
+
 
 ### Increment 1 — Client & Edge Stop-Bleed (implemented 2026-11-23, committed in `47ea7b9` + Step B follow-ups)
 
