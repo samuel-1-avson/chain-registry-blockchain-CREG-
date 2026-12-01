@@ -128,8 +128,11 @@ pub fn map_ecosystem(ecosystem: &str) -> String {
 
 /// Query OSV for known vulnerabilities. Returns cached result if available.
 ///
-/// This function is safe to call from async contexts — it uses a blocking
-/// HTTP client with a short timeout and graceful degradation.
+/// Safe to call from both sync and async contexts: `reqwest::blocking`
+/// owns a runtime whose drop panics inside a tokio runtime ("Cannot
+/// drop a runtime in a context where blocking is not allowed"), so
+/// when the calling thread is inside a runtime the HTTP work is
+/// offloaded to a plain OS thread and joined (F-13).
 pub fn query(info: &PackageInfo) -> OsvResult {
     // Check if OSV queries are disabled.
     if std::env::var("CREG_OSV_DISABLED").unwrap_or_default() == "true" {
@@ -146,6 +149,34 @@ pub fn query(info: &PackageInfo) -> OsvResult {
         }
     }
 
+    let result = if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| query_uncached(info, &key));
+            match handle.join() {
+                Ok(result) => result,
+                Err(_) => {
+                    warn!("OSV query thread panicked for {}", key);
+                    OsvResult::unavailable()
+                }
+            }
+        })
+    } else {
+        query_uncached(info, &key)
+    };
+
+    // Cache the result — LRU automatically evicts the least-recently-used
+    // entry at capacity, avoiding the thundering-herd caused by clearing
+    // the whole HashMap at once.
+    if let Ok(mut cache) = OSV_CACHE.lock() {
+        cache.put(key, result.clone());
+    }
+
+    result
+}
+
+/// The blocking HTTP half of [`query`]. Must run on a thread that is
+/// not inside a tokio runtime (see [`query`]).
+fn query_uncached(info: &PackageInfo, key: &str) -> OsvResult {
     let osv_ecosystem = map_ecosystem(&info.ecosystem);
     let body = OsvQuery {
         package: OsvPackage {
@@ -155,7 +186,7 @@ pub fn query(info: &PackageInfo) -> OsvResult {
         version: info.version.clone(),
     };
 
-    let result = match reqwest::blocking::Client::builder()
+    match reqwest::blocking::Client::builder()
         .timeout(OSV_TIMEOUT)
         .build()
     {
@@ -208,16 +239,7 @@ pub fn query(info: &PackageInfo) -> OsvResult {
             warn!("Failed to create HTTP client for OSV: {}", e);
             OsvResult::unavailable()
         }
-    };
-
-    // Cache the result — LRU automatically evicts the least-recently-used
-    // entry at capacity, avoiding the thundering-herd caused by clearing
-    // the whole HashMap at once.
-    if let Ok(mut cache) = OSV_CACHE.lock() {
-        cache.put(key, result.clone());
     }
-
-    result
 }
 
 /// Convert OSV results to a threat probability boost (0.0 – 1.0).
@@ -341,6 +363,20 @@ mod tests {
         let result = query(&info);
         assert!(!result.queried);
         std::env::remove_var("CREG_OSV_DISABLED");
+    }
+
+    /// F-13 regression: `query` from inside a tokio runtime must not
+    /// panic when the blocking client's internal runtime drops. The
+    /// network may be unavailable in CI — `queried == false` is fine;
+    /// completing at all is the assertion.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_query_from_async_context_does_not_panic() {
+        let info = PackageInfo {
+            name: "creg-f13-regression-nonexistent-pkg".into(),
+            version: "0.0.0".into(),
+            ecosystem: "npm".into(),
+        };
+        let _result = query(&info);
     }
 
     #[test]
