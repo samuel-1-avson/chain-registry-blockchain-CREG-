@@ -1,5 +1,8 @@
 // crates/cli/src/graph.rs
-// `creg graph <package>` — ASCII/TUI dependency tree with risk scores per node.
+// `creg graph <package>` — ASCII dependency tree. The per-node "risk"
+// number is a status-derived heuristic (verified=10, pending=50,
+// unknown=60, revoked=95), not a scan result — it is labelled
+// `heuristic-risk` everywhere it is shown (F-14).
 
 use anyhow::Result;
 use colored::Colorize;
@@ -20,11 +23,9 @@ pub async fn run(
     node_url: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let base = node_url.map(String::from).unwrap_or_else(|| {
-        std::env::var("CREG_NODE_URL").unwrap_or_else(|_| "http://localhost:8080".into())
-    });
+    let base = crate::config_file::effective_node_url(node_url);
 
-    let canonical = build_canonical(package, ecosystem);
+    let canonical = build_canonical(package, ecosystem)?;
 
     println!(
         "{} Building dependency graph for {} (depth {})",
@@ -37,6 +38,15 @@ pub async fn run(
     let mut graph: HashMap<String, PackageNode> = HashMap::new();
 
     resolve_deps(&canonical, &base, depth, 0, &mut visited, &mut graph).await;
+
+    // The root fetch failed (dead node / 404): report that instead of
+    // rendering a synthetic one-node graph with exit 0 (F-04).
+    match graph.get(&canonical) {
+        Some(root) if root.status != "unknown" => {}
+        _ => anyhow::bail!(
+            "could not fetch {canonical} from {base} (no such package, or the node is unreachable)"
+        ),
+    }
 
     if json {
         let nodes: Vec<_> = graph.values().collect();
@@ -74,7 +84,7 @@ pub async fn run(
     }
     if high_risk > 0 {
         println!(
-            "  {} High risk:  {}",
+            "  {} High heuristic risk: {}",
             "⚠".yellow(),
             high_risk.to_string().yellow()
         );
@@ -83,17 +93,8 @@ pub async fn run(
     Ok(())
 }
 
-fn build_canonical(package: &str, ecosystem: Option<&str>) -> String {
-    if package.contains(':') {
-        return package.to_string();
-    }
-    let eco = ecosystem.unwrap_or("npm");
-    let (name, ver) = if let Some(idx) = package.rfind('@') {
-        (&package[..idx], &package[idx + 1..])
-    } else {
-        (package, "latest")
-    };
-    format!("{}:{}@{}", eco, name, ver)
+fn build_canonical(package: &str, ecosystem: Option<&str>) -> Result<String> {
+    Ok(common::parse_package_input(package, ecosystem)?.canonical())
 }
 
 async fn resolve_deps(
@@ -203,11 +204,11 @@ fn render_tree(
     };
 
     let risk_color = if risk >= 70 {
-        format!("risk:{}", risk).red()
+        format!("heuristic-risk:{}", risk).red()
     } else if risk >= 40 {
-        format!("risk:{}", risk).yellow()
+        format!("heuristic-risk:{}", risk).yellow()
     } else {
-        format!("risk:{}", risk).green()
+        format!("heuristic-risk:{}", risk).green()
     };
 
     let already = rendered.contains(canonical);

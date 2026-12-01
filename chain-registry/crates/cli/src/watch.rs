@@ -42,11 +42,7 @@ fn push_chunk(buffer: &mut Vec<u8>, chunk: &[u8]) -> Result<Vec<String>, FrameOv
 }
 
 pub async fn run(filter: Option<&str>, node_url: Option<&str>, ci_mode: bool) -> Result<()> {
-    let base = node_url
-        .map(String::from)
-        .unwrap_or_else(|| {
-            std::env::var("CREG_NODE_URL").unwrap_or_else(|_| "http://localhost:8080".into())
-        })
+    let base = crate::config_file::effective_node_url(node_url)
         .trim_end_matches('/')
         .to_string();
     let v4_url = format!("{base}/v1/public/v4/events");

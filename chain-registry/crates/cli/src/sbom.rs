@@ -44,21 +44,9 @@ pub async fn run(
     }
     let package = package
         .ok_or_else(|| anyhow::anyhow!("package name is required unless --workspace is set"))?;
-    let base = node_url.map(String::from).unwrap_or_else(|| {
-        std::env::var("CREG_NODE_URL").unwrap_or_else(|_| "http://localhost:8080".into())
-    });
+    let base = crate::config_file::effective_node_url(node_url);
 
-    let canonical = if package.contains(':') {
-        package.to_string()
-    } else {
-        let eco = ecosystem.unwrap_or("npm");
-        let (name, ver) = if let Some(idx) = package.rfind('@') {
-            (&package[..idx], &package[idx + 1..])
-        } else {
-            (package, "latest")
-        };
-        format!("{}:{}@{}", eco, name, ver)
-    };
+    let canonical = common::parse_package_input(package, ecosystem)?.canonical();
 
     println!(
         "{} Generating SBOM for {} ...",

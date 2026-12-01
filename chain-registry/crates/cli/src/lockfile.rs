@@ -178,9 +178,7 @@ pub async fn diff(project_dir: &Path, node_url: Option<&str>) -> Result<()> {
         return Ok(());
     }
 
-    let base = node_url.map(String::from).unwrap_or_else(|| {
-        std::env::var("CREG_NODE_URL").unwrap_or_else(|_| "http://localhost:8080".into())
-    });
+    let base = crate::config_file::effective_node_url(node_url);
 
     println!(
         "{} Diffing {} lockfile entries against chain...",

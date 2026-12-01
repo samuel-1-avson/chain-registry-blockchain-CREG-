@@ -120,9 +120,10 @@ pub enum OutputFormat {
 }
 
 fn default_node_url() -> String {
-    // Local node by default; override with --node-url, CREG_NODE_URL, or a public
-    // testnet endpoint in the config file. (No live public default is shipped yet.)
-    "http://localhost:8080".to_string()
+    // Public R7 testnet API by default so a fresh install works out of
+    // the box; override with --node-url, CREG_NODE_URL, or the config
+    // file (e.g. http://localhost:8080 for a local node) (F-10).
+    "https://api.testnet.cregnet.dev".to_string()
 }
 
 fn default_timeout() -> u64 {
@@ -130,7 +131,9 @@ fn default_timeout() -> u64 {
 }
 
 fn default_ipfs_url() -> String {
-    "http://127.0.0.1:5001".to_string()
+    // Matches the public node default above; local Kubo users set
+    // CREG_IPFS_URL=http://127.0.0.1:5001 (or ipfs.url in config).
+    "https://ipfs.testnet.cregnet.dev".to_string()
 }
 
 fn default_ipfs_timeout() -> u64 {
@@ -276,7 +279,7 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = Config::default();
-        assert_eq!(config.node.url, "http://localhost:8080");
+        assert_eq!(config.node.url, "https://api.testnet.cregnet.dev");
         assert_eq!(config.node.timeout, 30);
         assert!(config.display.colors);
         assert!(config.display.progress);

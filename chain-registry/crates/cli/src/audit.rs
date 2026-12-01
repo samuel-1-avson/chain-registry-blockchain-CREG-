@@ -58,7 +58,10 @@ pub async fn run(
     verify_opts: &VerifyOptions,
 ) -> Result<i32> {
     // Detect ecosystem from cwd if not specified.
-    let eco = ecosystem.map(String::from).unwrap_or_else(detect_ecosystem);
+    let eco_raw = ecosystem.map(String::from).unwrap_or_else(detect_ecosystem);
+    let eco = common::normalize_ecosystem(&eco_raw)
+        .map(str::to_string)
+        .unwrap_or_else(|| eco_raw.clone());
 
     if eco == "unknown" {
         anyhow::bail!(
@@ -139,9 +142,7 @@ pub async fn run(
         unknown: 0,
         total: results.len(),
     };
-    let effective_node = node_url.map(String::from).unwrap_or_else(|| {
-        std::env::var("CREG_NODE_URL").unwrap_or_else(|_| "http://localhost:8080".into())
-    });
+    let effective_node = crate::config_file::effective_node_url(node_url);
     let evidence_client = reqwest::Client::new();
     let now_unix = Utc::now().timestamp();
 
@@ -582,7 +583,10 @@ pub async fn run_fix(
     node_url: Option<&str>,
     verify_opts: &VerifyOptions,
 ) -> Result<i32> {
-    let eco = ecosystem.map(String::from).unwrap_or_else(detect_ecosystem);
+    let eco_raw = ecosystem.map(String::from).unwrap_or_else(detect_ecosystem);
+    let eco = common::normalize_ecosystem(&eco_raw)
+        .map(str::to_string)
+        .unwrap_or(eco_raw);
     let packages = match eco.as_str() {
         "npm" => read_npm_packages()?,
         "cargo" => read_cargo_packages()?,
@@ -657,19 +661,14 @@ pub async fn run_fix(
 
 /// Try to find a chain-verified alternative version for a revoked package.
 async fn find_safe_alternative(pkg: &InstalledPackage, node_url: Option<&str>) -> Result<String> {
-    let base = node_url.map(String::from).unwrap_or_else(|| {
-        std::env::var("CREG_NODE_URL").unwrap_or_else(|_| "http://localhost:8080".into())
-    });
+    let base = crate::config_file::effective_node_url(node_url);
 
-    let search_url = format!(
-        "{}/v1/packages/search?q={}&ecosystem={}",
-        base.trim_end_matches('/'),
-        urlencoding::encode(&pkg.name),
-        urlencoding::encode(&pkg.eco),
-    );
-
+    // The public package list carries canonical + status per record.
+    // (There is no /v1/packages/search route — it is captured by
+    // /v1/packages/:canonical and 404s; F-12.)
+    let url = format!("{}/v1/public/packages", base.trim_end_matches('/'));
     let resp = reqwest::Client::new()
-        .get(&search_url)
+        .get(&url)
         .timeout(std::time::Duration::from_secs(5))
         .send()
         .await?;
@@ -678,15 +677,39 @@ async fn find_safe_alternative(pkg: &InstalledPackage, node_url: Option<&str>) -
         anyhow::bail!("No alternatives found");
     }
 
-    let records: Vec<serde_json::Value> = resp.json().await?;
-    for r in records {
-        let status = r.get("status").and_then(|s| s.as_str()).unwrap_or("");
-        let canonical = r.get("canonical").and_then(|s| s.as_str()).unwrap_or("");
-        if status == "verified" && !canonical.is_empty() {
+    let body: serde_json::Value = resp.json().await?;
+    let records = body
+        .get("packages")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    pick_verified_alternative(&records, pkg).context("No verified alternative found")
+}
+
+/// First verified record for the same ecosystem+name on a *different*
+/// version than the installed (revoked) one.
+fn pick_verified_alternative(
+    records: &[serde_json::Value],
+    pkg: &InstalledPackage,
+) -> Result<String> {
+    let prefix = format!("{}:{}@", pkg.eco, pkg.name);
+    for record in records {
+        let status = record.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        let canonical = record
+            .get("canonical")
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        if status != "verified" || canonical.is_empty() {
+            continue;
+        }
+        let Some(version) = canonical.strip_prefix(&prefix) else {
+            continue;
+        };
+        if version != pkg.version {
             return Ok(canonical.to_string());
         }
     }
-    anyhow::bail!("No verified alternative found")
+    anyhow::bail!("no verified alternative")
 }
 
 fn detect_ecosystem() -> String {
@@ -725,6 +748,27 @@ mod tests {
             unknown,
             total: verified + unverified + revoked + quarantined + unknown,
         }
+    }
+
+    #[test]
+    fn pick_verified_alternative_skips_revoked_self_and_other_packages() {
+        let pkg = InstalledPackage {
+            name: "ansi-regex".into(),
+            version: "6.1.0".into(),
+            eco: "npm".into(),
+        };
+        let records = vec![
+            serde_json::json!({"canonical": "npm:ansi-regex@6.1.0", "status": "revoked"}),
+            serde_json::json!({"canonical": "npm:ansi-regex@6.2.0", "status": "pending"}),
+            serde_json::json!({"canonical": "npm:other@1.0.0", "status": "verified"}),
+            serde_json::json!({"canonical": "npm:ansi-regex@6.2.1", "status": "verified"}),
+        ];
+        assert_eq!(
+            pick_verified_alternative(&records, &pkg).unwrap(),
+            "npm:ansi-regex@6.2.1"
+        );
+        // Only the revoked version exists → no alternative.
+        assert!(pick_verified_alternative(&records[..1], &pkg).is_err());
     }
 
     #[test]
