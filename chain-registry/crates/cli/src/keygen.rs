@@ -269,9 +269,40 @@ fn print_role_next_steps(role: &str, key_path: &Path, pubkey_hex: &str) {
     }
 }
 
+const PASSPHRASE_HINT: &str = "Failed to read passphrase (no interactive terminal?). \
+     For scripted use pass --passphrase-file <path>, --passphrase-ref env:VAR, \
+     or --no-encrypt where supported.";
+
+/// Encryption passphrase for a *new* key: the provided value when the
+/// caller resolved one non-interactively (empty = no encryption),
+/// otherwise a confirmed terminal prompt (F-11).
+fn new_key_passphrase(provided: Option<String>) -> Result<String> {
+    match provided {
+        Some(passphrase) => Ok(passphrase),
+        None => dialoguer::Password::new()
+            .with_prompt("Enter passphrase to encrypt the private key (empty for no encryption)")
+            .allow_empty_password(true)
+            .with_confirmation("Confirm passphrase", "Passphrases do not match")
+            .interact()
+            .context(PASSPHRASE_HINT),
+    }
+}
+
+/// Passphrase for *decrypting* an existing key: provided value or a
+/// terminal prompt (F-11).
+fn existing_key_passphrase(provided: Option<String>, prompt: &str) -> Result<String> {
+    match provided {
+        Some(passphrase) => Ok(passphrase),
+        None => dialoguer::Password::new()
+            .with_prompt(prompt)
+            .interact()
+            .context(PASSPHRASE_HINT),
+    }
+}
+
 /// Generate a new keypair and save it to `output_path`.
 /// If `output_path` is None, defaults to ~/.creg/publisher.key
-pub fn run(output_path: Option<&Path>, role: &str) -> Result<()> {
+pub fn run(output_path: Option<&Path>, role: &str, passphrase: Option<String>) -> Result<()> {
     use common::crypto::SigningKey;
     use rand::rngs::OsRng;
 
@@ -295,13 +326,7 @@ pub fn run(output_path: Option<&Path>, role: &str) -> Result<()> {
             .with_context(|| format!("Cannot create key directory: {}", parent.display()))?;
     }
 
-    // Prompt for encryption passphrase.
-    let passphrase = dialoguer::Password::new()
-        .with_prompt("Enter passphrase to encrypt the private key (empty for no encryption)")
-        .allow_empty_password(true)
-        .with_confirmation("Confirm passphrase", "Passphrases do not match")
-        .interact()
-        .context("Failed to read passphrase")?;
+    let passphrase = new_key_passphrase(passphrase)?;
 
     if passphrase.is_empty() {
         write_key_file(&key_path, &privkey_hex)?;
@@ -336,7 +361,13 @@ pub fn run(output_path: Option<&Path>, role: &str) -> Result<()> {
 ///
 /// If `restore` is true, the user is prompted to enter their existing
 /// mnemonic. Otherwise a fresh 24-word mnemonic is generated and displayed.
-pub fn run_with_mnemonic(output_path: Option<&Path>, role: &str, restore: bool) -> Result<()> {
+pub fn run_with_mnemonic(
+    output_path: Option<&Path>,
+    role: &str,
+    restore: bool,
+    passphrase: Option<String>,
+    mnemonic_phrase: Option<String>,
+) -> Result<()> {
     use bip39::Mnemonic;
     use common::crypto::SigningKey;
     use hmac::{Hmac, Mac};
@@ -345,11 +376,17 @@ pub fn run_with_mnemonic(output_path: Option<&Path>, role: &str, restore: bool) 
     let role = normalize_keygen_role(role)?;
 
     let mnemonic = if restore {
-        let phrase = dialoguer::Input::<String>::new()
-            .with_prompt("Enter your BIP39 mnemonic phrase (12 or 24 words)")
-            .interact_text()
-            .context("Failed to read mnemonic")?;
-        Mnemonic::parse_normalized(&phrase)
+        let phrase = match mnemonic_phrase {
+            Some(phrase) => phrase,
+            None => dialoguer::Input::<String>::new()
+                .with_prompt("Enter your BIP39 mnemonic phrase (12 or 24 words)")
+                .interact_text()
+                .context(
+                    "Failed to read mnemonic (no interactive terminal?). \
+                     Pass --mnemonic-file <path> or --mnemonic-ref env:VAR for scripted use.",
+                )?,
+        };
+        Mnemonic::parse_normalized(phrase.trim())
             .map_err(|e| anyhow::anyhow!("Invalid mnemonic: {}", e))?
     } else {
         // Generate a fresh 24-word mnemonic (256-bit entropy)
@@ -382,12 +419,7 @@ pub fn run_with_mnemonic(output_path: Option<&Path>, role: &str, restore: bool) 
             .with_context(|| format!("Cannot create key directory: {}", parent.display()))?;
     }
 
-    let passphrase = dialoguer::Password::new()
-        .with_prompt("Enter passphrase to encrypt the private key (empty for no encryption)")
-        .allow_empty_password(true)
-        .with_confirmation("Confirm passphrase", "Passphrases do not match")
-        .interact()
-        .context("Failed to read passphrase")?;
+    let passphrase = new_key_passphrase(passphrase)?;
 
     if passphrase.is_empty() {
         write_key_file(&key_path, &privkey_hex)?;
@@ -438,7 +470,7 @@ pub fn run_with_mnemonic(output_path: Option<&Path>, role: &str, restore: bool) 
 
 /// Rotate an existing keypair: generate a new key, back up the old one,
 /// write the new one to the same path, and print the new public key.
-pub fn rotate(key_path: Option<&Path>, role: &str) -> Result<()> {
+pub fn rotate(key_path: Option<&Path>, role: &str, passphrase: Option<String>) -> Result<()> {
     use common::crypto::{SignatureScheme, SigningKey};
     use rand::rngs::OsRng;
 
@@ -468,10 +500,9 @@ pub fn rotate(key_path: Option<&Path>, role: &str) -> Result<()> {
     // Try to decrypt old key to print its pubkey.
     let old_content = std::fs::read_to_string(&path).context("Failed to read old key")?;
     let old_privkey_hex = if old_content.starts_with(ENC_HEADER) {
-        let pw = dialoguer::Password::new()
-            .with_prompt("Enter passphrase for the old key")
-            .interact()
-            .context("passphrase input")?;
+        // A non-interactively provided passphrase serves both decrypting
+        // the old key and encrypting the new one.
+        let pw = existing_key_passphrase(passphrase.clone(), "Enter passphrase for the old key")?;
         decrypt_key_file(&path, &pw)?
     } else {
         old_content.trim().to_string()
@@ -498,13 +529,7 @@ pub fn rotate(key_path: Option<&Path>, role: &str) -> Result<()> {
     let new_priv = hex::encode(new_sk.ed25519_seed());
     let new_pub = new_sk.public_key().to_hex();
 
-    // Prompt for encryption passphrase for the new key.
-    let passphrase = dialoguer::Password::new()
-        .with_prompt("Enter passphrase to encrypt the new key (empty for no encryption)")
-        .allow_empty_password(true)
-        .with_confirmation("Confirm passphrase", "Passphrases do not match")
-        .interact()
-        .context("Failed to read passphrase")?;
+    let passphrase = new_key_passphrase(passphrase)?;
 
     if passphrase.is_empty() {
         write_key_file(&path, &new_priv)?;
@@ -636,16 +661,23 @@ pub fn run_with_scheme(
     output_path: Option<&Path>,
     role: &str,
     scheme: common::crypto::SignatureScheme,
+    passphrase: Option<String>,
 ) -> Result<()> {
     match scheme {
-        common::crypto::SignatureScheme::Ed25519 => run(output_path, role),
-        common::crypto::SignatureScheme::HybridEd25519MlDsa44V1 => run_hybrid(output_path, role),
+        common::crypto::SignatureScheme::Ed25519 => run(output_path, role, passphrase),
+        common::crypto::SignatureScheme::HybridEd25519MlDsa44V1 => {
+            run_hybrid(output_path, role, passphrase)
+        }
     }
 }
 
 /// Generate a new hybrid Ed25519 + ML-DSA-44 keypair and save it as a v2 key file.
 /// If `output_path` is None, defaults to ~/.creg/<role>.hybrid.key.
-pub fn run_hybrid(output_path: Option<&Path>, role: &str) -> Result<()> {
+pub fn run_hybrid(
+    output_path: Option<&Path>,
+    role: &str,
+    passphrase: Option<String>,
+) -> Result<()> {
     use common::crypto::{SignatureScheme, SigningKey};
     use rand::rngs::OsRng;
 
@@ -658,13 +690,7 @@ pub fn run_hybrid(output_path: Option<&Path>, role: &str) -> Result<()> {
 
     let signing_key = SigningKey::generate(SignatureScheme::HybridEd25519MlDsa44V1, &mut OsRng);
 
-    // Prompt for encryption passphrase.
-    let passphrase = dialoguer::Password::new()
-        .with_prompt("Enter passphrase to encrypt the private key (empty for no encryption)")
-        .allow_empty_password(true)
-        .with_confirmation("Confirm passphrase", "Passphrases do not match")
-        .interact()
-        .context("Failed to read passphrase")?;
+    let passphrase = new_key_passphrase(passphrase)?;
 
     write_hybrid_key_file(&key_path, &signing_key, &passphrase)?;
 

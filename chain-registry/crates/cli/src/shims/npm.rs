@@ -112,24 +112,7 @@ async fn gate_packages(ecosystem: &str, packages: &[&str], allow: bool) -> Resul
 }
 
 async fn run_real_pm(pm: &str, args: &[String]) -> i32 {
-    let real = match which::which_all(pm)
-        .map(|mut it| {
-            it.next();
-            it.next()
-        })
-        .ok()
-        .flatten()
-    {
-        Some(p) => p,
-        None => {
-            eprintln!("chain-registry: could not find real {pm}");
-            return 127;
-        }
-    };
-
-    std::process::Command::new(real)
-        .args(args)
-        .status()
-        .map(|s| s.code().unwrap_or(1))
-        .unwrap_or(1)
+    // Shared discovery: excludes this shim executable itself wherever
+    // it sits on PATH (F-15).
+    resolver::install_gate::run_real_package_manager(pm, args)
 }
