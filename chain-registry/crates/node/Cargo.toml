@@ -130,5 +130,17 @@ path = "tests/pq_key_rotation_rehearsal.rs"
 name = "commit_crash_replay"
 path = "tests/commit_crash_replay.rs"
 
+[[test]]
+name = "pbft_view_change"
+path = "tests/pbft_view_change.rs"
+
+[[test]]
+name = "pbft_partition_split"
+path = "tests/pbft_partition_split.rs"
+
+[[test]]
+name = "pbft_equivocation"
+path = "tests/pbft_equivocation.rs"
+
 [lints]
 workspace = true
