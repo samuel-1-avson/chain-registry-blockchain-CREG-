@@ -364,3 +364,150 @@ pub fn summary_line(rows: &[Comparison]) -> String {
         improved, regressed, stable, unstable
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hostinfo::{GitInfo, HostInfo};
+    use crate::stats::Stats;
+    use crate::{Metric, RunMeta, RunResult};
+
+    fn run(metrics: Vec<Metric>) -> RunResult {
+        RunResult {
+            schema_version: crate::SCHEMA_VERSION,
+            run: RunMeta {
+                id: "test".into(),
+                label: None,
+                profile: "quick".into(),
+                started_at: "2026-01-01T00:00:00Z".into(),
+                duration_ms: 0,
+                stabilize_secs: 0,
+                command: Vec::new(),
+                host: HostInfo {
+                    os: "test".into(),
+                    arch: "x86_64".into(),
+                    cpus: 1,
+                    cpu_model: None,
+                    memory_mib: None,
+                    hostname: None,
+                    rustc: None,
+                    build_profile: "release".into(),
+                    debug_assertions: false,
+                },
+                git: GitInfo::default(),
+            },
+            metrics,
+            checks: Vec::new(),
+            key_strength: Vec::new(),
+            models: Vec::new(),
+        }
+    }
+
+    fn metric(name: &str, unit: &str, value: f64, cv_pct: f64) -> Metric {
+        Metric {
+            suite: "test".into(),
+            name: name.into(),
+            unit: unit.into(),
+            value,
+            ops_per_sec: None,
+            stats: Stats {
+                n: 5,
+                mean: value,
+                median: value,
+                p95: value,
+                min: value,
+                max: value,
+                stddev: 0.0,
+                cv_pct,
+            },
+            meta: serde_json::Value::Null,
+        }
+    }
+
+    fn verdict_for(unit: &str, base: f64, current: f64, cv: f64, threshold: f64) -> Verdict {
+        let baseline = run(vec![metric("m", unit, base, cv)]);
+        let current = run(vec![metric("m", unit, current, cv)]);
+        compare(&baseline, &current, threshold)
+            .into_iter()
+            .find(|row| row.key == "test.m")
+            .expect("comparison row")
+            .verdict
+    }
+
+    #[test]
+    fn throughput_up_beyond_threshold_is_improved() {
+        // MiB/s: a bigger number is better.
+        assert!(matches!(
+            verdict_for("MiB/s", 100.0, 150.0, 1.0, 25.0),
+            Verdict::Improved
+        ));
+    }
+
+    #[test]
+    fn throughput_down_beyond_threshold_is_regressed() {
+        assert!(matches!(
+            verdict_for("MiB/s", 100.0, 60.0, 1.0, 25.0),
+            Verdict::Regressed
+        ));
+    }
+
+    #[test]
+    fn movement_inside_the_threshold_is_stable() {
+        assert!(matches!(
+            verdict_for("MiB/s", 100.0, 90.0, 1.0, 25.0),
+            Verdict::Stable
+        ));
+    }
+
+    #[test]
+    fn latency_up_is_regressed_even_though_the_number_grew() {
+        // ns/op: a bigger number is worse, so the sign must flip.
+        assert!(matches!(
+            verdict_for("ns/op", 100.0, 150.0, 1.0, 25.0),
+            Verdict::Regressed
+        ));
+    }
+
+    #[test]
+    fn noisy_metrics_are_unstable_rather_than_regressed() {
+        // 2x movement, but the metric's own noise exceeds the threshold.
+        assert!(matches!(
+            verdict_for("MiB/s", 100.0, 200.0, 30.0, 25.0),
+            Verdict::Unstable
+        ));
+    }
+
+    #[test]
+    fn a_wide_threshold_absorbs_the_same_delta() {
+        assert!(matches!(
+            verdict_for("MiB/s", 100.0, 140.0, 1.0, 50.0),
+            Verdict::Stable
+        ));
+    }
+
+    #[test]
+    fn metric_absent_from_the_baseline_is_new() {
+        let baseline = run(vec![metric("a", "MiB/s", 100.0, 1.0)]);
+        let current = run(vec![
+            metric("a", "MiB/s", 100.0, 1.0),
+            metric("b", "MiB/s", 50.0, 1.0),
+        ]);
+        let rows = compare(&baseline, &current, 25.0);
+        let row = rows
+            .iter()
+            .find(|row| row.key == "test.b")
+            .expect("new metric row");
+        assert!(matches!(row.verdict, Verdict::New));
+    }
+
+    #[test]
+    fn zero_baseline_is_not_treated_as_a_regression() {
+        let baseline = run(vec![metric("m", "MiB/s", 0.0, 1.0)]);
+        let current = run(vec![metric("m", "MiB/s", 10.0, 1.0)]);
+        let row = compare(&baseline, &current, 25.0)
+            .into_iter()
+            .find(|row| row.key == "test.m")
+            .expect("row");
+        assert!(matches!(row.verdict, Verdict::Stable));
+    }
+}

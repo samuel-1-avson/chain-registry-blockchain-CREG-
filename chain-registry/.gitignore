@@ -24,6 +24,7 @@
 !testnet/spec-server/README.md
 # Benchmark rubric and baseline renders travel with the committed JSON.
 !benchmarks/README.md
+!benchmarks/PLAN.md
 !benchmarks/baselines/*.md
 !testnet/sepolia-nethermind/README.md
 !k8s/README.md
