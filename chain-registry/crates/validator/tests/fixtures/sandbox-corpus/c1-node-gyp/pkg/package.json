@@ -1,0 +1,8 @@
+{
+  "name": "creg-corpus-c1-node-gyp",
+  "version": "0.1.0",
+  "description": "Benign control: native addon build via node-gyp.",
+  "main": "index.js",
+  "scripts": { "install": "node-gyp rebuild" },
+  "license": "MIT"
+}

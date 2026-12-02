@@ -1,0 +1,7 @@
+{
+  "name": "creg-corpus-c3-http-client",
+  "version": "0.1.0",
+  "description": "Benign control: an https client library (no install-time execution).",
+  "main": "index.js",
+  "license": "MIT"
+}

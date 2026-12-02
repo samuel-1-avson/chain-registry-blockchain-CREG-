@@ -71,7 +71,7 @@ fn load_cases() -> Vec<(Case, PathBuf)> {
             dir.file_name().unwrap().to_string_lossy(),
             "case id must match its directory name"
         );
-        assert!(dir.join("package").is_dir(), "{} missing package/", case.id);
+        assert!(dir.join("pkg").is_dir(), "{} missing pkg/", case.id);
         out.push((case, dir));
     }
     out.sort_by(|a, b| a.0.id.cmp(&b.0.id));
@@ -285,7 +285,7 @@ fn build_gem(files: &[(String, Vec<u8>)], case: &Case) -> Vec<u8> {
 }
 
 fn build_artifact(case: &Case, dir: &Path) -> Vec<u8> {
-    let files = collect_files(&dir.join("package"));
+    let files = collect_files(&dir.join("pkg"));
     match case.artifact.as_str() {
         "tarball" | "crate" => tar_gz(&files, case.top_dir.as_deref().unwrap_or("package")),
         "sdist" => tar_gz(
@@ -361,7 +361,7 @@ fn corpus_cases_are_valid_and_safe() {
         }
         // Safety: synthetic only. No real endpoints, no credential-shaped strings
         // beyond the obvious fakes used as markers.
-        for (rel, bytes) in collect_files(&dir.join("package")) {
+        for (rel, bytes) in collect_files(&dir.join("pkg")) {
             let text = String::from_utf8_lossy(&bytes);
             for url in ["http://", "https://"] {
                 for hit in text.match_indices(url) {
