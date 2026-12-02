@@ -38,6 +38,7 @@ fn corpus_cases_are_valid_and_safe() {
         "m13b-pip-wheel-import",
         "m14-cargo-buildrs",
         "m15-gem-extconf",
+        "m16-maven-static",
         "c1-node-gyp",
         "c2-cache-writer",
         "c3-http-client",
@@ -46,13 +47,13 @@ fn corpus_cases_are_valid_and_safe() {
     }
     assert_eq!(
         cases.len(),
-        20,
-        "corpus is M1-M15 (M10 and M13 split a/b) + 3 controls"
+        21,
+        "corpus is M1-M16 (M10 and M13 split a/b) + 3 controls"
     );
 
     for (case, dir) in &cases {
         assert!(
-            ["npm", "pypi", "cargo", "rubygems"].contains(&case.ecosystem.as_str()),
+            ["npm", "pypi", "cargo", "rubygems", "maven"].contains(&case.ecosystem.as_str()),
             "{}: unknown ecosystem {}",
             case.id,
             case.ecosystem
@@ -118,5 +119,5 @@ fn corpus_builder_is_deterministic() {
         );
         digests.insert(case.id.clone(), sha256_hex(&a));
     }
-    assert_eq!(digests.len(), 20);
+    assert_eq!(digests.len(), 21);
 }

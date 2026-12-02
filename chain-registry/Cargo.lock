@@ -9848,6 +9848,7 @@ dependencies = [
  "uuid",
  "wasm-sandbox",
  "wat",
+ "zip 9.1.2",
  "zone-ipc",
 ]
 

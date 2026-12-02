@@ -255,9 +255,21 @@ fn build_gem(files: &[(String, Vec<u8>)], case: &Case) -> Vec<u8> {
     // A .gem is a tar of data.tar.gz (the package tree), metadata.gz (YAML
     // gemspec), and checksums.yaml.gz (SHA-256 of the other two).
     let data_tgz = build_tarball(files, ".");
-    let name = case.id.trim_start_matches("m15-");
+    let name = files
+        .iter()
+        .find(|(path, _)| path.ends_with(".gemspec"))
+        .and_then(|(_, bytes)| {
+            String::from_utf8_lossy(bytes).lines().find_map(|line| {
+                line.split("s.name = \"")
+                    .nth(1)?
+                    .split('"')
+                    .next()
+                    .map(str::to_owned)
+            })
+        })
+        .unwrap_or_else(|| case.id.trim_start_matches("m15-").to_string());
     let metadata = format!(
-        "---\nname: creg-corpus-{name}\nversion: 0.1.0\nplatform: ruby\nsummary: Synthetic sandbox corpus case (P1-02)\nfiles:\n{}\nextensions:\n- ext/creg_corpus_m15/extconf.rb\n",
+        "---\nname: {name}\nversion: 0.1.0\nplatform: ruby\nsummary: Synthetic sandbox corpus case (P1-02)\nfiles:\n{}\nextensions:\n- ext/creg_corpus_m15/extconf.rb\n",
         files
             .iter()
             .map(|(p, _)| format!("- {p}"))
@@ -306,6 +318,7 @@ pub fn build_artifact(case: &Case, dir: &Path) -> Vec<u8> {
         ),
         "wheel" => zip_stored(&files),
         "gem" => build_gem(&files, case),
+        "jar" => zip_stored(&files),
         other => panic!("{}: unknown artifact kind {other}", case.id),
     }
 }
@@ -319,6 +332,7 @@ pub fn artifact_filename(case: &Case) -> String {
         "sdist" => format!("{}.tar.gz", case.id),
         "wheel" => format!("{}-py3-none-any.whl", case.id),
         "gem" => format!("{}.gem", case.id),
+        "jar" => format!("{}.jar", case.id),
         other => panic!("{}: unknown artifact kind {other}", case.id),
     }
 }

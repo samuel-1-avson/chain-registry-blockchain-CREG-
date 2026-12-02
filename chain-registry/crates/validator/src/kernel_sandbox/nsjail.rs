@@ -22,6 +22,10 @@
 //! (`NSJAIL_FILE_MOUNT_TARGETS`) and the self-test re-verifies after its run.
 
 use super::canary::CanaryProfile;
+use super::phase_plan::{
+    build_phase_plan, guest_phase_command, prepare_host_dirs, ArtifactType, PhaseSpec,
+    GUEST_PHASE_DIR,
+};
 use super::schema::{
     normalize_telemetry, CanaryChannel, ExecutionTier, KernelBehaviorGraphV1, RawKernelEvent,
     TriggerSpecV1, MAX_KERNEL_EVENTS,
@@ -56,7 +60,7 @@ pub const HOME_COPY_FAILED_EXIT: i32 = 97;
 /// `PATH` inside the jail. `keep_env` is false, so without this lifecycle
 /// scripts cannot find `node`, `python3` or `cargo`.
 pub const GUEST_PATH: &str =
-    "/usr/local/sbin:/usr/local/bin:/usr/local/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    "/usr/local/sbin:/usr/local/bin:/usr/local/cargo/bin:/opt/java/openjdk/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Bytes of package stdout/stderr (each) kept for telemetry and canary scans.
 pub const MAX_NSJAIL_STDIO_BYTES: usize = 256 * 1024;
 /// Bytes of nsjail's own log kept for parsing.
@@ -65,7 +69,7 @@ pub const MAX_NSJAIL_LOG_BYTES: usize = 256 * 1024;
 pub const NSJAIL_OUTPUT_KILL_BYTES: u64 = 8 * 1024 * 1024;
 /// Address-space floor in MiB: V8 cannot start under 512 MiB of address space
 /// (measured 2026-12-01), so a lower `memory_mb` would kill every npm package.
-pub const NSJAIL_RLIMIT_AS_FLOOR_MB: u32 = 2048;
+pub const NSJAIL_RLIMIT_AS_FLOOR_MB: u32 = 4096;
 /// Process cap, enforced through `rlimit_nproc` in the config. cgroup limits
 /// are not used: the hosts run cgroup v2 without delegation to the node user,
 /// and any `--cgroup_*` flag makes nsjail abort before launching the child.
@@ -638,6 +642,42 @@ pub fn build_nsjail_args(
     canary: &CanaryProfile,
     trigger_spec: &TriggerSpecV1,
 ) -> Result<NsjailInvocation> {
+    build_nsjail_args_with_options(
+        pkg_id,
+        host_tarball_path,
+        decoy_home_dir,
+        nsjail_log_path,
+        seccomp_cfg_path,
+        rootfs_base_dir,
+        memory_mb,
+        timeout_secs,
+        canary,
+        trigger_spec,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Build the nsjail vector for one phase. `host_work_dir` replaces the `/work`
+/// tmpfs with a read-write host bind; `phase_dir` is a read-only host bind at
+/// `/phase`; `phase_command` is a trusted shell command owned by the host.
+#[allow(clippy::too_many_arguments)]
+fn build_nsjail_args_with_options(
+    pkg_id: &PackageId,
+    host_tarball_path: &Path,
+    decoy_home_dir: &Path,
+    nsjail_log_path: &Path,
+    seccomp_cfg_path: Option<&Path>,
+    rootfs_base_dir: Option<&Path>,
+    memory_mb: u32,
+    timeout_secs: u64,
+    canary: &CanaryProfile,
+    trigger_spec: &TriggerSpecV1,
+    host_work_dir: Option<&Path>,
+    phase_dir: Option<&Path>,
+    phase_command: Option<&str>,
+) -> Result<NsjailInvocation> {
     trigger_spec.validate()?;
 
     let cfg_path = seccomp_cfg_path
@@ -653,7 +693,11 @@ pub fn build_nsjail_args(
     })?;
     let verified = resolve_rootfs_strict(rootfs_base, &pkg_id.ecosystem)?;
     let identity = write_run_identity(&verified.rootfs_dir, decoy_home_dir)?;
-    let install_args = wrap_install_command(nsjail_install_command(&pkg_id.ecosystem)?)?;
+    let install_args = match phase_command {
+        Some(command) => vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()],
+        None => nsjail_install_command(&pkg_id.ecosystem)?,
+    };
+    let install_args = wrap_install_command(install_args)?;
 
     let mut args = vec![
         "-Mo".to_string(),
@@ -684,8 +728,6 @@ pub fn build_nsjail_args(
             "none:{}:tmpfs:size={}",
             GUEST_HOME_PATH, GUEST_HOME_TMPFS_BYTES
         ),
-        "--mount".to_string(),
-        format!("none:{}:tmpfs:size={}", GUEST_CWD, GUEST_WORK_TMPFS_BYTES),
         "--user".to_string(),
         "99999".to_string(),
         "--group".to_string(),
@@ -719,6 +761,27 @@ pub fn build_nsjail_args(
         "--env".to_string(),
         format!("CREG_TRIGGER_SHA256={}", trigger_spec.canonical_sha256()),
     ];
+
+    if let Some(work_dir) = host_work_dir {
+        // P2-02: all phases share one host-side work tree. It lives under the
+        // size-limited scratch area and is the only writable package path.
+        args.push("--bindmount".to_string());
+        args.push(format!("{}:{}", work_dir.to_string_lossy(), GUEST_CWD));
+    } else {
+        args.push("--mount".to_string());
+        args.push(format!(
+            "none:{}:tmpfs:size={}",
+            GUEST_CWD, GUEST_WORK_TMPFS_BYTES
+        ));
+    }
+    if let Some(phase_dir) = phase_dir {
+        args.push("--bindmount_ro".to_string());
+        args.push(format!(
+            "{}:{}",
+            phase_dir.to_string_lossy(),
+            GUEST_PHASE_DIR
+        ));
+    }
 
     // A replay's env_overrides cannot shadow a canary variable (SBX-30): an
     // override with a canary's name is dropped, so the jail sees exactly one
@@ -1157,9 +1220,21 @@ pub struct NsjailOutcome {
     pub graph: KernelBehaviorGraphV1,
     pub exit_code: i32,
     pub wall_time_ms: u64,
+    /// Host-recorded per-phase results. P2-03 promotes these into the graph's
+    /// coverage object; keeping them here makes the host the authority for phase
+    /// exit codes and timeouts.
+    pub phases: Vec<PhaseOutcome>,
     /// Engine-level findings (`SB-ENGINE-FAILED`, `SB-OUTPUT-FLOOD`), advisory
     /// until sandbox findings are enforced.
     pub extra_findings: Vec<Finding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhaseOutcome {
+    pub name: String,
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub wall_time_ms: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1178,53 +1253,148 @@ pub async fn run_nsjail_sandbox_strict(
     let run_dir = sandbox_run_dir()?;
     let decoy_home = run_dir.path().join("home");
     std::fs::create_dir_all(&decoy_home).context("create ephemeral nsjail decoy home")?;
-    let log_path = run_dir.path().join("nsjail.log");
     let canary = CanaryProfile::from_env_run();
     canary.stage_decoy_home(&decoy_home)?;
 
-    let invocation = build_nsjail_args(
-        pkg_id,
-        tarball_path,
-        &decoy_home,
-        &log_path,
-        seccomp_cfg_path,
-        rootfs_base_dir,
-        memory_mb,
-        timeout_secs,
-        &canary,
-        trigger_spec,
-    )?;
+    // P2-02: detect the artifact from its bytes, unpack it on the host, and run
+    // one nsjail invocation per phase. Unknown formats keep the legacy single
+    // install command so a detection bug cannot turn into a silent clean result.
+    let tarball_bytes = std::fs::read(tarball_path)
+        .with_context(|| format!("read sandbox tarball {}", tarball_path.display()))?;
+    let plan = build_phase_plan(pkg_id, &tarball_bytes)?;
+    let legacy = matches!(plan.artifact_type, ArtifactType::Unknown);
+    let work_dir = run_dir.path().join("work");
+    let phase_dir = run_dir.path().join("phase");
+    if !legacy {
+        prepare_host_dirs(&plan, &tarball_bytes, &work_dir, &phase_dir)?;
+    }
 
-    let run = spawn_bounded(
-        &invocation,
-        Duration::from_secs(timeout_secs.saturating_add(5)),
-    )
-    .await?;
-    let nsjail_log = read_bounded_file(&log_path, MAX_NSJAIL_LOG_BYTES);
+    let phase_specs: Vec<PhaseSpec> = if legacy {
+        vec![PhaseSpec {
+            name: "legacy-install",
+            command: String::new(),
+        }]
+    } else {
+        plan.phases.clone()
+    };
 
-    let mut events = parse_nsjail_log(&nsjail_log);
-    events.extend(parse_nsjail_telemetry(&run.stderr.bytes));
-    let mut canary_leaks = canary.scan_payload(CanaryChannel::Stdout, &run.stdout.bytes);
-    canary_leaks.extend(canary.scan_payload(CanaryChannel::Stderr, &run.stderr.bytes));
-
+    let mut all_events = Vec::new();
+    let mut all_leaks = Vec::new();
+    let mut phase_outcomes = Vec::new();
     let mut extra_findings = Vec::new();
-    if run.exit_code == HOME_COPY_FAILED_EXIT
-        && String::from_utf8_lossy(&run.stderr.bytes).contains(HOME_COPY_FAILED_MARKER)
-    {
-        extra_findings.push(engine_failed_finding(
-            "the per-run home canary staging copy failed",
-        ));
-    }
-    if let Some(reason) = nsjail_engine_failure(&nsjail_log, run.exit_code) {
-        tracing::error!(
-            "Tier 2 nsjail could not run {}: {} (package not executed)",
+    let mut overall_exit = 0;
+    let mut engine_failure_reported = false;
+    let mut flood_reported = false;
+
+    for (index, phase) in phase_specs.iter().enumerate() {
+        let log_path = run_dir.path().join(format!("nsjail-{index}.log"));
+        let phase_command = if legacy {
+            None
+        } else {
+            Some(guest_phase_command(phase.name))
+        };
+        let invocation = build_nsjail_args_with_options(
             pkg_id,
-            reason
-        );
-        extra_findings.push(engine_failed_finding(&reason));
+            tarball_path,
+            &decoy_home,
+            &log_path,
+            seccomp_cfg_path,
+            rootfs_base_dir,
+            memory_mb,
+            timeout_secs,
+            &canary,
+            trigger_spec,
+            if legacy { None } else { Some(&work_dir) },
+            if legacy { None } else { Some(&phase_dir) },
+            phase_command.as_deref(),
+        )?;
+
+        let phase_started = Instant::now();
+        let run = match spawn_bounded(
+            &invocation,
+            Duration::from_secs(timeout_secs.saturating_add(5)),
+        )
+        .await
+        {
+            Ok(run) => run,
+            Err(error) => {
+                tracing::warn!(
+                    "Tier 2 phase '{}' did not complete for {}: {}",
+                    phase.name,
+                    pkg_id,
+                    error
+                );
+                phase_outcomes.push(PhaseOutcome {
+                    name: phase.name.to_string(),
+                    exit_code: 124,
+                    timed_out: true,
+                    wall_time_ms: phase_started.elapsed().as_millis() as u64,
+                });
+                if overall_exit == 0 {
+                    overall_exit = 124;
+                }
+                continue;
+            }
+        };
+        let nsjail_log = read_bounded_file(&log_path, MAX_NSJAIL_LOG_BYTES);
+        all_events.extend(parse_nsjail_log(&nsjail_log));
+        all_events.extend(parse_nsjail_telemetry(&run.stderr.bytes));
+        all_leaks.extend(canary.scan_payload(CanaryChannel::Stdout, &run.stdout.bytes));
+        all_leaks.extend(canary.scan_payload(CanaryChannel::Stderr, &run.stderr.bytes));
+
+        if run.exit_code == HOME_COPY_FAILED_EXIT
+            && String::from_utf8_lossy(&run.stderr.bytes).contains(HOME_COPY_FAILED_MARKER)
+            && !engine_failure_reported
+        {
+            extra_findings.push(engine_failed_finding(
+                "the per-run home canary staging copy failed",
+            ));
+            engine_failure_reported = true;
+        }
+        if let Some(reason) = nsjail_engine_failure(&nsjail_log, run.exit_code) {
+            tracing::error!(
+                "Tier 2 nsjail could not run phase '{}' for {}: {} (package not executed)",
+                phase.name,
+                pkg_id,
+                reason
+            );
+            if !engine_failure_reported {
+                extra_findings.push(engine_failed_finding(&reason));
+                engine_failure_reported = true;
+            }
+        }
+        if run.flood_killed && !flood_reported {
+            extra_findings.push(output_flood_finding(run.stdout.total, run.stderr.total));
+            flood_reported = true;
+        }
+
+        phase_outcomes.push(PhaseOutcome {
+            name: phase.name.to_string(),
+            exit_code: run.exit_code,
+            timed_out: false,
+            wall_time_ms: phase_started.elapsed().as_millis() as u64,
+        });
+        if overall_exit == 0 && run.exit_code != 0 {
+            overall_exit = run.exit_code;
+        }
     }
-    if run.flood_killed {
-        extra_findings.push(output_flood_finding(run.stdout.total, run.stderr.total));
+
+    if let Some(gap) = &plan.coverage_gap {
+        if plan.artifact_type != ArtifactType::Unknown {
+            extra_findings.push(Finding {
+                id: "SB-COVERAGE-GAP".into(),
+                title: "Sandbox phase plan has a coverage gap".into(),
+                severity: FindingSeverity::Medium,
+                description: format!(
+                    "artifact={}, ecosystem={}: {}",
+                    plan.artifact_type.as_str(),
+                    pkg_id.ecosystem,
+                    gap
+                ),
+                file: "sandbox-engine".into(),
+                line: None,
+            });
+        }
     }
 
     let graph = normalize_telemetry(
@@ -1232,16 +1402,17 @@ pub async fn run_nsjail_sandbox_strict(
         trigger_spec,
         manifest,
         resolved_ips,
-        &events,
+        &all_events,
         &[],
         &[],
-        &canary_leaks,
+        &all_leaks,
     );
 
     Ok(NsjailOutcome {
         graph,
-        exit_code: run.exit_code,
+        exit_code: overall_exit,
         wall_time_ms: started.elapsed().as_millis() as u64,
+        phases: phase_outcomes,
         extra_findings,
     })
 }
