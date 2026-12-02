@@ -44,6 +44,31 @@ suite is **not** in shipped builds — it needs `--features import-suite`, which
 links the node crate and builds RocksDB from source. Everything else runs
 anywhere.
 
+### Multi-process soak (`creg-soak`)
+
+`creg-bench` measures code paths inside one process. `creg-soak` is the other
+half: it drives sustained HTTP at real node processes and asks whether the
+cluster stays alive and converged.
+
+```bash
+# One read-only snapshot per node.
+creg-soak probe --node http://127.0.0.1:18080 --node http://127.0.0.1:18081
+
+# Sustained load, then convergence checks.
+creg-soak run --node http://127.0.0.1:18080 --node http://127.0.0.1:18081 \
+              --duration-secs 120 --rate 50 --out benchmarks/results/soak.json
+```
+
+It reports achieved rate, error rate, p50/p95/p99 latency, per-node tip advance
+and tip spread, and fails checks when a node stops answering, stops advancing,
+diverges beyond `--height-tolerance`, or exceeds `--max-error-rate`.
+
+Its load is read-only (`GET /v1/chain/stats`) in this version, so it proves API
+health, latency under concurrency and convergence — not consensus throughput.
+`all_nodes_advanced` will therefore fail on an idle network that does not
+produce empty blocks. Driving real block production needs publish load with a
+staked publisher key for the target network, which is the next increment.
+
 ### Replaying a captured block
 
 Generated transactions are the default, so import numbers are a floor. To price

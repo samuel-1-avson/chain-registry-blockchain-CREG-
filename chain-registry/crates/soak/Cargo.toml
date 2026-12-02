@@ -1,0 +1,22 @@
+[package]
+name = "creg-soak"
+version = "0.1.0"
+edition = "2021"
+description = "Sustained load and convergence soak test for a running CREG cluster"
+license = "MIT"
+
+[[bin]]
+name = "creg-soak"
+path = "src/main.rs"
+
+[dependencies]
+anyhow       = { workspace = true }
+chrono       = { workspace = true }
+clap         = { workspace = true }
+reqwest      = { workspace = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+tokio        = { workspace = true }
+
+[lints]
+workspace = true

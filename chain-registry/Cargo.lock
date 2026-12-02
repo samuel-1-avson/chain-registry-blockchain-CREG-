@@ -2666,6 +2666,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "creg-soak"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "creg-unpack"
 version = "0.1.0"
 dependencies = [
