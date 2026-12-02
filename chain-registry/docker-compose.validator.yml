@@ -110,6 +110,9 @@ services:
       - ./rules:/app/rules:ro
       - ./testnet/certs:/app/certs:ro
       # SBX-01: no host Docker socket in validators - creg-node refuses to start with one.
+    tmpfs:
+      # P0-04: sandbox staging + decoy homes live on a size-limited tmpfs.
+      - /var/lib/creg-sandbox-scratch:size=1g,mode=0700
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/v1/health"]
       interval: 10s
