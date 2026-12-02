@@ -5,8 +5,10 @@
 
 use anyhow::{bail, Context, Result};
 use common::{PackageId, PackageManifest};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use validator::kernel_sandbox::TriggerSpecV1;
+use validator::sandbox::{run_with_config, SandboxConfig};
 use zone_ipc::{
     decode_b64, enforce_zone_forbidden_env, ZoneCapabilitiesV1, ZoneCapabilityReportV1,
     ZoneEndpoint, ZoneId, ZoneIpcServer, ZoneKeyring, ZoneRequest, ZoneResponse,
@@ -45,7 +47,8 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
             if status.dev_bypass {
                 available_engines.push("dev-bypass".into());
             }
-            let rootfs_configured = std::env::var("CREG_SANDBOX_ROOTFS")
+            let rootfs_configured = std::env::var("CREG_SANDBOX_ROOTFS_DIR")
+                .or_else(|_| std::env::var("CREG_SANDBOX_ROOTFS"))
                 .ok()
                 .is_some_and(|v| !v.trim().is_empty());
             let report = ZoneCapabilityReportV1 {
@@ -70,7 +73,7 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
         }
         ZoneRequest::RunSandboxReplay {
             package_canonical,
-            content_hash: _,
+            content_hash,
             tarball_b64,
             manifest_json,
             trigger_spec_json,
@@ -91,6 +94,16 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                     }
                 }
             };
+            let actual_hash = hex::encode(Sha256::digest(&tarball));
+            if !actual_hash.eq_ignore_ascii_case(content_hash.trim()) {
+                return ZoneResponse::Error {
+                    code: 400,
+                    message: format!(
+                        "sandbox replay content_hash mismatch: request {}, tarball {}",
+                        content_hash, actual_hash
+                    ),
+                };
+            }
             let pkg_id = match parse_package_canonical(&package_canonical) {
                 Ok(id) => id,
                 Err(e) => {
@@ -119,17 +132,32 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                 }
             };
             let capped = Duration::from_secs(timeout_secs.clamp(1, 10));
+            let config = SandboxConfig {
+                timeout_secs: capped.as_secs(),
+                trigger_spec: trigger_spec.clone(),
+                bypass_cache: true,
+                ..SandboxConfig::default()
+            };
             let res = tokio::time::timeout(
                 capped.saturating_add(Duration::from_secs(2)),
-                validator::sandbox::run_with_trigger(&pkg_id, &tarball, &manifest, &trigger_spec),
+                run_with_config(&pkg_id, &tarball, &manifest, config),
             )
             .await;
 
             match res {
                 Ok(Ok(outcome)) => match serde_json::to_string(&outcome) {
-                    Ok(sandbox_result_json) => ZoneResponse::SandboxReplayResult {
-                        sandbox_result_json,
-                    },
+                    Ok(sandbox_result_json) => {
+                        let policy_bundle_id = SandboxConfig::default().policy_bundle_id;
+                        ZoneResponse::SandboxReplayResult {
+                            sandbox_result_json,
+                            content_hash: actual_hash,
+                            manifest_sha256: hex::encode(Sha256::digest(manifest_json.as_bytes())),
+                            trigger_sha256: hex::encode(Sha256::digest(
+                                trigger_spec_json.as_bytes(),
+                            )),
+                            policy_bundle_id,
+                        }
+                    }
                     Err(e) => ZoneResponse::Error {
                         code: 500,
                         message: format!("serialize SandboxResult failed: {e}"),
@@ -204,6 +232,29 @@ mod tests {
             assert!(
                 check_forbidden_env_map(ZoneId::Sandbox, &poisoned, SANDBOX_FORBIDDEN_ENV).is_err()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_replay_rejects_a_tarball_hash_mismatch() {
+        let response = handle_sandbox_request(
+            ZoneId::AgentRunner,
+            ZoneRequest::RunSandboxReplay {
+                package_canonical: "npm:foo@1.0.0".into(),
+                content_hash: "00".repeat(32),
+                tarball_b64: zone_ipc::encode_b64(b"not-the-hashed-bytes"),
+                manifest_json: serde_json::to_string(&PackageManifest::default()).unwrap(),
+                trigger_spec_json: serde_json::to_string(&TriggerSpecV1::default()).unwrap(),
+                timeout_secs: 5,
+            },
+        )
+        .await;
+        match response {
+            ZoneResponse::Error { code, message } => {
+                assert_eq!(code, 400);
+                assert!(message.contains("content_hash"), "{message}");
+            }
+            other => panic!("expected 400, got {other:?}"),
         }
     }
 

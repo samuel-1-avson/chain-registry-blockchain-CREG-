@@ -23,9 +23,9 @@ pub use firecracker::{
     VsockTelemetryFrame,
 };
 pub use nsjail::{
-    build_nsjail_args, compute_directory_tree_sha256, detect_nsjail_ready, nsjail_engine_failure,
-    nsjail_install_command, nsjail_self_test, parse_nsjail_log, parse_nsjail_telemetry,
-    resolve_rootfs_strict, run_nsjail_sandbox_strict, sandbox_scratch_base,
+    build_nsjail_args, compute_directory_tree_sha256, detect_nsjail_ready, nsjail_binary,
+    nsjail_engine_failure, nsjail_install_command, nsjail_self_test, parse_nsjail_log,
+    parse_nsjail_telemetry, resolve_rootfs_strict, run_nsjail_sandbox_strict, sandbox_scratch_base,
     write_rootfs_digest_manifest, NsjailInvocation, NsjailOutcome, RootfsDigestEntry,
     RootfsDigestManifest, VerifiedRootfs, GUEST_CWD, GUEST_PATH, NSJAIL_RLIMIT_AS_FLOOR_MB,
     ROOTFS_DIGEST_MANIFEST_FILENAME, SB_ENGINE_FAILED, SB_OUTPUT_FLOOD,
@@ -296,12 +296,13 @@ mod tests {
         assert!(joined.contains("/pkg/package.tar.gz"));
         assert!(!joined.contains("mount /mnt/mount_point") && !joined.is_empty());
 
-        // A trigger override cannot shadow a canary variable: it is dropped.
+        // A trigger override cannot shadow a canary variable: P0-07 rejects
+        // reserved sandbox environment keys before the builder runs.
         let mut shadowing = TriggerSpecV1::default();
         shadowing
             .env_overrides
             .insert("NPM_TOKEN".into(), "attacker-chosen".into());
-        let inv = build_nsjail_args(
+        let err = build_nsjail_args(
             &pkg,
             &tarball,
             &decoy,
@@ -313,14 +314,8 @@ mod tests {
             &canary,
             &shadowing,
         )
-        .unwrap();
-        let npm_tokens: Vec<&String> = inv
-            .args
-            .iter()
-            .filter(|a| a.starts_with("NPM_TOKEN="))
-            .collect();
-        assert_eq!(npm_tokens.len(), 1);
-        assert!(npm_tokens[0].starts_with("NPM_TOKEN=CREG_CANARY_"));
+        .unwrap_err();
+        assert!(err.to_string().contains("reserved"), "{err}");
 
         // Ensure libbpf filename telemetry doesn't trigger false-positive bpf escape event
         let logs = b"[SECCOMP] openat(AT_FDCWD, \"/usr/lib/libbpf.so.1\", O_RDONLY) = 3\n";

@@ -19,7 +19,7 @@ use validator::ai_agent::{
     ValidatorAiConfig,
 };
 use validator::kernel_sandbox::{KernelBehaviorGraphV1, TriggerSpecV1};
-use validator::sandbox::SandboxResult;
+use validator::sandbox::{SandboxConfig, SandboxResult};
 use zone_ipc::{
     decode_b64, encode_b64, enforce_zone_forbidden_env, ProviderProbeEntryV1,
     ProviderProbeReportV1, ZoneCapabilitiesV1, ZoneCapabilityReportV1, ZoneEndpoint, ZoneId,
@@ -108,6 +108,10 @@ impl SandboxReplayExecutor for ZoneIpcReplayExecutor {
                 serde_json::to_string(manifest).context("serialize PackageManifest")?;
             let trigger_spec_json =
                 serde_json::to_string(trigger_spec).context("serialize TriggerSpecV1")?;
+            let expected_content_hash = content_hash.clone();
+            let expected_manifest = hex::encode(Sha256::digest(manifest_json.as_bytes()));
+            let expected_trigger = hex::encode(Sha256::digest(trigger_spec_json.as_bytes()));
+            let expected_policy = SandboxConfig::default().policy_bundle_id;
             let req = ZoneRequest::RunSandboxReplay {
                 package_canonical: pkg_id.canonical(),
                 content_hash,
@@ -120,8 +124,35 @@ impl SandboxReplayExecutor for ZoneIpcReplayExecutor {
             match self.client.call(req_id, &req).await? {
                 ZoneResponse::SandboxReplayResult {
                     sandbox_result_json,
-                } => serde_json::from_str::<SandboxResult>(&sandbox_result_json)
-                    .context("decode SandboxResult from Zone 3"),
+                    content_hash: echoed_content_hash,
+                    manifest_sha256,
+                    trigger_sha256,
+                    policy_bundle_id,
+                } => {
+                    // P0-05: bind the answer to the exact request. Older peers
+                    // omit the echo fields; those are accepted for rollout
+                    // compatibility, but a present field must match.
+                    if !echoed_content_hash.is_empty()
+                        && echoed_content_hash != expected_content_hash
+                    {
+                        bail!(
+                            "sandbox replay binding mismatch: content hash {} != {}",
+                            echoed_content_hash,
+                            expected_content_hash
+                        );
+                    }
+                    if !manifest_sha256.is_empty() && manifest_sha256 != expected_manifest {
+                        bail!("sandbox replay binding mismatch: manifest digest");
+                    }
+                    if !trigger_sha256.is_empty() && trigger_sha256 != expected_trigger {
+                        bail!("sandbox replay binding mismatch: trigger digest");
+                    }
+                    if !policy_bundle_id.is_empty() && policy_bundle_id != expected_policy {
+                        bail!("sandbox replay binding mismatch: policy bundle");
+                    }
+                    serde_json::from_str::<SandboxResult>(&sandbox_result_json)
+                        .context("decode SandboxResult from Zone 3")
+                }
                 ZoneResponse::Error { code, message } => {
                     bail!("Zone 3 sandbox replay returned error {code}: {message}")
                 }
@@ -644,6 +675,10 @@ mod tests {
                         };
                         ZoneResponse::SandboxReplayResult {
                             sandbox_result_json: serde_json::to_string(&mock).unwrap(),
+                            content_hash: String::new(),
+                            manifest_sha256: String::new(),
+                            trigger_sha256: String::new(),
+                            policy_bundle_id: String::new(),
                         }
                     }
                     _ => ZoneResponse::Error {

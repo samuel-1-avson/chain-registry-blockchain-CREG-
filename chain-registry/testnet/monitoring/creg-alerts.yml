@@ -194,6 +194,15 @@ groups:
           summary: "Degraded sandbox engine on {{ $labels.instance }}"
           description: "Engine={{ $labels.engine }} reports degraded: no isolated engine, or its self-test failed. See the sandbox note in /v1/health."
 
+      - alert: CregSandboxEcosystemMissing
+        expr: creg_sandbox_ecosystem_ready == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sandbox rootfs missing for {{ $labels.ecosystem }} on {{ $labels.instance }}"
+          description: "creg_sandbox_ecosystem_ready=0 ({{ $labels.state }}) means packages from this ecosystem cannot run in the isolated sandbox."
+
   # Faucet / relayer wallet balances are emitted by those services, not the
   # node. If you run them with their own metrics (or a blackbox balance probe),
   # add rules like:

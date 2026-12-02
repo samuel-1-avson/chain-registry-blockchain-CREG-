@@ -684,6 +684,15 @@ pub enum ZoneResponse {
     },
     SandboxReplayResult {
         sandbox_result_json: String,
+        /// P0-05 binding echo. Older peers may omit these fields.
+        #[serde(default)]
+        content_hash: String,
+        #[serde(default)]
+        manifest_sha256: String,
+        #[serde(default)]
+        trigger_sha256: String,
+        #[serde(default)]
+        policy_bundle_id: String,
     },
     AgentInvestigationResult {
         report_json: String,

@@ -41,6 +41,7 @@ pgp        = "0.14"
 tempfile   = "3"
 ml-validator = { path = "../ml-validator" }
 base64       = "0.22"
+libc         = "0.2"
 ed25519-dalek = { workspace = true }
 wasm_sandbox_crate = { package = "wasm-sandbox", path = "../wasm-sandbox" }
 

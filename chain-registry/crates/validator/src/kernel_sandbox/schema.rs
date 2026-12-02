@@ -70,6 +70,22 @@ impl Default for TriggerSpecV1 {
     }
 }
 
+fn is_reserved_trigger_env_key(key: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "PATH",
+        "HOME",
+        "NPM_TOKEN",
+        "GITHUB_TOKEN",
+        "OPENAI_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "JAVA_TOOL_OPTIONS",
+    ];
+    const PREFIXES: &[&str] = &["LD_", "PYTHON", "RUBY", "CREG_"];
+    EXACT.contains(&key) || PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+}
+
 impl TriggerSpecV1 {
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.schema_version != TRIGGER_SPEC_SCHEMA_VERSION {
@@ -93,6 +109,9 @@ impl TriggerSpecV1 {
                 || k.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
             {
                 anyhow::bail!("invalid TriggerSpecV1 env key '{}'", k);
+            }
+            if is_reserved_trigger_env_key(k) {
+                anyhow::bail!("TriggerSpecV1 env key '{}' is reserved by the sandbox", k);
             }
             if v.len() > 4096 || v.bytes().any(|b| b == 0) {
                 anyhow::bail!("invalid TriggerSpecV1 env value for '{}'", k);
@@ -982,6 +1001,26 @@ mod coverage_tests {
         let legacy: KernelBehaviorGraphV1 = serde_json::from_value(value).unwrap();
         assert_eq!(legacy.schema_version, 1);
         assert_eq!(legacy.coverage, ExecutionCoverageV1::default());
+    }
+
+    #[test]
+    fn reserved_trigger_env_is_rejected() {
+        let mut spec = TriggerSpecV1::default();
+        spec.env_overrides.insert("CI".into(), "true".into());
+        assert!(spec.validate().is_ok());
+        for key in [
+            "PATH",
+            "HOME",
+            "NPM_TOKEN",
+            "LD_PRELOAD",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "CREG_TRIGGER_SHA256",
+        ] {
+            spec.env_overrides.insert(key.into(), "value".into());
+            assert!(spec.validate().is_err(), "{key} must be reserved");
+            spec.env_overrides.remove(key);
+        }
     }
 
     #[test]

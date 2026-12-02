@@ -71,7 +71,6 @@ x-validator-env: &validator-env
   CREG_TLS_CERT: "${CREG_TLS_CERT:-/app/certs/server.crt}"
   CREG_TLS_KEY: "${CREG_TLS_KEY:-/app/certs/server.key}"
   CREG_SANDBOX_NSJAIL_CONFIG: "/app/config/sandbox/nsjail-seccomp.cfg"
-  CREG_SANDBOX_DOCKER_SECCOMP: "/app/config/sandbox/docker-seccomp.json"
   CREG_SANDBOX_ROOTFS_DIR: "/app/config/sandbox/rootfs"
   CREG_SANDBOX_TIMEOUT: "${CREG_SANDBOX_TIMEOUT:-120}"
   CREG_SANDBOX_MEMORY_MB: "${CREG_SANDBOX_MEMORY_MB:-512}"

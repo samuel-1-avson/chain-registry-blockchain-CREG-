@@ -580,6 +580,31 @@ pub async fn render(state: Arc<RwLock<NodeState>>) -> String {
         ],
         1.0,
     );
+    let readiness = validator::sandbox::readiness().await;
+    for (ecosystem, state) in &readiness.ecosystems {
+        labeled_metric(
+            &mut out,
+            "creg_sandbox_ecosystem_ready",
+            "1 when the pinned rootfs for an ecosystem is present (state label is the reason otherwise)",
+            "gauge",
+            &[("ecosystem", ecosystem.as_str()), ("state", state.as_str())],
+            if state == "ready" { 1.0 } else { 0.0 },
+        );
+    }
+    for (engine, ecosystem, outcome, count) in validator::sandbox::sandbox_run_counts() {
+        labeled_metric(
+            &mut out,
+            "creg_sandbox_runs_total",
+            "Sandbox executions by selected engine, ecosystem and outcome",
+            "counter",
+            &[
+                ("engine", engine.as_str()),
+                ("ecosystem", ecosystem.as_str()),
+                ("outcome", outcome.as_str()),
+            ],
+            count as f64,
+        );
+    }
 
     // Deterministic analysis assets are identified by their actual content
     // digests. Phase C startup rejects an incomplete profile; these metrics
