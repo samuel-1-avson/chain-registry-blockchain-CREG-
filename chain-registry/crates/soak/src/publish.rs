@@ -28,6 +28,9 @@ pub struct PublishOptions {
     pub concurrency: usize,
     /// 64 hex characters; the same seed always derives the same publisher.
     pub publisher_seed: String,
+    /// Optional secp256k1 key (0x + 64 hex) for the EVM half. Use this when the
+    /// staked EOA already exists and its key is not derivable from the seed.
+    pub evm_key_file: Option<PathBuf>,
     pub chain_id: String,
     pub staking_contract: String,
     pub genesis_hash: String,
@@ -160,9 +163,27 @@ pub async fn run(options: PublishOptions) -> Result<()> {
         .try_into()
         .context("--publisher-seed must be 32 bytes")?;
     let ed25519 = SigningKey::from_ed25519_seed(&seed);
-    // Derive the EVM key from the same seed so one seed names one publisher.
-    let evm_seed = hex::decode(sha256_hex(&seed)).expect("sha256 hex");
-    let evm = EvmSigningKey::from_slice(&evm_seed).expect("EVM signing key");
+    // Derive the EVM key from the same seed so one seed names one publisher,
+    // unless the operator supplies the key of an already-staked EOA.
+    let evm = match &options.evm_key_file {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("read EVM key file {}", path.display()))?;
+            let trimmed = raw.trim().trim_start_matches("0x");
+            let bytes =
+                hex::decode(trimmed).with_context(|| format!("{} is not hex", path.display()))?;
+            anyhow::ensure!(
+                bytes.len() == 32,
+                "EVM key file {} must hold 32 bytes (0x + 64 hex)",
+                path.display()
+            );
+            EvmSigningKey::from_slice(&bytes).context("EVM signing key")?
+        }
+        None => {
+            let evm_seed = hex::decode(sha256_hex(&seed)).expect("sha256 hex");
+            EvmSigningKey::from_slice(&evm_seed).expect("EVM signing key")
+        }
+    };
     let publisher_address = evm_address(&evm);
     let publisher_pubkey = hex::encode(ed25519.public_key().ed25519_bytes());
     println!("publisher address {publisher_address}");

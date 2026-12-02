@@ -94,6 +94,10 @@ enum Commands {
         /// Omit for a random publisher.
         #[arg(long)]
         publisher_seed: Option<String>,
+        /// Key file (0x + 64 hex) for the EVM half, when the staked EOA
+        /// already exists and its key is not derived from --publisher-seed.
+        #[arg(long, value_name = "PATH")]
+        evm_key_file: Option<PathBuf>,
         /// Chain id signed into the request. Defaults to the node's reported id.
         #[arg(long)]
         chain_id: Option<String>,
@@ -268,6 +272,7 @@ async fn main() -> Result<()> {
             rate,
             concurrency,
             publisher_seed,
+            evm_key_file,
             chain_id,
             staking_contract,
             genesis_hash,
@@ -295,6 +300,7 @@ async fn main() -> Result<()> {
                 rate,
                 concurrency,
                 publisher_seed: seed,
+                evm_key_file,
                 chain_id,
                 staking_contract,
                 genesis_hash,
