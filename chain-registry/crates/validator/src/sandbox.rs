@@ -18,8 +18,17 @@ use common::{Finding, FindingSeverity, PackageManifest};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// SHA-256 of the seccomp policy file, reported in the sandbox health note so
+/// an operator can pin the exact policy version a validator loaded (D5).
+fn seccomp_policy_sha256(path: Option<&Path>) -> String {
+    match path.and_then(|p| std::fs::read(p).ok()) {
+        Some(bytes) => hex::encode(Sha256::digest(&bytes)),
+        None => "unavailable".to_string(),
+    }
+}
 
 async fn command_ready(program: &str, args: &[&str]) -> bool {
     match tokio::process::Command::new(program)
@@ -200,6 +209,7 @@ async fn detect_engine_status() -> SandboxStatus {
         } else {
             "sandbox findings are advisory"
         };
+        let policy_sha = seccomp_policy_sha256(cfg.nsjail_config_path.as_deref());
         return match nsjail_self_test(
             cfg.nsjail_config_path.as_deref(),
             cfg.rootfs_base_dir.as_deref(),
@@ -212,7 +222,7 @@ async fn detect_engine_status() -> SandboxStatus {
                 isolated: true,
                 degraded: false,
                 note: format!(
-                    "Tier 2 nsjail self-test passed (seccomp policy compiles, jail starts, digest-pinned rootfs). \
+                    "Tier 2 nsjail self-test passed (seccomp policy compiles, jail starts, digest-pinned rootfs; seccomp_policy_sha256={policy_sha}). \
                      Behavioural telemetry is limited to seccomp kills and stdio canaries; {advisory}."
                 ),
                 self_test_error: None,
@@ -229,7 +239,7 @@ async fn detect_engine_status() -> SandboxStatus {
                     degraded: true,
                     note: format!(
                         "Tier 2 nsjail is installed but its self-test failed, so packages are not executed \
-                         (each run records SB-ENGINE-FAILED; {advisory}): {reason}"
+                         (each run records SB-ENGINE-FAILED; seccomp_policy_sha256={policy_sha}; {advisory}): {reason}"
                     ),
                     self_test_error: Some(reason),
                 }
@@ -1038,5 +1048,38 @@ mod tests {
             Some(value) => std::env::set_var(name, value),
             None => std::env::remove_var(name),
         }
+    }
+
+    #[test]
+    fn seccomp_policy_is_versioned_and_filters_arguments() {
+        let policy = include_str!("../../../config/sandbox/nsjail-seccomp.cfg");
+        assert!(policy.contains("CREG-SECCOMP-POLICY-V3"));
+        assert!(policy.contains("DEFAULT KILL"));
+        for needle in [
+            "clone(clone_flags)",
+            "socket(domain)",
+            "socketpair(domain)",
+            "ioctl(fd, request)",
+            "prctl(option)",
+            "SYSCALL[435]",
+        ] {
+            assert!(policy.contains(needle), "missing policy guard: {needle}");
+        }
+        assert!(!policy.contains("ALLOW { clone,"));
+        assert!(!policy.contains("ALLOW { ioctl }"));
+    }
+
+    #[test]
+    fn seccomp_policy_sha256_reads_the_policy_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("policy.cfg");
+        std::fs::write(&path, b"policy\n").expect("write policy");
+        let digest = seccomp_policy_sha256(Some(&path));
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            digest,
+            "c82fc52c78bf8154d4dd7d8766c422ab151052d72098d72ded237aafcd78e4e0"
+        );
+        assert_eq!(seccomp_policy_sha256(None), "unavailable");
     }
 }
