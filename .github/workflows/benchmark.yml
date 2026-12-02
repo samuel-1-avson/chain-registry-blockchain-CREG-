@@ -88,6 +88,27 @@ jobs:
           fi
           python3 benchmarks/tools/validate_runs.py "${files[@]}"
 
+      - name: Dashboard layout renders
+        run: |
+          # The dashboard is a viewer, so this only proves it still renders the
+          # panes it promises. No TTY: the snapshot uses a test backend.
+          baseline="benchmarks/baselines/reference-${PROFILE}.json"
+          if [ ! -f "$baseline" ]; then
+            echo "No baseline for ${PROFILE}; skipping the layout check."
+            exit 0
+          fi
+
+          ./target/release/creg-bench tui \
+            --replay "$baseline" --baseline "$baseline" \
+            --snapshot dashboard-trend.txt --view trend --metric crypto.sha256_1kib
+          grep -q "CREG benchmark" dashboard-trend.txt
+          grep -q "trend · crypto.sha256_1kib" dashboard-trend.txt
+
+          ./target/release/creg-bench tui \
+            --replay "$baseline" --baseline "$baseline" \
+            --snapshot dashboard-compare.txt --view compare
+          grep -q "compare vs baseline" dashboard-compare.txt
+
       - name: Compare against the committed baseline, if one exists
         run: |
           baseline="benchmarks/baselines/reference-${PROFILE}.json"

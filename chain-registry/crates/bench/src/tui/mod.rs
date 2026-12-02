@@ -33,7 +33,9 @@ use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Gauge, List, ListItem, Paragraph, Row, Table};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, Gauge, List, ListItem, Paragraph, Row, Sparkline, Table,
+};
 use ratatui::{Frame, Terminal};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -60,6 +62,7 @@ enum SuiteState {
 enum BottomView {
     Checks,
     Compare,
+    Trend,
 }
 
 struct SuiteRow {
@@ -74,6 +77,23 @@ struct MetricRow {
     value: String,
     cv: f64,
     rate: String,
+    detail: MetricDetail,
+    /// Pretty-printed annotations, when the suite attached any.
+    meta: Option<String>,
+}
+
+/// Everything the detail overlay shows for one metric.
+#[derive(Clone)]
+struct MetricDetail {
+    unit: String,
+    mean: f64,
+    median: f64,
+    p95: f64,
+    min: f64,
+    max: f64,
+    stddev: f64,
+    n: usize,
+    per_sec: Option<f64>,
 }
 
 struct CheckRow {
@@ -96,6 +116,8 @@ struct App {
     metrics: Vec<MetricRow>,
     checks: Vec<CheckRow>,
     compare: Vec<CompareView>,
+    /// Other recorded runs, oldest first, for the trend pane.
+    history: Vec<crate::RunResult>,
     notes: Vec<String>,
     started: Instant,
     /// In replay the run's own duration replaces the wall clock.
@@ -103,6 +125,10 @@ struct App {
     /// Rows scrolled back from the newest metric.
     scroll_back: usize,
     scroll_compare: usize,
+    /// Highlighted metric row.
+    selected: usize,
+    /// Whether the detail overlay for the selected metric is open.
+    show_detail: bool,
     bottom: BottomView,
     paused: bool,
     finished: Option<String>,
@@ -127,11 +153,14 @@ impl App {
             metrics: Vec::new(),
             checks: Vec::new(),
             compare: Vec::new(),
+            history: Vec::new(),
             notes: Vec::new(),
             started: Instant::now(),
             fixed_elapsed: None,
             scroll_back: 0,
             scroll_compare: 0,
+            selected: 0,
+            show_detail: false,
             bottom: BottomView::Checks,
             paused: false,
             finished: None,
@@ -144,6 +173,7 @@ impl App {
     fn replay(
         run: &crate::RunResult,
         baseline: Option<&crate::RunResult>,
+        history: Vec<crate::RunResult>,
         threshold_pct: f64,
     ) -> Self {
         let mut app = Self::new(Header {
@@ -189,6 +219,22 @@ impl App {
                 value: human_value(&metric.unit, metric.value),
                 cv: metric.stats.cv_pct,
                 rate: human_rate(metric.ops_per_sec),
+                detail: MetricDetail {
+                    unit: metric.unit.clone(),
+                    mean: metric.stats.mean,
+                    median: metric.stats.median,
+                    p95: metric.stats.p95,
+                    min: metric.stats.min,
+                    max: metric.stats.max,
+                    stddev: metric.stats.stddev,
+                    n: metric.stats.n,
+                    per_sec: metric.ops_per_sec,
+                },
+                meta: if metric.meta.is_null() {
+                    None
+                } else {
+                    serde_json::to_string_pretty(&metric.meta).ok()
+                },
             });
         }
 
@@ -217,17 +263,66 @@ impl App {
             app.bottom = BottomView::Compare;
         }
 
+        app.selected = app.metrics.len().saturating_sub(1);
+        app.history = history;
         app
     }
 
     fn toggle_bottom(&mut self) {
-        if self.compare.is_empty() {
+        let has_compare = !self.compare.is_empty();
+        let has_trend = !self.history.is_empty();
+        self.bottom = match self.bottom {
+            BottomView::Checks if has_compare => BottomView::Compare,
+            BottomView::Checks if has_trend => BottomView::Trend,
+            BottomView::Checks => BottomView::Checks,
+            BottomView::Compare if has_trend => BottomView::Trend,
+            BottomView::Compare => BottomView::Checks,
+            BottomView::Trend => BottomView::Checks,
+        };
+    }
+
+    /// Move the metric cursor; doing so stops auto-follow.
+    fn move_selection(&mut self, delta: isize) {
+        if self.metrics.is_empty() {
             return;
         }
-        self.bottom = match self.bottom {
-            BottomView::Checks => BottomView::Compare,
-            BottomView::Compare => BottomView::Checks,
-        };
+        let max = self.metrics.len() as isize - 1;
+        self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
+        self.paused = true;
+    }
+
+    fn toggle_detail(&mut self) {
+        if !self.metrics.is_empty() {
+            self.show_detail = !self.show_detail;
+        }
+    }
+
+    /// Select a metric by key, e.g. for a snapshot of its detail or trend.
+    fn select_metric(&mut self, key: &str) {
+        if let Some(index) = self.metrics.iter().position(|row| row.key == key) {
+            self.selected = index;
+        }
+    }
+
+    /// Force a pane for snapshots, so every layout can be rendered without a
+    /// terminal and without synthesising key presses.
+    fn set_view(&mut self, view: &str) {
+        match view {
+            "checks" => {
+                self.bottom = BottomView::Checks;
+                self.show_detail = false;
+            }
+            "compare" => {
+                self.bottom = BottomView::Compare;
+                self.show_detail = false;
+            }
+            "trend" => {
+                self.bottom = BottomView::Trend;
+                self.show_detail = false;
+            }
+            "detail" => self.show_detail = true,
+            _ => {}
+        }
     }
 
     fn scroll_up(&mut self) {
@@ -235,6 +330,7 @@ impl App {
             BottomView::Checks => self.scroll_back = self.scroll_back.saturating_add(1),
             // Compare rows scroll from the top, so "up" means a smaller offset.
             BottomView::Compare => self.scroll_compare = self.scroll_compare.saturating_sub(1),
+            BottomView::Trend => {}
         }
     }
 
@@ -242,6 +338,7 @@ impl App {
         match self.bottom {
             BottomView::Checks => self.scroll_back = self.scroll_back.saturating_sub(1),
             BottomView::Compare => self.scroll_compare = self.scroll_compare.saturating_add(1),
+            BottomView::Trend => {}
         }
     }
 
@@ -267,7 +364,12 @@ impl App {
                 value,
                 per_sec,
                 cv_pct,
-                ..
+                n,
+                median,
+                p95,
+                min,
+                max,
+                stddev,
             } => {
                 if let Some(row) = self.suites.iter_mut().find(|row| row.name == suite) {
                     row.metrics += 1;
@@ -277,9 +379,27 @@ impl App {
                     value: human_value(&unit, value),
                     cv: cv_pct,
                     rate: human_rate(per_sec),
+                    detail: MetricDetail {
+                        unit: unit.clone(),
+                        mean: value,
+                        median,
+                        p95,
+                        min,
+                        max,
+                        stddev,
+                        n,
+                        per_sec,
+                    },
+                    meta: None,
                 });
                 if !self.paused {
-                    self.scroll_back = 0;
+                    self.selected = self.metrics.len() - 1;
+                }
+            }
+            BenchEvent::MetricMeta { suite, name, meta } => {
+                let key = format!("{suite}.{name}");
+                if let Some(row) = self.metrics.iter_mut().rev().find(|row| row.key == key) {
+                    row.meta = Some(meta);
                 }
             }
             BenchEvent::Note { message } => {
@@ -373,6 +493,7 @@ pub fn run(receiver: Receiver<BenchEvent>, header: Header) -> anyhow::Result<()>
 pub fn replay(
     run: &crate::RunResult,
     baseline: Option<&crate::RunResult>,
+    history: Vec<crate::RunResult>,
     threshold_pct: f64,
 ) -> anyhow::Result<()> {
     if !std::io::stdout().is_tty() {
@@ -382,7 +503,7 @@ pub fn replay(
         );
     }
 
-    let mut app = App::replay(run, baseline, threshold_pct);
+    let mut app = App::replay(run, baseline, history, threshold_pct);
 
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
@@ -400,16 +521,30 @@ pub fn replay(
     Ok(())
 }
 
+/// How a snapshot should be rendered.
+pub struct SnapshotOptions<'a> {
+    /// checks | compare | trend | detail | auto
+    pub view: &'a str,
+    /// Metric to highlight, e.g. `chain.block_decode_1000_tx`.
+    pub metric: Option<&'a str>,
+    pub width: u16,
+    pub height: u16,
+}
+
 /// Render a replayed run to plain text: no TTY, no ANSI, exact layout.
 pub fn replay_text(
     run: &crate::RunResult,
     baseline: Option<&crate::RunResult>,
+    history: Vec<crate::RunResult>,
     threshold_pct: f64,
-    width: u16,
-    height: u16,
+    snapshot: SnapshotOptions<'_>,
 ) -> String {
-    let app = App::replay(run, baseline, threshold_pct);
-    render_text(&app, width, height)
+    let mut app = App::replay(run, baseline, history, threshold_pct);
+    if let Some(key) = snapshot.metric {
+        app.select_metric(key);
+    }
+    app.set_view(snapshot.view);
+    render_text(&app, snapshot.width, snapshot.height)
 }
 
 fn event_loop(
@@ -441,11 +576,21 @@ fn event_loop(
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => break,
+                        KeyCode::Char('q') => break,
+                        KeyCode::Esc => {
+                            if app.show_detail {
+                                app.show_detail = false;
+                            } else {
+                                break;
+                            }
+                        }
                         KeyCode::Char(' ') => app.paused = !app.paused,
+                        KeyCode::Enter => app.toggle_detail(),
                         KeyCode::Tab => app.toggle_bottom(),
-                        KeyCode::Up | KeyCode::Char('k') => app.scroll_up(),
-                        KeyCode::Down | KeyCode::Char('j') => app.scroll_down(),
+                        KeyCode::Up => app.move_selection(-1),
+                        KeyCode::Down => app.move_selection(1),
+                        KeyCode::Char('k') => app.scroll_up(),
+                        KeyCode::Char('j') => app.scroll_down(),
                         _ => {}
                     }
                 }
@@ -543,8 +688,13 @@ fn ui(frame: &mut Frame, app: &App) {
     match app.bottom {
         BottomView::Checks => checks_pane(frame, app, chunks[2]),
         BottomView::Compare => compare_pane(frame, app, chunks[2]),
+        BottomView::Trend => trend_pane(frame, app, chunks[2]),
     }
     footer(frame, app, chunks[3]);
+
+    if app.show_detail {
+        detail_overlay(frame, app, area);
+    }
 }
 
 fn header(frame: &mut Frame, app: &App, area: Rect) {
@@ -650,22 +800,34 @@ fn suites_pane(frame: &mut Frame, app: &App, area: Rect) {
 
 fn metrics_pane(frame: &mut Frame, app: &App, area: Rect) {
     let visible = area.height.saturating_sub(3) as usize;
-    let end = app.metrics.len().saturating_sub(app.scroll_back);
+    let total = app.metrics.len();
+    let end = (app.selected + 1).max(visible).min(total);
     let start = end.saturating_sub(visible);
     let rows: Vec<Row> = app.metrics[start..end]
         .iter()
-        .map(|metric| {
+        .enumerate()
+        .map(|(offset, metric)| {
+            let selected = start + offset == app.selected;
             let cv_style = if metric.cv > 20.0 {
                 Style::default().fg(Color::Yellow)
             } else {
                 Style::default().fg(Color::DarkGray)
             };
-            Row::new(vec![
+            let row = Row::new(vec![
                 Cell::from(metric.key.clone()),
                 Cell::from(metric.value.clone()).style(Style::default().fg(Color::Cyan)),
                 Cell::from(format!("{:.1}%", metric.cv)).style(cv_style),
                 Cell::from(metric.rate.clone()).style(Style::default().fg(Color::DarkGray)),
-            ])
+            ]);
+            if selected {
+                row.style(
+                    Style::default()
+                        .bg(Color::Rgb(40, 60, 80))
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                row
+            }
         })
         .collect();
 
@@ -832,12 +994,179 @@ fn verdict_color(verdict: Verdict) -> Color {
     }
 }
 
-fn footer(frame: &mut Frame, app: &App, area: Rect) {
-    let hint = if app.compare.is_empty() {
-        " q quit · space pause · ↑↓ scroll "
-    } else {
-        " q quit · space pause · tab checks/compare · ↑↓ scroll "
+/// The distribution behind the selected metric, plus its annotations.
+fn detail_overlay(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(metric) = app.metrics.get(app.selected) else {
+        return;
     };
+    let popup = centered_rect(76, 66, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" {} ", metric.key));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let detail = &metric.detail;
+    let row = |label: &'static str, value: String| {
+        Line::from(vec![
+            Span::styled(format!("{label:<9}"), Style::default().fg(Color::DarkGray)),
+            Span::raw(value),
+        ])
+    };
+    let unit = detail.unit.as_str();
+    let mut lines = vec![
+        row("mean", human_value(unit, detail.mean)),
+        row("median", human_value(unit, detail.median)),
+        row("p95", human_value(unit, detail.p95)),
+        row(
+            "min/max",
+            format!(
+                "{} / {}",
+                human_value(unit, detail.min),
+                human_value(unit, detail.max)
+            ),
+        ),
+        row("stddev", human_value(unit, detail.stddev)),
+        row(
+            "samples",
+            format!(
+                "{} · cv {:.1}% · {}",
+                detail.n,
+                metric.cv,
+                human_rate(detail.per_sec)
+            ),
+        ),
+    ];
+
+    if let Some(meta) = &metric.meta {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "annotations",
+            Style::default().fg(Color::DarkGray),
+        )));
+        for line in meta.lines().take(inner.height.saturating_sub(8) as usize) {
+            lines.push(Line::from(line.to_string()));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Runs that recorded this metric, oldest first, as a sparkline.
+fn trend_pane(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(metric) = app.metrics.get(app.selected) else {
+        return;
+    };
+    let key = metric.key.clone();
+    let points: Vec<(&str, f64)> = app
+        .history
+        .iter()
+        .filter_map(|run| metric_value(run, &key).map(|value| (run.run.id.as_str(), value)))
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" trend · {key} · {} runs ", points.len()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if points.len() < 2 {
+        frame.render_widget(
+            Paragraph::new("fewer than two recorded runs in this directory contain this metric"),
+            inner,
+        );
+        return;
+    }
+
+    let max = points
+        .iter()
+        .map(|(_, value)| *value)
+        .fold(f64::MIN, f64::max)
+        .max(f64::EPSILON);
+    let min = points
+        .iter()
+        .map(|(_, value)| *value)
+        .fold(f64::MAX, f64::min);
+    let latest = points.last().map(|(_, value)| *value).unwrap_or_default();
+    let data: Vec<u64> = points
+        .iter()
+        .map(|(_, value)| ((value / max) * 100.0).round() as u64)
+        .collect();
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(2)])
+        .split(inner);
+    frame.render_widget(
+        Sparkline::default()
+            .data(&data)
+            .max(100)
+            .style(Style::default().fg(Color::Cyan)),
+        rows[0],
+    );
+
+    let unit = metric.detail.unit.as_str();
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                format!(
+                    "min {} · max {} · latest {}",
+                    human_value(unit, min),
+                    human_value(unit, max),
+                    human_value(unit, latest)
+                ),
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "{} → {}",
+                    points.first().map(|(id, _)| *id).unwrap_or_default(),
+                    points.last().map(|(id, _)| *id).unwrap_or_default()
+                ),
+                Style::default().fg(Color::DarkGray),
+            )),
+        ]),
+        rows[1],
+    );
+}
+
+fn metric_value(run: &crate::RunResult, key: &str) -> Option<f64> {
+    let (suite, name) = key.split_once('.')?;
+    run.metrics
+        .iter()
+        .find(|metric| metric.suite == suite && metric.name == name)
+        .map(|metric| metric.value)
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let margin_y = (100 - percent_y) / 2;
+    let margin_x = (100 - percent_x) / 2;
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage(margin_y),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage(margin_y),
+        ])
+        .split(area);
+    let horizontal = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(margin_x),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage(margin_x),
+        ])
+        .split(vertical[1]);
+    horizontal[1]
+}
+
+fn footer(frame: &mut Frame, app: &App, area: Rect) {
+    let mut hint = String::from(" q quit · space pause · ↑↓ select · enter detail");
+    if !app.compare.is_empty() || !app.history.is_empty() {
+        hint.push_str(" · tab panes · k/j scroll");
+    }
+    hint.push(' ');
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             hint,

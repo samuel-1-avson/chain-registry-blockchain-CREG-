@@ -107,6 +107,12 @@ struct TuiOptions {
     /// Smallest change treated as real when comparing, in percent.
     #[arg(long, default_value_t = 10.0, requires = "replay")]
     threshold_pct: f64,
+    /// With --snapshot: which pane to render (checks, compare, trend, detail).
+    #[arg(long, value_name = "VIEW", requires = "snapshot")]
+    view: Option<String>,
+    /// With --snapshot: metric to select, e.g. chain.block_decode_1000_tx.
+    #[arg(long, value_name = "KEY", requires = "snapshot")]
+    metric: Option<String>,
 }
 
 #[derive(Args)]
@@ -316,13 +322,20 @@ fn tui(options: TuiOptions) -> anyhow::Result<i32> {
             None => None,
         };
 
+        let history = load_history(path, &run.run.profile, 12);
+
         if let Some(snapshot) = &options.snapshot {
             let text = creg_bench::tui::replay_text(
                 &run,
                 baseline.as_ref(),
+                history,
                 options.threshold_pct,
-                120,
-                40,
+                creg_bench::tui::SnapshotOptions {
+                    view: options.view.as_deref().unwrap_or("auto"),
+                    metric: options.metric.as_deref(),
+                    width: 120,
+                    height: 40,
+                },
             );
             if let Some(parent) = snapshot.parent() {
                 std::fs::create_dir_all(parent).ok();
@@ -333,7 +346,7 @@ fn tui(options: TuiOptions) -> anyhow::Result<i32> {
             return Ok(0);
         }
 
-        creg_bench::tui::replay(&run, baseline.as_ref(), options.threshold_pct)?;
+        creg_bench::tui::replay(&run, baseline.as_ref(), history, options.threshold_pct)?;
         return Ok(0);
     }
 
@@ -577,6 +590,42 @@ fn benchmarks_root() -> PathBuf {
         .nth(2)
         .map(Path::to_path_buf)
         .unwrap_or(cwd)
+}
+
+/// Recent runs of the same profile from the directory holding `path`, oldest
+/// first. Feeds the trend pane; `latest.json` is skipped because it duplicates a
+/// timestamped file.
+fn load_history(path: &Path, profile: &str, limit: usize) -> Vec<RunResult> {
+    let Some(directory) = path.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|candidate| {
+            candidate
+                .extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .filter(|candidate| {
+            candidate
+                .file_name()
+                .is_some_and(|name| name != "latest.json")
+        })
+        .collect();
+    files.sort();
+
+    let start = files.len().saturating_sub(limit);
+    let mut runs: Vec<RunResult> = files[start..]
+        .iter()
+        .filter_map(|file| report::read_json(file).ok())
+        .collect();
+    runs.retain(|run| run.run.profile == profile);
+    runs
 }
 
 fn default_result_path(run_id: &str) -> PathBuf {

@@ -30,6 +30,18 @@ pub enum BenchEvent {
         per_sec: Option<f64>,
         cv_pct: f64,
         n: usize,
+        median: f64,
+        p95: f64,
+        min: f64,
+        max: f64,
+        stddev: f64,
+    },
+    /// The parameters attached to the metric that was just recorded.
+    MetricMeta {
+        suite: String,
+        name: String,
+        /// Pretty-printed JSON, ready to display.
+        meta: String,
     },
     /// Free-form progress line that would otherwise be printed to stderr.
     Note { message: String },

@@ -92,10 +92,21 @@ creg-bench tui --replay benchmarks/results/latest.json \
 
 The compare pane lists baseline, current, change and verdict per metric, coloured
 by verdict (green improved, red regressed, yellow unstable, cyan new, magenta
-removed). `tab` switches between it and the checks pane, `↑↓`/`j k` scroll.
-`unstable` rows are the honest ones: the change is inside the two runs' own
-noise, so it is shown and not judged. `--snapshot` works in replay too, which is
-how the comparison layout is tested without a terminal.
+removed). `unstable` rows are the honest ones: the change is inside the two runs'
+own noise, so it is shown and not judged.
+
+Keys: `↑↓` move the metric cursor, `enter` opens the detail overlay (mean,
+median, p95, min/max, stddev, sample count and the suite's annotations), `tab`
+cycles checks → compare → trend, `k`/`j` scroll the bottom pane, `space` pauses
+auto-follow, `q` quits.
+
+The **trend** pane plots the selected metric across recent runs of the same
+profile found next to the replayed file, with min/max/latest and the run range.
+
+`--snapshot` renders one frame as text through a test backend (no TTY, no ANSI),
+and `--view <checks|compare|trend|detail>` plus `--metric <suite.name>` choose
+what to render. CI uses exactly that to assert the layout still draws, which is
+how the frames in this document are produced.
 
 The replay view reads the same JSON `report::compare` reads, so the numbers in
 the pane and in `creg-bench compare` cannot drift apart.

@@ -294,6 +294,11 @@ impl Ctx {
             per_sec,
             cv_pct: stats.cv_pct,
             n: stats.n,
+            median: stats.median,
+            p95: stats.p95,
+            min: stats.min,
+            max: stats.max,
+            stddev: stats.stddev,
         });
     }
 
@@ -419,8 +424,19 @@ impl Ctx {
 
     /// Attach parameters to the most recent metric.
     pub fn annotate(&mut self, meta: serde_json::Value) {
-        if let Some(metric) = self.metrics.last_mut() {
-            metric.meta = meta;
+        let Some(metric) = self.metrics.last_mut() else {
+            return;
+        };
+        metric.meta = meta.clone();
+        let suite = metric.suite.clone();
+        let name = metric.name.clone();
+        if self.events.is_some() {
+            let text = serde_json::to_string_pretty(&meta).unwrap_or_default();
+            self.emit(BenchEvent::MetricMeta {
+                suite,
+                name,
+                meta: text,
+            });
         }
     }
 
