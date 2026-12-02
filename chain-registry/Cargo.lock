@@ -1944,6 +1944,7 @@ dependencies = [
  "resolver",
  "rocksdb",
  "rust-embed",
+ "secp256k1",
  "semver 1.0.27",
  "serde",
  "serde_json",
@@ -2598,6 +2599,7 @@ dependencies = [
  "sha2 0.10.9",
  "sha3",
  "threshold-encryption",
+ "windows-sys 0.48.0",
  "x25519-dalek",
 ]
 

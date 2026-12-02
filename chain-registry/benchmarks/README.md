@@ -360,34 +360,37 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
   the median from 44.5 ms to 37.1 ms for a 1,000-tx block, with all 24
   `chain_store` tests passing.
 - **Authorized publishes cost ~43× more to validate than legacy ones.** A
-  1,000-tx block of `PublishAuthorizedV1` transactions validates in **388 ms**
-  (CV 2.6%) against **9 ms** for the legacy `Publish` path — ~388 µs per
-  transaction, dominated by Ed25519 verification plus EVM personal-sign
-  recovery, both of which the legacy variant skips entirely. Add the ~70 ms
-  insert and an authorized 1,000-tx block lands near 0.46 s, so a node validates
-  its way to **~2.2 blocks/s (~2.2k tx/s)** — not the ~27 blocks/s the legacy
-  path suggests. This is a floor: the benchmark uses a one-key keyset, and a
-  real 2-of-3 publisher verifies more signatures.
-- **The 388 ms is 99% signature work, and both obvious levers pay.** Over the
-  same 1,000 authorized transactions, keyset verification plus EVM recovery takes
+  1,000-tx block of `PublishAuthorizedV1` transactions validated in **~369 ms**
+  (two runs: 357 and 381) against **9 ms** for the legacy `Publish` path —
+  ~369 µs per transaction, dominated by Ed25519 verification plus EVM
+  personal-sign recovery, both of which the legacy variant skips entirely. Add
+  the ~53 ms insert and an authorized 1,000-tx block lands near 0.42 s — a node
+  validates its way to **~2.4 blocks/s (~2.4k tx/s)**, not the ~27 blocks/s the
+  legacy path suggests. This is a floor: the benchmark uses a one-key keyset,
+  and a real 2-of-3 publisher verifies more signatures.
+- **The signature work is 99% of it, and both obvious levers pay.** Over the
+  same 1,000 authorized transactions, keyset verification plus EVM recovery took
   **354.9 ms** serially while record binding and the state checks cost **4.0 ms**.
   Measured candidates: `k256` recovers an EVM signer in **258 µs**,
   `libsecp256k1` in **74 µs** (3.5× faster); the same verification across 16
   threads takes **42.8 ms** (8.3×, 52% of linear scaling).
+- **The native recovery swap has landed and was measured.** Replacing `k256`
+  with `rust-secp256k1` inside `recover_evm_personal_signer` moved authorized
+  validation from **369 ms to 171 ms (2.15×)**, better than the 1.8× projected,
+  with the store unchanged (~53 ms). Address equivalence is enforced by the
+  existing admission tests: they sign with `k256` and validate through the new
+  `secp256k1` recovery, so a divergence would fail them.
 
   | Change | validation | + store | blocks/s | speedup |
   | --- | ---: | ---: | ---: | ---: |
-  | today | 359 ms | 412 ms | 2.4 | — |
-  | native `secp256k1` | 175 ms | 228 ms | 4.4 | 1.8× |
-  | parallel verify (16 threads) | 47 ms | 100 ms | 10.0 | 4.1× |
-  | both | 16 ms | 70 ms | 14.3 | 5.9× |
+  | before (`k256`, serial) | 369 ms | 422 ms | 2.4 | — |
+  | native `secp256k1` (landed) | **171 ms** | 224 ms | **4.5** | **2.15×** |
+  | + parallel verify (projected) | 24 ms | 77 ms | 13.0 | 5.4× |
 
-  Parallelism is the bigger single lever and needs no new dependency, but it is a
-  real refactor: signature checks have to be hoisted ahead of the sequential
-  controller/nonce walk, with errors attributed deterministically. The native
-  recovery swap is a small change inside `recover_evm_personal_signature`, and
-  `secp256k1` is already in the dependency graph. Either way the store becomes the
-  next ceiling, so this work and store batching should land together.
+  Parallelism is now the remaining lever and is a real refactor: signature checks
+  have to be hoisted ahead of the sequential controller/nonce walk, with errors
+  attributed deterministically. Once it lands the store is the ceiling again, so
+  store batching is the next job after it.
 - **Phase-signature verification** is 37 µs Ed25519 vs 216 µs hybrid (5.8×), so
   the round cost is signing-bound, not verification-bound.
 

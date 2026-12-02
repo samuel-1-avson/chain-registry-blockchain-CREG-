@@ -1282,7 +1282,7 @@ pub(crate) fn recover_evm_personal_signer(
     message: &str,
     signature_hex: &str,
 ) -> anyhow::Result<String> {
-    use k256::ecdsa::{RecoveryId, Signature as K256Signature, VerifyingKey};
+    use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 
     let normalized = signature_hex.trim().trim_start_matches("0x");
     let bytes = hex::decode(normalized).context("EVM signature must be valid hex")?;
@@ -1294,22 +1294,34 @@ pub(crate) fn recover_evm_personal_signer(
         27 | 28 => bytes[64] - 27,
         other => anyhow::bail!("Unsupported EVM signature recovery id {}", other),
     };
-    let recovery_id = RecoveryId::from_byte(recovery)
-        .ok_or_else(|| anyhow::anyhow!("Invalid EVM signature recovery id"))?;
-    let signature =
-        K256Signature::try_from(&bytes[..64]).context("Invalid EVM signature r/s values")?;
+    let recovery_id =
+        RecoveryId::from_i32(recovery as i32).context("Invalid EVM signature recovery id")?;
+    // rust-secp256k1 wants the compact r||s form, and an EVM signature's first
+    // 64 bytes are exactly that: big-endian r then s.
+    let signature = RecoverableSignature::from_compact(&bytes[..64], recovery_id)
+        .context("Invalid EVM signature r/s values")?;
     let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
     let mut payload = prefix.into_bytes();
     payload.extend_from_slice(message.as_bytes());
     let digest = keccak256(payload);
-    let verifying_key =
-        VerifyingKey::recover_from_prehash(digest.as_slice(), &signature, recovery_id)
-            .context("Failed to recover EVM signer")?;
-    let encoded = verifying_key.to_encoded_point(false);
-    let hash = keccak256(&encoded.as_bytes()[1..]);
+    let digest = secp256k1::Message::from_digest_slice(digest.as_slice())
+        .context("EVM signature digest must be 32 bytes")?;
+    let public_key = secp_context()
+        .recover_ecdsa(&digest, &signature)
+        .context("Failed to recover EVM signer")?;
+    let encoded = public_key.serialize_uncompressed();
+    let hash = keccak256(&encoded[1..]);
     Ok(Address::from_slice(&hash.as_slice()[12..])
         .to_string()
         .to_ascii_lowercase())
+}
+
+/// One shared verification context: building a secp256k1 context costs more
+/// than the recovery itself, so it is created once per process.
+fn secp_context() -> &'static secp256k1::Secp256k1<secp256k1::All> {
+    static CONTEXT: std::sync::OnceLock<secp256k1::Secp256k1<secp256k1::All>> =
+        std::sync::OnceLock::new();
+    CONTEXT.get_or_init(secp256k1::Secp256k1::new)
 }
 
 fn parse_publisher_address(publisher_address: &str) -> Result<Address, PublisherAdmissionError> {
