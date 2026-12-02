@@ -15,13 +15,17 @@
 //!    a debug-profile build is flagged instead of silently producing slow
 //!    numbers.
 
+pub mod events;
 pub mod hostinfo;
 pub mod report;
 pub mod stats;
 pub mod suites;
+pub mod tui;
 
+use events::BenchEvent;
 use serde::{Deserialize, Serialize};
 use std::hint::black_box;
+use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 /// Bumped when the JSON shape changes in a way older baselines cannot satisfy.
@@ -237,6 +241,9 @@ pub struct Ctx {
     pub models: Vec<ModelRow>,
     /// Optional HTTP endpoint for the network suite.
     pub node_url: Option<String>,
+    /// Optional live viewer. Metrics and checks are copied here after they are
+    /// recorded, so an observer can never change what was measured.
+    pub events: Option<Sender<BenchEvent>>,
 }
 
 impl Ctx {
@@ -248,7 +255,46 @@ impl Ctx {
             key_strength: Vec::new(),
             models: Vec::new(),
             node_url,
+            events: None,
         }
+    }
+
+    /// Publish one event to a live viewer, if any.
+    pub fn emit(&self, event: BenchEvent) {
+        events::emit(&self.events, event);
+    }
+
+    /// Progress line: to the event stream when someone is watching, otherwise
+    /// to stderr. A TUI run must not get stray writes that corrupt the screen.
+    pub fn note(&self, message: impl Into<String>) {
+        let message = message.into();
+        match &self.events {
+            Some(_) => self.emit(BenchEvent::Note { message }),
+            None => eprintln!("{message}"),
+        }
+    }
+
+    /// Copy a freshly recorded metric to the viewer.
+    fn emit_metric(
+        &self,
+        suite: &str,
+        name: &str,
+        unit: &str,
+        stats: &stats::Stats,
+        per_sec: Option<f64>,
+    ) {
+        if self.events.is_none() {
+            return;
+        }
+        self.emit(BenchEvent::Metric {
+            suite: suite.to_string(),
+            name: name.to_string(),
+            unit: unit.to_string(),
+            value: stats.mean,
+            per_sec,
+            cv_pct: stats.cv_pct,
+            n: stats.n,
+        });
     }
 
     /// Time a per-operation closure. `iters` calls are timed per sample and the
@@ -293,6 +339,7 @@ impl Ctx {
             stats: summary.clone(),
             meta: serde_json::Value::Null,
         });
+        self.emit_metric(suite, name, "ns/op", &summary, ops_per_sec);
         summary
     }
 
@@ -320,6 +367,7 @@ impl Ctx {
             stats: summary.clone(),
             meta: serde_json::Value::Null,
         });
+        self.emit_metric(suite, name, unit, &summary, ops_per_sec);
         summary
     }
 
@@ -365,6 +413,7 @@ impl Ctx {
             stats: summary.clone(),
             meta: serde_json::Value::Null,
         });
+        self.emit_metric(suite, name, "MiB/s", &summary, None);
         summary
     }
 
@@ -376,12 +425,21 @@ impl Ctx {
     }
 
     pub fn check(&mut self, suite: &str, name: &str, passed: bool, detail: impl Into<String>) {
+        let detail = detail.into();
         self.checks.push(Check {
             suite: suite.to_string(),
             name: name.to_string(),
             passed,
-            detail: detail.into(),
+            detail: detail.clone(),
         });
+        if self.events.is_some() {
+            self.emit(BenchEvent::Check {
+                suite: suite.to_string(),
+                name: name.to_string(),
+                passed,
+                detail,
+            });
+        }
     }
 
     /// Record a single measured scalar (no repeated sampling), e.g. an entropy
@@ -404,6 +462,7 @@ impl Ctx {
             stddev: 0.0,
             cv_pct: 0.0,
         };
+        self.emit_metric(suite, name, unit, &stats, None);
         self.metrics.push(Metric {
             suite: suite.to_string(),
             name: name.to_string(),

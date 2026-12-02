@@ -83,8 +83,15 @@ pub fn run_selected(ctx: &mut Ctx, names: &[String]) -> anyhow::Result<()> {
         names.to_vec()
     };
 
-    for name in selected {
-        eprintln!("[creg-bench] running suite: {}", name);
+    let total = selected.len();
+    for (position, name) in selected.into_iter().enumerate() {
+        let index = position + 1;
+        ctx.emit(crate::events::BenchEvent::SuiteStarted {
+            name: name.clone(),
+            index,
+            total,
+        });
+        ctx.note(format!("[creg-bench] running suite: {name}"));
         let suite_started = std::time::Instant::now();
         match name.as_str() {
             "system" => system::run(ctx),
@@ -104,11 +111,17 @@ pub fn run_selected(ctx: &mut Ctx, names: &[String]) -> anyhow::Result<()> {
             ),
             other => anyhow::bail!("suite '{}' is listed but not dispatched", other),
         }
-        eprintln!(
-            "[creg-bench] suite {} finished in {:.1}s",
+        let elapsed_ms = suite_started.elapsed().as_secs_f64() * 1000.0;
+        ctx.note(format!(
+            "[creg-bench] suite {name} finished in {:.1}s",
+            elapsed_ms / 1000.0
+        ));
+        ctx.emit(crate::events::BenchEvent::SuiteFinished {
             name,
-            suite_started.elapsed().as_secs_f64()
-        );
+            index,
+            total,
+            elapsed_ms,
+        });
     }
 
     Ok(())

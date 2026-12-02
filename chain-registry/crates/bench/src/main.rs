@@ -11,8 +11,10 @@
 use anyhow::{anyhow, Context};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
+use creg_bench::events::BenchEvent;
 use creg_bench::{hostinfo, report, suites, Ctx, Profile, RunMeta, RunResult, SCHEMA_VERSION};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 #[derive(Parser)]
 #[command(
@@ -29,6 +31,8 @@ struct Cli {
 enum Command {
     /// Run benchmark suites, write a JSON result and print a markdown report.
     Run(RunOptions),
+    /// Run the suites behind a live terminal dashboard.
+    Tui(TuiOptions),
     /// Compare a result against a stored baseline and report regressions.
     Compare(CompareOptions),
     /// Render a stored result as markdown.
@@ -69,6 +73,34 @@ struct RunOptions {
 }
 
 #[derive(Args)]
+struct TuiOptions {
+    /// "quick" (commit-sized) or "full" (higher sample counts, 600k-round KDF).
+    #[arg(long, default_value = "quick")]
+    profile: String,
+    /// Restrict to specific suites (repeatable). Default: all.
+    #[arg(long = "suite", value_name = "NAME")]
+    suite: Vec<String>,
+    /// Where to write the JSON result. Default: benchmarks/results/<id>.json.
+    #[arg(long, value_name = "PATH")]
+    out: Option<PathBuf>,
+    /// HTTP endpoint of a running node for the network suite.
+    #[arg(long, value_name = "URL")]
+    node_url: Option<String>,
+    /// Free-form label recorded with the run (e.g. "pre-release").
+    #[arg(long)]
+    label: Option<String>,
+    /// Allow recording numbers from a debug build (not recommended).
+    #[arg(long)]
+    allow_debug: bool,
+    /// Skip the CPU stabilization phase (numbers will not be comparable).
+    #[arg(long)]
+    no_stabilize: bool,
+    /// Render the final dashboard frame as text here and exit (no TTY needed).
+    #[arg(long, value_name = "PATH")]
+    snapshot: Option<PathBuf>,
+}
+
+#[derive(Args)]
 struct CompareOptions {
     /// Baseline result JSON.
     #[arg(long, value_name = "PATH")]
@@ -101,6 +133,7 @@ fn main() {
     let cli = Cli::parse();
     let code = match cli.command {
         Command::Run(options) => run(options),
+        Command::Tui(options) => tui(options),
         Command::Compare(options) => compare(options),
         Command::Report(options) => render(options),
         Command::List => list(),
@@ -117,6 +150,49 @@ fn main() {
 }
 
 fn run(options: RunOptions) -> anyhow::Result<i32> {
+    let outcome = perform_run(&options, None)?;
+
+    match &options.markdown {
+        Some(path) => eprintln!("creg-bench: markdown written to {}", path.display()),
+        None => println!("{}", outcome.markdown),
+    }
+
+    println!(
+        "\nresult: {}\nmetrics: {} · checks: {} ({} failed) · duration: {:.1}s",
+        outcome.path.display(),
+        outcome.result.metrics.len(),
+        outcome.result.checks.len(),
+        outcome.failed_checks,
+        outcome.result.run.duration_ms as f64 / 1000.0
+    );
+
+    if options.fail_on_check && outcome.failed_checks > 0 {
+        eprintln!(
+            "creg-bench: {} correctness check(s) failed",
+            outcome.failed_checks
+        );
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+/// What a completed run produced.
+struct RunOutcome {
+    result: RunResult,
+    path: PathBuf,
+    markdown: String,
+    failed_checks: usize,
+}
+
+/// Execute a run and persist it.
+///
+/// This is the single measurement path: the plain CLI and the dashboard both
+/// call it, so a watched run records exactly what an unwatched run records.
+/// With `events` set, progress goes to the viewer instead of stderr.
+fn perform_run(
+    options: &RunOptions,
+    events: Option<mpsc::Sender<BenchEvent>>,
+) -> anyhow::Result<RunOutcome> {
     let profile = Profile::parse(&options.profile).ok_or_else(|| {
         anyhow!(
             "unknown profile '{}' (expected quick or full)",
@@ -136,6 +212,7 @@ fn run(options: RunOptions) -> anyhow::Result<i32> {
     let started = Utc::now();
 
     let mut ctx = Ctx::new(profile, options.node_url.clone());
+    ctx.events = events;
 
     let stabilize_secs = if options.no_stabilize {
         0
@@ -143,9 +220,21 @@ fn run(options: RunOptions) -> anyhow::Result<i32> {
         profile.stabilize_secs()
     };
     if stabilize_secs > 0 {
-        eprintln!("[creg-bench] stabilizing CPU for {stabilize_secs}s");
+        ctx.note(format!(
+            "[creg-bench] stabilizing CPU for {stabilize_secs}s"
+        ));
         creg_bench::stabilize_for(stabilize_secs);
     }
+
+    let planned = if options.suite.is_empty() {
+        suites::all_suites().len()
+    } else {
+        options.suite.len()
+    };
+    ctx.emit(BenchEvent::RunStarted {
+        profile: profile.as_str().to_string(),
+        suites: planned,
+    });
 
     suites::run_selected(&mut ctx, &options.suite)?;
 
@@ -191,32 +280,144 @@ fn run(options: RunOptions) -> anyhow::Result<i32> {
     }
 
     let markdown = report::render_markdown(&result);
-    match &options.markdown {
-        Some(path) => {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).ok();
-            }
-            std::fs::write(path, &markdown)
-                .with_context(|| format!("write markdown to {}", path.display()))?;
-            eprintln!("creg-bench: markdown written to {}", path.display());
+    if let Some(path) = &options.markdown {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
         }
-        None => println!("{markdown}"),
+        std::fs::write(path, &markdown)
+            .with_context(|| format!("write markdown to {}", path.display()))?;
     }
 
-    println!(
-        "\nresult: {}\nmetrics: {} · checks: {} ({} failed) · duration: {:.1}s",
-        out.display(),
-        result.metrics.len(),
-        result.checks.len(),
+    Ok(RunOutcome {
+        result,
+        path: out,
+        markdown,
         failed_checks,
-        result.run.duration_ms as f64 / 1000.0
-    );
+    })
+}
 
-    if options.fail_on_check && failed_checks > 0 {
-        eprintln!("creg-bench: {failed_checks} correctness check(s) failed");
-        return Ok(1);
+fn tui(options: TuiOptions) -> anyhow::Result<i32> {
+    let profile = Profile::parse(&options.profile).ok_or_else(|| {
+        anyhow!(
+            "unknown profile '{}' (expected quick or full)",
+            options.profile
+        )
+    })?;
+
+    let cwd = std::env::current_dir().context("resolve working directory")?;
+    let root = hostinfo::repo_root(&cwd);
+    let git = hostinfo::git_info(root.as_deref());
+    let commit = match (&git.commit, git.dirty_files) {
+        (Some(commit), Some(dirty)) => {
+            format!("{} (+{dirty} dirty)", &commit[..commit.len().min(7)])
+        }
+        (Some(commit), None) => commit[..commit.len().min(7)].to_string(),
+        _ => "unknown".to_string(),
+    };
+
+    let suite_names: Vec<String> = if options.suite.is_empty() {
+        suites::all_suites()
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
+    } else {
+        options.suite.clone()
+    };
+
+    let header = creg_bench::tui::Header {
+        profile: profile.as_str().to_string(),
+        label: options.label.clone(),
+        commit,
+        suites: suite_names,
+    };
+
+    let run_options = RunOptions {
+        profile: options.profile.clone(),
+        suite: options.suite.clone(),
+        out: options.out.clone(),
+        markdown: None,
+        node_url: options.node_url.clone(),
+        label: options.label.clone(),
+        allow_debug: options.allow_debug,
+        no_stabilize: options.no_stabilize,
+        fail_on_check: false,
+    };
+
+    let (worker, receiver) = spawn_run(run_options);
+
+    if let Some(path) = &options.snapshot {
+        let text =
+            creg_bench::tui::snapshot(receiver, header, std::time::Duration::from_secs(900))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        std::fs::write(path, text)
+            .with_context(|| format!("write snapshot to {}", path.display()))?;
+        let _ = worker.join();
+        println!("snapshot written to {}", path.display());
+        return Ok(0);
     }
-    Ok(0)
+
+    let ui_result = creg_bench::tui::run(receiver, header);
+
+    // Quitting early abandons the run: nothing has been persisted yet, so the
+    // honest behaviour is to say so rather than block on a half-finished run.
+    if !worker.is_finished() {
+        println!("run aborted before completion; nothing was recorded");
+        return Ok(0);
+    }
+
+    let outcome = worker
+        .join()
+        .map_err(|_| anyhow!("benchmark thread panicked"))?;
+    ui_result?;
+
+    match outcome {
+        Some(outcome) => {
+            println!(
+                "result: {}\nmetrics: {} · checks: {} ({} failed) · duration: {:.1}s",
+                outcome.path.display(),
+                outcome.result.metrics.len(),
+                outcome.result.checks.len(),
+                outcome.failed_checks,
+                outcome.result.run.duration_ms as f64 / 1000.0
+            );
+            Ok(0)
+        }
+        None => Ok(2),
+    }
+}
+
+fn spawn_run(
+    run_options: RunOptions,
+) -> (
+    std::thread::JoinHandle<Option<RunOutcome>>,
+    mpsc::Receiver<BenchEvent>,
+) {
+    let (sender, receiver) = mpsc::channel();
+    let worker_sender = sender.clone();
+    let worker =
+        std::thread::spawn(
+            move || match perform_run(&run_options, Some(worker_sender.clone())) {
+                Ok(outcome) => {
+                    let _ = worker_sender.send(BenchEvent::RunFinished {
+                        metrics: outcome.result.metrics.len(),
+                        checks: outcome.result.checks.len(),
+                        failed: outcome.failed_checks,
+                        duration_ms: outcome.result.run.duration_ms,
+                        path: outcome.path.display().to_string(),
+                    });
+                    Some(outcome)
+                }
+                Err(error) => {
+                    let _ = worker_sender.send(BenchEvent::Failed {
+                        message: format!("{error:#}"),
+                    });
+                    None
+                }
+            },
+        );
+    (worker, receiver)
 }
 
 fn compare(options: CompareOptions) -> anyhow::Result<i32> {

@@ -54,6 +54,31 @@ Profiles:
 | `quick` | lower | 100,000 | Every commit / local loop |
 | `full` | higher | 600,000 (OWASP floor) | Before a release, on a quiet machine |
 
+## Watching a run
+
+```bash
+cargo run --release -p creg-bench -- tui --profile quick
+cargo run --release -p creg-bench -- tui --profile full --label pre-release
+cargo run --release -p creg-bench -- tui --suite crypto --snapshot frame.txt
+```
+
+`tui` runs the same suites behind a live dashboard: a per-suite list with wall
+times, the progress gauge, every metric as it lands (value, coefficient of
+variation, ops/s), and the correctness checks plus progress notes. `q` quits,
+`space` pauses auto-scroll, `↑↓` scrolls. Quitting before the run finishes
+abandons it and records nothing — the JSON is written at the end, so a partial
+run has no result to write.
+
+The dashboard is a **viewer, not a second code path**. It receives events the
+harness emits *after* each metric or check is recorded, and the CLI and the
+dashboard both call the same `perform_run`, so a watched run writes exactly the
+same JSON as `creg-bench run`. The UI thread redraws at 10 Hz and sends never
+block the measurement thread.
+
+`--snapshot` renders the final frame as plain text through a test backend: no
+TTY, no ANSI. That is how the layout is verified in CI and how frames are
+captured for docs.
+
 ## Comparing against a baseline
 
 ```bash

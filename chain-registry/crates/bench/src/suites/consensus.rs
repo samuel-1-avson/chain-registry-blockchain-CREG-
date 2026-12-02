@@ -231,7 +231,9 @@ pub fn run(ctx: &mut Ctx) {
     };
     for size in sizes {
         round(ctx, profile, *size);
-        eprintln!("[creg-bench]   pbft round measured for {} validators", size);
+        ctx.note(format!(
+            "[creg-bench]   pbft round measured for {size} validators"
+        ));
     }
 
     // Hybrid signing costs ~40x Ed25519, so fewer sizes and iterations: the
@@ -243,10 +245,9 @@ pub fn run(ctx: &mut Ctx) {
     };
     for size in hybrid_sizes {
         hybrid_round(ctx, profile, *size);
-        eprintln!(
-            "[creg-bench]   pbft hybrid round measured for {} validators",
-            size
-        );
+        ctx.note(format!(
+            "[creg-bench]   pbft hybrid round measured for {size} validators"
+        ));
     }
 
     signature_verification(ctx, profile);

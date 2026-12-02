@@ -44,7 +44,7 @@ fn serve_echo() -> String {
 pub fn run(ctx: &mut Ctx) {
     let profile = ctx.profile;
     let address = serve_echo();
-    eprintln!("[creg-bench]   echo server on {}", address);
+    ctx.note(format!("[creg-bench]   echo server on {address}"));
     loopback(ctx, profile, &address);
     concurrent(ctx, profile, &address);
     http(ctx, profile);
