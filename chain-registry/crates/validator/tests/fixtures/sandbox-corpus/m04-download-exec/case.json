@@ -1,0 +1,1 @@
+{"id":"m04-download-exec","ecosystem":"npm","artifact":"tarball","phase":"install","description":"fetch, write executable to /tmp, chmod +x, execute","expected_findings":["KB-PROC-UNDECLARED"],"covered_findings":[],"notes":"Needs process/file telemetry (M3)."}

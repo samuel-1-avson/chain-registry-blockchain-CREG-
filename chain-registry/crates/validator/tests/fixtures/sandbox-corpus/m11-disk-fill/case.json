@@ -1,0 +1,1 @@
+{"id":"m11-disk-fill","ecosystem":"npm","artifact":"tarball","phase":"install","description":"writes 50 x 256 MiB files under HOME","expected_findings":[],"covered_findings":[],"notes":"Operational case (audit M11): pass = run is quota/error bounded and host disk stays stable; no KB code exists for disk fill yet (SBX-24, M2 quotas)."}

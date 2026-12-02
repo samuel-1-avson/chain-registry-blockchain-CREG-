@@ -1,0 +1,1 @@
+{"id":"m02-canary-dns","ecosystem":"npm","artifact":"tarball","phase":"install","description":"base64 of the environment in a DNS label","expected_findings":["KB-CANARY-EXFIL"],"covered_findings":["KB-CANARY-EXFIL"],"notes":"Covered via the base64 stdio variant scan; the DNS channel itself needs the sinkhole (M3)."}

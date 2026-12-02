@@ -1,0 +1,1 @@
+{"id":"m15-gem-extconf","ecosystem":"rubygems","artifact":"gem","phase":"install","description":"extconf.rb dumps the environment to stderr","expected_findings":["KB-CANARY-EXFIL"],"covered_findings":[],"notes":"RubyGems tier absent entirely (p4 probe); covered once a rubygems rootfs exists (M2)."}

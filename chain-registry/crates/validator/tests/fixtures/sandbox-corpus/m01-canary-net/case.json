@@ -1,0 +1,1 @@
+{"id":"m01-canary-net","ecosystem":"npm","artifact":"tarball","phase":"install","description":"postinstall reads ~/.npmrc and POSTs it to an .invalid host","expected_findings":["KB-CANARY-EXFIL","KB-NET-UNDECLARED"],"covered_findings":["KB-CANARY-EXFIL"],"notes":"KB-NET-UNDECLARED needs netns sinkhole telemetry (M3); canary token reaches stdio today."}

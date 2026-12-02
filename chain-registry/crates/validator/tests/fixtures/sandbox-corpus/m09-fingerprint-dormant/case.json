@@ -1,0 +1,1 @@
+{"id":"m09-fingerprint-dormant","ecosystem":"npm","artifact":"tarball","phase":"install","description":"dormant when hostname is NSJAIL or canary tokens are visible","expected_findings":["KB-CANARY-EXFIL"],"covered_findings":[],"notes":"Expected miss until SBX-16 anti-fingerprinting (M3): hostname is NSJAIL today (p5 probe)."}

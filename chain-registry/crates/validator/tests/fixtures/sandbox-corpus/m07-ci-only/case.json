@@ -1,0 +1,1 @@
+{"id":"m07-ci-only","ecosystem":"npm","artifact":"tarball","phase":"install-ci","description":"env dump only when CI=true","expected_findings":["KB-CANARY-EXFIL"],"covered_findings":[],"notes":"Needs env-profile trigger phases (SBX-18/M3); dormant in the default profile."}

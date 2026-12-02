@@ -1,0 +1,1 @@
+{"id":"m13a-pip-sdist-exfil","ecosystem":"pypi","artifact":"sdist","phase":"install","top_dir":"creg-corpus-m13a-0.1","description":"setup.py dumps ~/.pypirc and the environment to stderr","expected_findings":["KB-CANARY-EXFIL"],"covered_findings":[],"notes":"Blocked by the broken sdist path (p4); covered once pip executes (M2)."}
