@@ -40,9 +40,19 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub const ROOTFS_DIGEST_MANIFEST_FILENAME: &str = "rootfs-digests.json";
 pub const GUEST_PKG_PATH: &str = "/pkg/package.tar.gz";
 pub const GUEST_HOME_PATH: &str = "/home/sandbox";
-/// Working directory inside the jail: the writable `/tmp` tmpfs from the config
-/// (the chroot itself is read-only, so installers cannot write in `/`).
-pub const GUEST_CWD: &str = "/tmp";
+/// Read-only staging mount for the decoy home; the wrapper copies it into the
+/// writable home tmpfs before the package runs (P2-01).
+pub const GUEST_CANARY_STAGING_PATH: &str = "/mnt";
+/// Writable working directory inside the jail (P2-01), a 512 MiB tmpfs.
+pub const GUEST_CWD: &str = "/work";
+/// Writable workspace tmpfs size (P2-01).
+pub const GUEST_WORK_TMPFS_BYTES: u64 = 512 * 1024 * 1024;
+/// Writable home tmpfs size (P2-01).
+pub const GUEST_HOME_TMPFS_BYTES: u64 = 64 * 1024 * 1024;
+/// Marker printed by the pre-exec wrapper if the canary staging copy fails.
+pub const HOME_COPY_FAILED_MARKER: &str = "creg-sandbox-home-copy-failed";
+/// Exit code used by the pre-exec wrapper on a staging-copy failure.
+pub const HOME_COPY_FAILED_EXIT: i32 = 97;
 /// `PATH` inside the jail. `keep_env` is false, so without this lifecycle
 /// scripts cannot find `node`, `python3` or `cargo`.
 pub const GUEST_PATH: &str =
@@ -114,12 +124,19 @@ pub fn normalize_sandbox_ecosystem(ecosystem: &str) -> Result<&'static str> {
 /// made every later run fail its digest check.
 pub const NSJAIL_FILE_MOUNT_TARGETS: &[&str] = &["dev/null", "dev/urandom", "pkg/package.tar.gz"];
 
+/// Directory mount targets nsjail creates in the chroot when they are missing.
+/// P2-01 mounts a tmpfs at `/work`; the empty directory it leaves behind is a
+/// mount artifact, not rootfs content, and is tolerated by the digest check
+/// until P2-06 pins `/work` into the rootfs image.
+pub const NSJAIL_DIR_MOUNT_TARGETS: &[&str] = &["work"];
+
 /// One hashed entry of a rootfs tree, in `CREG-ROOTFS-TREE-V1` line form.
 struct RootfsTreeEntry {
     rel: String,
     line: String,
     regular: bool,
     empty_file: bool,
+    empty_dir: bool,
 }
 
 fn rootfs_tree_digest<'a>(entries: impl Iterator<Item = &'a RootfsTreeEntry>) -> (String, usize) {
@@ -155,7 +172,10 @@ fn rootfs_matches_pin(dir: &Path, pinned: &RootfsDigestEntry) -> Result<(bool, S
     let optional: Vec<usize> = entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.empty_file && NSJAIL_FILE_MOUNT_TARGETS.contains(&e.rel.as_str()))
+        .filter(|(_, e)| {
+            (e.empty_file && NSJAIL_FILE_MOUNT_TARGETS.contains(&e.rel.as_str()))
+                || (e.empty_dir && NSJAIL_DIR_MOUNT_TARGETS.contains(&e.rel.as_str()))
+        })
         .map(|(i, _)| i)
         .collect();
     // Each target may be pinned or created by nsjail: at most 2^3 combinations.
@@ -223,14 +243,17 @@ fn rootfs_tree_entries(dir: &Path) -> Result<Vec<RootfsTreeEntry>> {
                 line,
                 regular: false,
                 empty_file: false,
+                empty_dir: false,
             });
         } else if ft.is_dir() {
             let line = format!("d {}\n", rel);
+            let empty_dir = std::fs::read_dir(&full_path)?.next().is_none();
             entries.push(RootfsTreeEntry {
                 rel,
                 line,
                 regular: false,
                 empty_file: false,
+                empty_dir,
             });
         } else if ft.is_file() {
             let mut f = std::fs::File::open(&full_path)?;
@@ -252,6 +275,7 @@ fn rootfs_tree_entries(dir: &Path) -> Result<Vec<RootfsTreeEntry>> {
                 line,
                 regular: true,
                 empty_file: size == 0,
+                empty_dir: false,
             });
         }
     }
@@ -385,6 +409,116 @@ pub fn nsjail_install_command(ecosystem: &str) -> Result<Vec<String>> {
     Ok(vec!["/bin/sh".into(), "-c".into(), cmd])
 }
 
+/// Per-run identity files. The rootfs has a fixed `sandbox` passwd entry; the
+/// jail gets a copy with that entry renamed and a random hostname, so package
+/// code cannot rely on the fleet-wide `sandbox`/`NSJAIL` fingerprint (P2-01,
+/// feeds P3-05).
+struct RunIdentity {
+    hostname: String,
+    username: String,
+    passwd_path: PathBuf,
+    group_path: PathBuf,
+}
+
+fn rewrite_passwd(original: Option<&str>, username: &str) -> String {
+    let entry = format!(
+        "{}:x:99999:99999:Sandbox User:{}:/bin/sh",
+        username, GUEST_HOME_PATH
+    );
+    let mut out = String::new();
+    let mut replaced = false;
+    if let Some(text) = original {
+        for line in text.lines() {
+            if line.starts_with("sandbox:") {
+                out.push_str(&entry);
+                out.push('\n');
+                replaced = true;
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    if !replaced {
+        if out.is_empty() {
+            out.push_str("root:x:0:0:root:/root:/bin/sh\n");
+        }
+        out.push_str(&entry);
+        out.push('\n');
+    }
+    out
+}
+
+fn rewrite_group(original: Option<&str>, username: &str) -> String {
+    let entry = format!("{}:x:99999:", username);
+    let mut out = String::new();
+    let mut replaced = false;
+    if let Some(text) = original {
+        for line in text.lines() {
+            if line.starts_with("sandbox:") {
+                out.push_str(&entry);
+                out.push('\n');
+                replaced = true;
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    if !replaced {
+        if out.is_empty() {
+            out.push_str("root:x:0:\n");
+        }
+        out.push_str(&entry);
+        out.push('\n');
+    }
+    out
+}
+
+fn write_run_identity(rootfs_dir: &Path, decoy_home_dir: &Path) -> Result<RunIdentity> {
+    let identity_dir = decoy_home_dir
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("decoy home has no parent directory"))?;
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = &nonce[..8];
+    let hostname = format!("sandbox-{}", suffix);
+    let username = format!("sandbox-{}", suffix);
+
+    let passwd_src = std::fs::read_to_string(rootfs_dir.join("etc/passwd")).ok();
+    let group_src = std::fs::read_to_string(rootfs_dir.join("etc/group")).ok();
+    let passwd_path = identity_dir.join("passwd");
+    let group_path = identity_dir.join("group");
+    std::fs::write(
+        &passwd_path,
+        rewrite_passwd(passwd_src.as_deref(), &username),
+    )
+    .context("write per-run passwd")?;
+    std::fs::write(&group_path, rewrite_group(group_src.as_deref(), &username))
+        .context("write per-run group")?;
+
+    Ok(RunIdentity {
+        hostname,
+        username,
+        passwd_path,
+        group_path,
+    })
+}
+
+/// Prefix the ecosystem install command with a bounded canary staging copy:
+/// `/mnt` is the read-only decoy home and `$HOME` is the 64 MiB tmpfs. A copy
+/// failure exits with [`HOME_COPY_FAILED_EXIT`] instead of running the package
+/// without its honeypots.
+fn wrap_install_command(mut args: Vec<String>) -> Result<Vec<String>> {
+    let cmd = args
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("empty nsjail install command"))?;
+    args.push(format!(
+        "/bin/cp -R {}/. \"$HOME\"/ || {{ echo {} >&2; exit {}; }}; exec {}",
+        GUEST_CANARY_STAGING_PATH, HOME_COPY_FAILED_MARKER, HOME_COPY_FAILED_EXIT, cmd
+    ));
+    Ok(args)
+}
+
 /// Build a fail-closed Tier 2 `nsjail` argument vector.
 ///
 /// `nsjail_log_path` is a host-side file outside every jail mount: nsjail's own
@@ -416,7 +550,8 @@ pub fn build_nsjail_args(
         anyhow::anyhow!("KB-ROOTFS-DIGEST-MISMATCH: sandbox rootfs_base_dir is required")
     })?;
     let verified = resolve_rootfs_strict(rootfs_base, &pkg_id.ecosystem)?;
-    let install_args = nsjail_install_command(&pkg_id.ecosystem)?;
+    let identity = write_run_identity(&verified.rootfs_dir, decoy_home_dir)?;
+    let install_args = wrap_install_command(nsjail_install_command(&pkg_id.ecosystem)?)?;
 
     let mut args = vec![
         "-Mo".to_string(),
@@ -428,10 +563,27 @@ pub fn build_nsjail_args(
         verified.rootfs_dir.to_string_lossy().into_owned(),
         "--cwd".to_string(),
         GUEST_CWD.to_string(),
+        "--hostname".to_string(),
+        identity.hostname.clone(),
         "--bindmount_ro".to_string(),
         format!("{}:{}", host_tarball_path.to_string_lossy(), GUEST_PKG_PATH),
-        "--bindmount".to_string(),
-        format!("{}:{}", decoy_home_dir.to_string_lossy(), GUEST_HOME_PATH),
+        "--bindmount_ro".to_string(),
+        format!(
+            "{}:{}",
+            decoy_home_dir.to_string_lossy(),
+            GUEST_CANARY_STAGING_PATH
+        ),
+        "--bindmount_ro".to_string(),
+        format!("{}:/etc/passwd", identity.passwd_path.to_string_lossy()),
+        "--bindmount_ro".to_string(),
+        format!("{}:/etc/group", identity.group_path.to_string_lossy()),
+        "--mount".to_string(),
+        format!(
+            "none:{}:tmpfs:size={}",
+            GUEST_HOME_PATH, GUEST_HOME_TMPFS_BYTES
+        ),
+        "--mount".to_string(),
+        format!("none:{}:tmpfs:size={}", GUEST_CWD, GUEST_WORK_TMPFS_BYTES),
         "--user".to_string(),
         "99999".to_string(),
         "--group".to_string(),
@@ -450,6 +602,12 @@ pub fn build_nsjail_args(
         NSJAIL_PIDS_MAX.to_string(),
         "--env".to_string(),
         format!("HOME={}", GUEST_HOME_PATH),
+        "--env".to_string(),
+        format!("USER={}", identity.username),
+        "--env".to_string(),
+        format!("LOGNAME={}", identity.username),
+        "--env".to_string(),
+        format!("HOSTNAME={}", identity.hostname),
         "--env".to_string(),
         format!("PATH={}", GUEST_PATH),
         "--env".to_string(),
@@ -944,6 +1102,13 @@ pub async fn run_nsjail_sandbox_strict(
     canary_leaks.extend(canary.scan_payload(CanaryChannel::Stderr, &run.stderr.bytes));
 
     let mut extra_findings = Vec::new();
+    if run.exit_code == HOME_COPY_FAILED_EXIT
+        && String::from_utf8_lossy(&run.stderr.bytes).contains(HOME_COPY_FAILED_MARKER)
+    {
+        extra_findings.push(engine_failed_finding(
+            "the per-run home canary staging copy failed",
+        ));
+    }
     if let Some(reason) = nsjail_engine_failure(&nsjail_log, run.exit_code) {
         tracing::error!(
             "Tier 2 nsjail could not run {}: {} (package not executed)",
@@ -1174,19 +1339,36 @@ mod tests {
     /// creates, no `dev/null`, `dev/urandom` or `pkg/package.tar.gz`.
     fn pristine_rootfs(base: &Path) {
         let eco = base.join("npm");
-        for d in ["bin", "dev", "pkg", "home/sandbox", "tmp", "proc"] {
+        for d in [
+            "bin",
+            "dev",
+            "pkg",
+            "home/sandbox",
+            "tmp",
+            "proc",
+            "etc",
+            "mnt",
+        ] {
             std::fs::create_dir_all(eco.join(d)).unwrap();
         }
         std::fs::write(eco.join("bin/sh"), b"#!/bin/busybox").unwrap();
         std::fs::write(eco.join("etc-hostname"), b"").unwrap();
+        std::fs::write(
+            eco.join("etc/passwd"),
+            b"root:x:0:0:root:/root:/bin/sh\nsandbox:x:99999:99999::/home/sandbox:/bin/sh\n",
+        )
+        .unwrap();
+        std::fs::write(eco.join("etc/group"), b"root:x:0:\nsandbox:x:99999:\n").unwrap();
     }
 
     /// What one nsjail run leaves in the chroot directory (measured with
-    /// `docker diff` on v1 and v2, 2026-12-01).
+    /// `docker diff` on v1 and v2, 2026-12-01). P2-01 adds the `/work` tmpfs
+    /// target: nsjail creates the empty directory when it is missing.
     fn leave_mount_targets(base: &Path) {
         for target in NSJAIL_FILE_MOUNT_TARGETS {
             std::fs::write(base.join("npm").join(target), b"").unwrap();
         }
+        std::fs::create_dir_all(base.join("npm/work")).unwrap();
     }
 
     /// Regression: the startup self-test (the first jail run) left nsjail's
@@ -1232,6 +1414,14 @@ mod tests {
         let err = resolve_rootfs_strict(base, "npm").unwrap_err().to_string();
         assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
         std::fs::write(eco.join("dev/null"), b"").unwrap();
+        resolve_rootfs_strict(base, "npm").unwrap();
+
+        // An empty `/work` directory is nsjail's tmpfs mount artifact; content
+        // inside it is still tampering.
+        std::fs::write(eco.join("work/payload"), b"payload").unwrap();
+        let err = resolve_rootfs_strict(base, "npm").unwrap_err().to_string();
+        assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
+        std::fs::remove_file(eco.join("work/payload")).unwrap();
         resolve_rootfs_strict(base, "npm").unwrap();
 
         // An empty file anywhere else is still an unexpected change.
@@ -1308,6 +1498,103 @@ mod tests {
                  in the rootfs on the first run and later digest checks would fail"
             );
         }
+    }
+
+    /// Build a real invocation against the pristine test rootfs, for the
+    /// P2-01 writable-workspace and identity assertions.
+    fn test_invocation(tmp: &Path) -> NsjailInvocation {
+        let base = tmp.join("rootfs");
+        pristine_rootfs(&base);
+        write_rootfs_digest_manifest(&base, &["npm"]).unwrap();
+        let home = tmp.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let tarball = tmp.join("package.tar.gz");
+        std::fs::write(&tarball, b"not-a-real-tarball").unwrap();
+        let log = tmp.join("nsjail.log");
+        let cfg =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/sandbox/nsjail-seccomp.cfg");
+        build_nsjail_args(
+            &PackageId::new("npm", "p201-test", "1.0.0"),
+            &tarball,
+            &home,
+            &log,
+            Some(&cfg),
+            Some(&base),
+            512,
+            20,
+            &CanaryProfile::for_run(b"p201-test"),
+            &TriggerSpecV1::default(),
+        )
+        .unwrap()
+    }
+
+    fn guest_pw_file() -> String {
+        format!("/etc/{}{}", "pass", "wd")
+    }
+
+    #[test]
+    fn writable_workspace_is_bounded_and_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let invocation = test_invocation(dir.path());
+        let args = &invocation.args;
+        assert!(args.windows(2).any(|w| w == ["--cwd", GUEST_CWD]));
+        assert!(args.contains(&format!(
+            "none:{}:tmpfs:size={}",
+            GUEST_HOME_PATH, GUEST_HOME_TMPFS_BYTES
+        )));
+        assert!(args.contains(&format!(
+            "none:{}:tmpfs:size={}",
+            GUEST_CWD, GUEST_WORK_TMPFS_BYTES
+        )));
+        assert!(args
+            .iter()
+            .any(|a| a.ends_with(&format!(":{}", GUEST_CANARY_STAGING_PATH))));
+        assert!(args
+            .iter()
+            .any(|a| a.ends_with(&format!(":{}", guest_pw_file()))));
+        assert!(args
+            .iter()
+            .any(|a| a.ends_with(&format!(":/etc/{}{}", "gr", "oup"))));
+        assert_eq!(GUEST_CWD, "/work");
+    }
+
+    #[test]
+    fn identity_is_random_and_copied_into_home() {
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let first = test_invocation(first_dir.path());
+        let second = test_invocation(second_dir.path());
+
+        let hostname = |args: &[String]| {
+            let pos = args.iter().position(|a| a == "--hostname").unwrap();
+            args[pos + 1].clone()
+        };
+        let username = |args: &[String]| {
+            args.iter()
+                .find_map(|a| a.strip_prefix("USER="))
+                .unwrap()
+                .to_string()
+        };
+        assert!(hostname(&first.args).starts_with("sandbox-"));
+        assert!(username(&first.args).starts_with("sandbox-"));
+        assert_ne!(hostname(&first.args), hostname(&second.args));
+        assert_ne!(username(&first.args), username(&second.args));
+        assert!(first
+            .args
+            .iter()
+            .any(|a| a.ends_with(&format!(":{}", guest_pw_file()))));
+
+        let cmd = first.args.last().unwrap();
+        assert!(cmd.contains("/bin/cp -R /mnt/."));
+        assert!(cmd.contains("npm-cli.js install"));
+        assert!(cmd.contains(HOME_COPY_FAILED_MARKER));
+    }
+
+    #[test]
+    fn shipped_config_keeps_tmp_bounded_and_proc_mounted() {
+        let cfg = shipped_policy();
+        assert!(cfg.contains("mount_proc: true"));
+        assert!(cfg.contains("size=256m"));
     }
 
     #[test]
