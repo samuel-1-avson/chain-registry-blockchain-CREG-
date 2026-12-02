@@ -87,8 +87,9 @@ impl CanaryProfile {
         map
     }
 
-    /// Materialize realistic decoy files under `decoy_home` (bind-mounted as
-    /// `/home/sandbox` inside nsjail or copied into the Firecracker overlay).
+    /// Materialize realistic decoy files under `decoy_home` (bind-mounted
+    /// read-only at `/mnt` inside nsjail and copied into `$HOME`, or copied
+    /// into the Firecracker overlay).
     pub fn stage_decoy_home(&self, decoy_home: &Path) -> std::io::Result<()> {
         for s in &self.secrets {
             let Some(rel) = s.rel_file else {
