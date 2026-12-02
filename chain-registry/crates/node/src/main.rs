@@ -785,13 +785,16 @@ async fn main() -> Result<()> {
             );
         }
         if let Some(reason) = sandbox.self_test_error.as_deref() {
-            // The engine is installed but cannot run packages (SBX-38). Refusing
-            // to start would halt the chain, so keep running: Stage 2 records an
-            // advisory SB-ENGINE-FAILED per package and the vote rests on static
-            // evidence. Health, metrics and alerts report isolated=false.
+            // P2-08: a public validator must not serve with a sandbox whose
+            // embedded benign/canary self-test failed. This is the MAL-001 gate.
             tracing::error!(
                 "MAL-001: sandbox engine '{}' is installed but its self-test failed, so packages \
-                 are not executed: {}. Fix the sandbox image; this validator keeps running.",
+                 are not executed: {}.",
+                sandbox.engine,
+                reason
+            );
+            anyhow::bail!(
+                "MAL-001: public validator sandbox self-test failed (engine={}): {}",
                 sandbox.engine,
                 reason
             );
