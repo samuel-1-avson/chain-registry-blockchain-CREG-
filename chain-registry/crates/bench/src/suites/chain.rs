@@ -52,8 +52,62 @@ pub fn run(ctx: &mut Ctx) {
     transactions(ctx, profile);
     blocks(ctx, profile);
     import_costs(ctx, profile);
+    insert_components(ctx, profile);
     merkle(ctx, profile);
     chain_replay(ctx, profile);
+}
+
+/// Price the work `ChainStore::insert_block` does per transaction and per block,
+/// so the import number can be decomposed instead of guessed at.
+fn insert_components(ctx: &mut Ctx, profile: Profile) {
+    let record = common::ChainRecord {
+        id: common::PackageId::new("npm", "bench-insert-component", "1.0.0"),
+        content_hash: "ab".repeat(32),
+        ipfs_cid: "bafybenchinsertcomponent".to_string(),
+        publisher_pubkey: "0xbenchpublisher".to_string(),
+        published_at: Utc::now(),
+        ..Default::default()
+    };
+    let transaction = Transaction::Publish(record.clone());
+    let mut stored = record.clone();
+    stored.block_hash = "cd".repeat(32);
+
+    ctx.time(
+        "chain",
+        "transaction_hash_publish",
+        profile.iters(200, 1_000),
+        profile.samples(15, 40),
+        || {
+            black_box(transaction_hash(black_box(&transaction)));
+        },
+    );
+    ctx.annotate(json!({
+        "note": "insert_block hashes the whole transaction to key the finalized-work delete"
+    }));
+
+    ctx.time(
+        "chain",
+        "record_encode",
+        profile.iters(200, 1_000),
+        profile.samples(15, 40),
+        || {
+            black_box(serde_json::to_vec(black_box(&stored)).expect("encode record"));
+        },
+    );
+    ctx.annotate(json!({
+        "note": "insert_block serialises the record again after setting block_hash"
+    }));
+
+    ctx.time(
+        "chain",
+        "record_clone",
+        profile.iters(1_000, 5_000),
+        profile.samples(15, 40),
+        || {
+            black_box(black_box(&record).clone());
+        },
+    );
+    ctx.annotate(json!({"note": "clone before rewriting block_hash"}));
 }
 
 /// Per-transaction cost paid when a block is imported, next to decoding.
@@ -201,6 +255,23 @@ fn decode_breakdown(ctx: &mut Ctx, profile: Profile, block: &Block, encoded: &[u
     let encoded_str = std::str::from_utf8(encoded).expect("encoded block is UTF-8");
     let transactions = serde_json::to_vec(&block.transactions).expect("transactions encode");
     let header = serde_json::to_vec(&block.header).expect("header encode");
+
+    // `insert_block` builds this DOM on every insert to compare identity, even
+    // when no block exists at the height yet. Priced here so the cost of doing
+    // it eagerly is known rather than assumed.
+    ctx.time(
+        "chain",
+        "block_to_value_1000_tx",
+        profile.iters(20, 200),
+        profile.samples(10, 25),
+        || {
+            black_box(serde_json::to_value((&block.header, &block.transactions)).expect("value"));
+        },
+    );
+    ctx.annotate(json!({
+        "transactions": 1_000,
+        "note": "the identity DOM insert_block builds before it knows whether it is needed"
+    }));
 
     // Same decode, but the UTF-8 check happened once outside the loop.
     ctx.time(

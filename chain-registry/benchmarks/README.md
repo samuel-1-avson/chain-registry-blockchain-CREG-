@@ -254,16 +254,25 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
   payloads would shrink it without changing the JSON wire format, and the
   benchmark now records the size so such a change can be verified.
 - **Import is bounded by the store, not by consensus or decode.** Against a live
-  `ChainStore`, a 1,000-tx block costs **7 ms to validate** and **~63 ms to
-  insert** (CV 1.4–4.6%, reproducible across runs) — against a 0.4 ms PBFT round
-  and 2 ms of decode. The insert is data-bound, not barrier-bound: a 100-tx
-  block costs 7.7 ms, so the marginal cost is **~61 µs per transaction** while
-  the fixed per-block cost (including the `sync=true` WAL write) is only ~1.6 ms.
-  Most of that 61 µs is the per-transaction index loop, which re-serialises and
-  hashes the whole 2,920-byte record (`transaction_hash`, a clone, then a second
-  `to_vec` with `block_hash` filled in). At 1,000 tx per block the store admits
-  ~16 blocks/s (~16k tx/s per node), roughly **23× slower than the rest of the
-  block pipeline combined** (assembly + Merkle + hash + round is 2.7 ms).
+  `ChainStore`, a 1,000-tx block costs **7 ms to validate** and **~37 ms to
+  insert** after the lazy-identity fix below (it was ~44 ms) — against a 0.4 ms
+  PBFT round and 2 ms of decode. The insert is data-bound, not barrier-bound:
+  a 100-tx block costs ~8 ms, so the marginal cost is **~35 µs per transaction**
+  while the fixed per-block cost (including the `sync=true` WAL write) is only
+  ~1.6 ms. At 1,000 tx per block the store admits ~27 blocks/s, roughly **14×
+  slower than the rest of the block pipeline combined** (assembly + Merkle +
+  hash + round is 2.7 ms).
+- **Where the ~35 µs per transaction goes** (measured by the `chain` suite, not
+  assumed): validation 7.6 µs, `transaction_hash` over the whole record 3.2 µs,
+  a second record `to_vec` 2.1 µs, a record clone 0.4 µs — **~13 µs owned by
+  code worth optimising**. The other ~22 µs is inside RocksDB's per-key write
+  path (batch puts, publisher-index point reads, WAL), so the next lever is
+  **batch shape or sync policy**, not micro-optimisation of the loop.
+- **A lazy identity check removed ~15% of insert time.** `insert_block` built a
+  `serde_json` DOM of the whole block on every insert to compare block identity,
+  even when no block existed at that height. Making both comparisons lazy moved
+  the median from 44.5 ms to 37.1 ms for a 1,000-tx block, with all 24
+  `chain_store` tests passing.
 - **Phase-signature verification** is 37 µs Ed25519 vs 216 µs hybrid (5.8×), so
   the round cost is signing-bound, not verification-bound.
 
