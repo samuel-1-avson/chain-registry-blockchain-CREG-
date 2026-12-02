@@ -39,7 +39,8 @@ aes-gcm       = "0.10"
 x25519-dalek  = { version = "2.0", features = ["static_secrets"] }
 hmac          = "0.12"
 pbkdf2        = "0.12"
-k256          = { version = "0.13", features = ["ecdh"] }
+k256          = { version = "0.13", features = ["ecdh", "ecdsa"] }
+sha3          = "0.10"
 
 [lints]
 workspace = true

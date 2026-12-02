@@ -273,6 +273,15 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
   even when no block existed at that height. Making both comparisons lazy moved
   the median from 44.5 ms to 37.1 ms for a 1,000-tx block, with all 24
   `chain_store` tests passing.
+- **Authorized publishes cost ~43× more to validate than legacy ones.** A
+  1,000-tx block of `PublishAuthorizedV1` transactions validates in **388 ms**
+  (CV 2.6%) against **9 ms** for the legacy `Publish` path — ~388 µs per
+  transaction, dominated by Ed25519 verification plus EVM personal-sign
+  recovery, both of which the legacy variant skips entirely. Add the ~70 ms
+  insert and an authorized 1,000-tx block lands near 0.46 s, so a node validates
+  its way to **~2.2 blocks/s (~2.2k tx/s)** — not the ~27 blocks/s the legacy
+  path suggests. This is a floor: the benchmark uses a one-key keyset, and a
+  real 2-of-3 publisher verifies more signatures.
 - **Phase-signature verification** is 37 µs Ed25519 vs 216 µs hybrid (5.8×), so
   the round cost is signing-bound, not verification-bound.
 

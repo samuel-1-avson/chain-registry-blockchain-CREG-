@@ -12,10 +12,15 @@
 
 use crate::Ctx;
 use chrono::Utc;
-use common::{sha256_hex, Block, BlockHeader, ChainRecord, PackageId, Transaction};
+use common::{
+    publish_signature_message_v2, sha256_hex, Block, BlockHeader, ChainRecord, PackageId,
+    PackageManifest, PublishRequest, PublisherAuthorizationV1, Transaction,
+};
+use k256::ecdsa::SigningKey as EvmSigningKey;
 use node::chain_store::ChainStore;
 use node::namespace_consensus::{validate_block, NamespaceConsensusConfig};
 use serde_json::json;
+use sha3::{Digest as _, Keccak256};
 use std::cell::{Cell, RefCell};
 use std::hint::black_box;
 
@@ -36,6 +41,10 @@ fn block_with(height: u64, prev_hash: &str, publisher: &str, transactions: usize
     let body: Vec<Transaction> = (0..transactions)
         .map(|index| Transaction::Publish(record(index, publisher)))
         .collect();
+    block_from(height, prev_hash, body)
+}
+
+fn block_from(height: u64, prev_hash: &str, body: Vec<Transaction>) -> Block {
     Block {
         header: BlockHeader {
             height,
@@ -52,6 +61,132 @@ fn block_with(height: u64, prev_hash: &str, publisher: &str, transactions: usize
         },
         transactions: body,
         pbft_signatures: vec![],
+    }
+}
+
+/// Publisher-side chain identity for authorized publishes. It only has to be
+/// consistent between the authorization and the config used to validate it.
+const AUTH_CHAIN_ID: &str = "creg-bench-import";
+const AUTH_STAKING_CONTRACT: &str = "0x1111111111111111111111111111111111111111";
+const AUTH_GENESIS: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+fn evm_address(key: &EvmSigningKey) -> String {
+    let point = key.verifying_key().to_encoded_point(false);
+    let digest = Keccak256::digest(&point.as_bytes()[1..]);
+    format!("0x{}", hex::encode(&digest[12..]))
+}
+
+fn evm_personal_signature(key: &EvmSigningKey, message: &str) -> String {
+    let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
+    let mut payload = Vec::with_capacity(prefix.len() + message.len());
+    payload.extend_from_slice(prefix.as_bytes());
+    payload.extend_from_slice(message.as_bytes());
+    let digest = Keccak256::digest(&payload);
+    let (signature, recovery) = key
+        .sign_prehash_recoverable(&digest)
+        .expect("EVM personal signature");
+    let mut bytes = [0u8; 65];
+    bytes[..64].copy_from_slice(&signature.to_bytes());
+    bytes[64] = recovery.to_byte() + 27;
+    hex::encode(bytes)
+}
+
+/// A pre-activation `PublishAuthorizedV1` in the shape a real publisher submits:
+/// a one-key multisig set carrying Ed25519 and EVM personal signatures.
+///
+/// Pre-activation skips the authority certificate (no upstream quorum exists
+/// yet), but the publisher-signature path — Ed25519 verification, EVM recovery
+/// and the record-binding checks — is the same work real traffic pays. That is
+/// exactly what the legacy `Publish` variant does *not* do.
+fn authorized_publish(
+    index: usize,
+    ed25519: &common::crypto::SigningKey,
+    evm: &EvmSigningKey,
+    issued_at: chrono::DateTime<Utc>,
+) -> Transaction {
+    let id = PackageId::new("npm", format!("bench-auth-{index}"), "1.0.0");
+    let content_hash = sha256_hex(format!("bench-auth-{index}-content").as_bytes());
+    let ipfs_cid = format!("bafybenchauth{index:08}");
+    let pubkey = hex::encode(ed25519.public_key().ed25519_bytes());
+    let address = evm_address(evm);
+    let ownership_claim = format!("{}:{}", id.ecosystem, id.name);
+    let nonce = format!("bench-auth-nonce-{index}");
+    let expires_at = (issued_at.timestamp() + 3_600) as u64;
+    let manifest = PackageManifest::default();
+    let manifest_hash = sha256_hex(&serde_json::to_vec(&manifest).expect("manifest encodes"));
+    let source_hash = sha256_hex(b"bench-import-source");
+
+    let message = publish_signature_message_v2(
+        AUTH_CHAIN_ID,
+        AUTH_STAKING_CONTRACT,
+        &id,
+        &content_hash,
+        &source_hash,
+        &manifest_hash,
+        &pubkey,
+        &address,
+        &ownership_claim,
+        &nonce,
+        issued_at.timestamp(),
+        expires_at,
+    );
+    let ed25519_signature = hex::encode(ed25519.sign(message.as_bytes()).ed25519_bytes());
+
+    let request = PublishRequest {
+        id: id.clone(),
+        content_hash: content_hash.clone(),
+        ipfs_cid: ipfs_cid.clone(),
+        publisher_address: address,
+        publisher_pubkey: pubkey.clone(),
+        signature: ed25519_signature,
+        publisher_evm_signature: String::new(),
+        manifest: manifest.clone(),
+        submitted_at: issued_at,
+        publisher_nonce: nonce,
+        publisher_expires_at: expires_at,
+        source_hash,
+        manifest_hash,
+        ownership_claim,
+        publisher_chain_id: AUTH_CHAIN_ID.to_string(),
+        publisher_genesis_hash: AUTH_GENESIS.to_string(),
+        publisher_staking_contract: AUTH_STAKING_CONTRACT.to_string(),
+        publisher_pubkeys: vec![pubkey.clone()],
+        signatures: Vec::new(),
+        threshold: 1,
+        ..Default::default()
+    };
+
+    let mut authorization = PublisherAuthorizationV1::from_publish_request(&request);
+
+    // The node verifies the signatures over the *authorization's* canonical
+    // message, not the request-level one, so sign that.
+    let authorization_message = authorization.signing_message(&id, &content_hash);
+    authorization.signatures = vec![hex::encode(
+        ed25519
+            .sign(authorization_message.as_bytes())
+            .ed25519_bytes(),
+    )];
+    authorization.publisher_evm_signature = evm_personal_signature(evm, &authorization_message);
+    // Binding requires the keyset shape: the primary signature lives in
+    // `signatures`, and the single-signer field must be empty.
+    authorization.publisher_ed25519_signature = String::new();
+
+    let record = ChainRecord {
+        id,
+        content_hash,
+        ipfs_cid,
+        publisher_pubkey: pubkey.clone(),
+        published_at: issued_at,
+        threshold: 1,
+        publisher_pubkeys: vec![pubkey],
+        manifest: Some(manifest),
+        ..Default::default()
+    };
+
+    Transaction::PublishAuthorizedV1 {
+        record,
+        authorization,
+        committee_qc: None,
     }
 }
 
@@ -159,6 +294,40 @@ pub fn run(ctx: &mut Ctx) {
         &prev_hash,
         base_time,
     );
+
+    // Authorized publishes: the shape real traffic carries after activation.
+    // Pre-activation skips the authority certificate (no upstream quorum yet),
+    // but Ed25519 verification, EVM personal-sign recovery and the binding
+    // checks all run — the work the legacy `Publish` variant skips entirely.
+    let ed25519 = common::crypto::SigningKey::from_ed25519_seed(&[42u8; 32]);
+    let evm = EvmSigningKey::from_slice(&[7u8; 32]).expect("EVM signing key");
+    let auth_config = NamespaceConsensusConfig {
+        chain_id: AUTH_CHAIN_ID.to_string(),
+        genesis_hash: AUTH_GENESIS.to_string(),
+        staking_contract: AUTH_STAKING_CONTRACT.to_string(),
+        ..Default::default()
+    };
+    let authorized: Vec<Transaction> = (0..TRANSACTIONS)
+        .map(|index| authorized_publish(index, &ed25519, &evm, base_time))
+        .collect();
+    let authorized_block = block_from(1, &"00".repeat(32), authorized);
+
+    ctx.time(
+        "import",
+        "block_validate_1000_tx_authorized",
+        profile.iters(1, 3),
+        profile.samples(3, 5),
+        || {
+            black_box(
+                validate_block(&chain, black_box(&authorized_block), &auth_config)
+                    .expect("authorized block validates"),
+            );
+        },
+    );
+    ctx.annotate(json!({
+        "transactions": TRANSACTIONS,
+        "note": "PublishAuthorizedV1: Ed25519 verify + EVM personal-sign recovery + record binding; pre-activation skips only the authority certificate"
+    }));
 
     let tip = height.get();
     let stored = chain

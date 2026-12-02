@@ -2595,6 +2595,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha3",
  "threshold-encryption",
  "x25519-dalek",
 ]
