@@ -1673,12 +1673,25 @@ impl ChainStore {
         }
         batch.put_cf(&cf_height, height_key, hash.as_bytes());
 
+        // A block acknowledges durable work by deleting its keys. Deleting an
+        // absent key is harmless; hashing every transaction to do it is not.
+        // When nothing is pending, skip the per-transaction hash entirely.
+        // `is_some` rather than `Some(Ok(_))`: an iterator error must be treated
+        // as "work pending", never as an empty queue.
+        let has_finalized_work = self
+            .db
+            .iterator_cf(&cf_finalized_work, rocksdb::IteratorMode::Start)
+            .next()
+            .is_some();
+
         // Index every Publish, Revoke, Slash, and Rotate transaction atomically.
         for tx in &block.transactions {
             // A finalized block is the acknowledgement boundary for durable
             // work. Include this delete in the same RocksDB WriteBatch as the
             // block/index writes so a restart cannot lose work after ack.
-            batch.delete_cf(&cf_finalized_work, transaction_hash(tx).as_bytes());
+            if has_finalized_work {
+                batch.delete_cf(&cf_finalized_work, transaction_hash(tx).as_bytes());
+            }
             if let Some(record) = tx.published_record() {
                 // Update block_hash to the real finalized hash before persisting.
                 let mut rec = record.clone();
