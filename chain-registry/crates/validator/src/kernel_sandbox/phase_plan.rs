@@ -675,14 +675,22 @@ fn strip_single_root(paths: &[String]) -> Option<String> {
 fn write_unpacked_pkg(tarball_bytes: &[u8], work_dir: &Path) -> Result<()> {
     let archive =
         unpack_tarball(tarball_bytes).map_err(|e| anyhow::anyhow!("P2-02 unpack failed: {e}"))?;
-    write_unpacked_archive(&archive, work_dir)
+    write_unpacked_archive(&archive, work_dir, true)
 }
 
-fn write_unpacked_archive(archive: &creg_unpack::UnpackedArchive, work_dir: &Path) -> Result<()> {
+fn write_unpacked_archive(
+    archive: &creg_unpack::UnpackedArchive,
+    work_dir: &Path,
+    strip_root: bool,
+) -> Result<()> {
     let pkg_dir = work_dir.join("pkg");
     std::fs::create_dir_all(&pkg_dir).context("create /work/pkg")?;
     let paths: Vec<String> = archive.files.iter().map(|f| f.path.clone()).collect();
-    let root = strip_single_root(&paths);
+    let root = if strip_root {
+        strip_single_root(&paths)
+    } else {
+        None
+    };
     for file in &archive.files {
         let rel = match &root {
             Some(root) => file
@@ -743,7 +751,7 @@ fn unpack_gem(tarball_bytes: &[u8], work_dir: &Path) -> Result<()> {
     let data_tgz = data_tgz.ok_or_else(|| anyhow::anyhow!(".gem has no data.tar.gz"))?;
     let archive =
         unpack_tarball(&data_tgz).map_err(|e| anyhow::anyhow!("unpack gem data.tar.gz: {e}"))?;
-    write_unpacked_archive(&archive, work_dir)
+    write_unpacked_archive(&archive, work_dir, false)
 }
 
 /// The package tree is scratch space owned by the host user but consumed by
@@ -952,6 +960,27 @@ mod tests {
         assert_eq!(wheel_filename(&bytes), None);
         assert!(safe_wheel_component("m13b-1.0"));
         assert!(!safe_wheel_component("../evil"));
+    }
+
+    #[test]
+    fn gem_data_does_not_strip_its_only_top_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = creg_unpack::UnpackedArchive {
+            tarball_sha256: "00".into(),
+            compressed_bytes: 0,
+            total_uncompressed_bytes: 2,
+            files: vec![creg_unpack::UnpackedFile {
+                path: "lib/example.rb".into(),
+                raw_bytes: bytes::Bytes::from_static(b"ok"),
+                sha256: "00".into(),
+                is_valid_utf8: true,
+                non_utf8_offset: None,
+                is_declared_source: true,
+                is_declared_config: false,
+            }],
+        };
+        write_unpacked_archive(&archive, tmp.path(), false).unwrap();
+        assert!(tmp.path().join("pkg/lib/example.rb").is_file());
     }
 
     #[test]
