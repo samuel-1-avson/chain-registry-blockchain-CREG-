@@ -39,7 +39,10 @@ pub use schema::{
     KernelViolationCode, MemoryAnomaly, PhaseCoverageV1, RawKernelEvent, TriggerSpecV1,
     KERNEL_GRAPH_SCHEMA_VERSION, TRIGGER_SPEC_SCHEMA_VERSION,
 };
-pub use tracer::{BehaviourTracer, NsjailLogTracer, TracerOutput};
+pub use tracer::{
+    parse_strace_trace, strace_available, strace_binary, strace_command_prefix, BehaviourTracer,
+    NsjailLogTracer, StraceTracer, TracerOutput, MAX_STRACE_BYTES, STRACE_TRACE_SET,
+};
 
 #[cfg(test)]
 mod tests {

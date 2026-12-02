@@ -32,7 +32,10 @@ use super::schema::{
     ExecutionTier, KernelBehaviorGraphV1, KernelViolationCode, PhaseCoverageV1, RawKernelEvent,
     TriggerSpecV1, MAX_KERNEL_EVENTS,
 };
-use super::tracer::{BehaviourTracer, NsjailLogTracer};
+use super::tracer::{
+    strace_available, strace_binary, strace_command_prefix, BehaviourTracer, NsjailLogTracer,
+    StraceTracer, TracerOutput,
+};
 use anyhow::{Context, Result};
 use common::{Finding, FindingSeverity, PackageId, PackageManifest};
 use serde::{Deserialize, Serialize};
@@ -184,6 +187,9 @@ pub struct NsjailInvocation {
     /// When a delegated cgroup v2 scope was created, the pre-exec wrapper
     /// writes its PID here before `exec nsjail` (P2-05).
     pub cgroup_procs: Option<PathBuf>,
+    /// P3-02: host-only strace output for this phase, when the tracer is
+    /// available. `None` falls back to nsjail's own log.
+    pub trace_path: Option<PathBuf>,
 }
 
 pub fn normalize_sandbox_ecosystem(ecosystem: &str) -> Result<&'static str> {
@@ -917,6 +923,7 @@ fn build_nsjail_args_with_options(
         chroot_dir: verified.rootfs_dir,
         rootfs_sha256: verified.sha256,
         cgroup_procs: None,
+        trace_path: None,
     })
 }
 
@@ -1186,26 +1193,39 @@ fn sandbox_command(
     program: &Path,
     args: &[String],
     cgroup_procs: Option<&Path>,
+    trace_path: Option<&Path>,
 ) -> tokio::process::Command {
+    let (effective_program, effective_args) = if let Some(trace_path) = trace_path {
+        let mut traced_args = strace_command_prefix(trace_path);
+        traced_args.push(program.to_string_lossy().into_owned());
+        traced_args.extend(args.iter().cloned());
+        (strace_binary(), traced_args)
+    } else {
+        (program.to_path_buf(), args.to_vec())
+    };
+
     #[cfg(target_os = "linux")]
     {
         if Path::new("/bin/sh").is_file() && Path::new("/proc/self/oom_score_adj").exists() {
             let mut cmd = tokio::process::Command::new("/bin/sh");
             let mut script = String::from("echo 1000 > /proc/self/oom_score_adj 2>/dev/null; ");
             if let Some(procs) = cgroup_procs {
-                // Joining the cgroup before exec means nsjail and every child
-                // it forks inherit the memory/CPU/PID limits (P2-05).
+                // Joining the cgroup before exec means strace/nsjail and every
+                // child inherit the memory/CPU/PID limits (P2-05).
                 script.push_str(&format!("echo $$ > '{}'; ", procs.display()));
             }
             script.push_str("exec \"$0\" \"$@\"");
-            cmd.arg("-c").arg(script).arg(program).args(args);
+            cmd.arg("-c")
+                .arg(script)
+                .arg(&effective_program)
+                .args(&effective_args);
             return cmd;
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = cgroup_procs;
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args);
+    let mut cmd = tokio::process::Command::new(&effective_program);
+    cmd.args(&effective_args);
     cmd
 }
 
@@ -1219,6 +1239,7 @@ pub(crate) async fn spawn_bounded(
         &invocation.program,
         &invocation.args,
         invocation.cgroup_procs.as_deref(),
+        invocation.trace_path.as_deref(),
     );
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1489,6 +1510,12 @@ pub async fn run_nsjail_sandbox_strict(
             phase_command.as_deref(),
         )?;
         invocation.cgroup_procs = cgroup_procs.clone();
+        let trace_path = if strace_available() {
+            Some(run_dir.path().join(format!("strace-{index}.log")))
+        } else {
+            None
+        };
+        invocation.trace_path = trace_path.clone();
 
         let phase_started = Instant::now();
         let run = match spawn_bounded(
@@ -1519,10 +1546,22 @@ pub async fn run_nsjail_sandbox_strict(
             }
         };
         let nsjail_log = read_bounded_file(&log_path, MAX_NSJAIL_LOG_BYTES);
-        let mut tracer = NsjailLogTracer::new(&log_path);
-        let tracer_output = tracer
+        let mut tracer_output = if let Some(path) = trace_path.as_ref() {
+            let mut tracer = StraceTracer::new(path);
+            tracer
+                .collect()
+                .with_context(|| format!("collect strace telemetry for phase '{}'", phase.name))?
+        } else {
+            TracerOutput::default()
+        };
+        // nsjail's host-only log still owns setup failures and direct-child
+        // SIGSYS records; merge it with the strace channel.
+        let mut nsjail_tracer = NsjailLogTracer::new(&log_path);
+        let nsjail_output = nsjail_tracer
             .collect()
             .with_context(|| format!("collect nsjail telemetry for phase '{}'", phase.name))?;
+        tracer_output.events.extend(nsjail_output.events);
+        tracer_output.truncated |= nsjail_output.truncated;
         if run.stdout.exceeded || run.stderr.exceeded || tracer_output.truncated {
             telemetry_truncated = true;
         }
@@ -1638,6 +1677,13 @@ async fn run_embedded_npm_self_test(
     let run_dir = tempfile::tempdir().map_err(|e| format!("self-test tempdir: {e}"))?;
     let tarball = run_dir.path().join("package.tar.gz");
     std::fs::write(&tarball, bytes).map_err(|e| format!("self-test tarball: {e}"))?;
+    // The embedded package is the sandbox's own smoke test, not an untrusted
+    // package with a publisher manifest. Give it the same workspace/home/tmp
+    // permissions the real phase harness grants so only security events are
+    // reported.
+    let mut manifest = PackageManifest::default();
+    manifest.allowed_fs_writes = vec!["/work".into(), "/home/sandbox".into(), "/tmp".into()];
+    manifest.spawns_processes = true;
     let outcome = run_nsjail_sandbox_strict(
         &tarball,
         &PackageId::new("npm", package, "0.0.0"),
@@ -1645,7 +1691,7 @@ async fn run_embedded_npm_self_test(
         Some(rootfs_base_dir),
         512,
         20,
-        &PackageManifest::default(),
+        &manifest,
         &HashSet::new(),
         &TriggerSpecV1::default(),
     )
