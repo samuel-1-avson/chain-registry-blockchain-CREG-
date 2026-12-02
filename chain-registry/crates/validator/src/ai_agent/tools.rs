@@ -796,6 +796,20 @@ async fn execute_tool_inner(
                 "sandbox_replay",
                 &serde_json::to_string(&replay_res.findings).unwrap_or_default(),
             );
+            // P0-07/SBX-29: observed values originate in package behaviour and
+            // are untrusted; keep them inside the same envelope as findings.
+            let wrapped_network = ctx.envelope.wrap_untrusted(
+                "sandbox_replay_observed_network",
+                &serde_json::to_string(&replay_res.observed_network_hosts).unwrap_or_default(),
+            );
+            let wrapped_fs = ctx.envelope.wrap_untrusted(
+                "sandbox_replay_observed_fs",
+                &serde_json::to_string(&replay_res.observed_fs_writes).unwrap_or_default(),
+            );
+            let wrapped_processes = ctx.envelope.wrap_untrusted(
+                "sandbox_replay_observed_processes",
+                &serde_json::to_string(&replay_res.observed_process_spawns).unwrap_or_default(),
+            );
             Ok(ToolExecutionOutput {
                 ok: true,
                 tool_name: "request_sandbox_replay",
@@ -805,9 +819,9 @@ async fn execute_tool_inner(
                     "witness_sealed": witness.is_some(),
                     "witness": witness,
                     "findings": wrapped_findings,
-                    "observed_network_hosts": replay_res.observed_network_hosts,
-                    "observed_fs_writes": replay_res.observed_fs_writes,
-                    "observed_process_spawns": replay_res.observed_process_spawns,
+                    "observed_network_hosts": wrapped_network,
+                    "observed_fs_writes": wrapped_fs,
+                    "observed_process_spawns": wrapped_processes,
                 })
                 .to_string(),
                 injection_hits: Vec::new(),

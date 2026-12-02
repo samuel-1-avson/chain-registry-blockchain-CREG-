@@ -45,6 +45,16 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const ROOTFS_DIGEST_MANIFEST_FILENAME: &str = "rootfs-digests.json";
+/// Absolute nsjail path (P0-08). The fleet image installs it at `/usr/bin`;
+/// `CREG_NSJAIL_BIN` is the explicit override for test and future images.
+pub fn nsjail_binary() -> PathBuf {
+    std::env::var("CREG_NSJAIL_BIN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/nsjail"))
+}
 pub const GUEST_PKG_PATH: &str = "/pkg/package.tar.gz";
 pub const GUEST_HOME_PATH: &str = "/home/sandbox";
 /// Read-only staging mount for the decoy home; the wrapper copies it into the
@@ -901,7 +911,7 @@ fn build_nsjail_args_with_options(
     args.extend(install_args);
 
     Ok(NsjailInvocation {
-        program: PathBuf::from("nsjail"),
+        program: nsjail_binary(),
         args,
         chroot_dir: verified.rootfs_dir,
         rootfs_sha256: verified.sha256,
@@ -1186,6 +1196,8 @@ fn sandbox_command(
             return cmd;
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cgroup_procs;
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args);
     cmd
@@ -1297,9 +1309,9 @@ fn read_bounded_file(path: &Path, max: usize) -> String {
 }
 
 /// Base directory for per-run scratch space (decoy home, nsjail log).
-/// `CREG_SANDBOX_SCRATCH_DIR` wins; otherwise `/dev/shm` (a size-limited tmpfs
-/// in containers, so a package cannot fill the host disk through its home
-/// directory, SBX-24); otherwise the system temp dir.
+/// `CREG_SANDBOX_SCRATCH_DIR` wins; otherwise `/var/lib/creg-sandbox-scratch`
+/// (the deployment mounts a size-limited tmpfs there); `/dev/shm` and the
+/// system temp dir are fallbacks for local/test runs.
 pub fn sandbox_scratch_base() -> PathBuf {
     if let Ok(dir) = std::env::var("CREG_SANDBOX_SCRATCH_DIR") {
         let dir = dir.trim();
@@ -1307,11 +1319,50 @@ pub fn sandbox_scratch_base() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
+    let preferred = PathBuf::from("/var/lib/creg-sandbox-scratch");
+    if std::fs::create_dir_all(&preferred).is_ok() {
+        return preferred;
+    }
     let shm = Path::new("/dev/shm");
     if shm.is_dir() {
         return shm.to_path_buf();
     }
     std::env::temp_dir()
+}
+
+fn scratch_available_bytes(path: &Path) -> Option<u64> {
+    #[cfg(not(unix))]
+    let _ = path;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } == 0 {
+            return Some(stat.f_bavail.saturating_mul(stat.f_frsize));
+        }
+    }
+    None
+}
+
+/// P0-04: refuse to start a package when the scratch mount cannot hold two
+/// copies of the tarball plus the 256 MiB extraction/headroom reserve.
+fn ensure_scratch_capacity(path: &Path, tarball_bytes: usize) -> Result<()> {
+    let required = (tarball_bytes as u64)
+        .saturating_mul(2)
+        .saturating_add(256 * 1024 * 1024);
+    if let Some(available) = scratch_available_bytes(path) {
+        if available < required {
+            anyhow::bail!(
+                "insufficient sandbox scratch space at {}: need {}, have {}",
+                path.display(),
+                required,
+                available
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Per-run scratch directory (removed on drop). The `creg-decoy-` prefix is
@@ -1372,6 +1423,7 @@ pub async fn run_nsjail_sandbox_strict(
     // install command so a detection bug cannot turn into a silent clean result.
     let tarball_bytes = std::fs::read(tarball_path)
         .with_context(|| format!("read sandbox tarball {}", tarball_path.display()))?;
+    ensure_scratch_capacity(run_dir.path(), tarball_bytes.len())?;
     let plan = build_phase_plan(pkg_id, &tarball_bytes)?;
     let legacy = matches!(plan.artifact_type, ArtifactType::Unknown);
     let work_dir = run_dir.path().join("work");
@@ -1740,7 +1792,7 @@ pub async fn detect_nsjail_ready(
     if !cfg.is_file() || !base.join(ROOTFS_DIGEST_MANIFEST_FILENAME).is_file() {
         return false;
     }
-    tokio::process::Command::new("nsjail")
+    tokio::process::Command::new(nsjail_binary())
         .arg("--help")
         .output()
         .await
@@ -2345,6 +2397,15 @@ mod tests {
         assert!(out.exceeded);
         assert_eq!(out.bytes.len(), 1024);
         assert!(out.total > 1024 * 1024 && out.total < 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sandbox_run_dir_is_removed_on_drop() {
+        let path = {
+            let run_dir = sandbox_run_dir().unwrap();
+            run_dir.path().to_path_buf()
+        };
+        assert!(!path.exists(), "run dir {} leaked", path.display());
     }
 
     #[test]

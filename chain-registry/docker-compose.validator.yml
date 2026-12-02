@@ -71,7 +71,6 @@ x-validator-env: &validator-env
   CREG_TLS_CERT: "${CREG_TLS_CERT:-/app/certs/server.crt}"
   CREG_TLS_KEY: "${CREG_TLS_KEY:-/app/certs/server.key}"
   CREG_SANDBOX_NSJAIL_CONFIG: "/app/config/sandbox/nsjail-seccomp.cfg"
-  CREG_SANDBOX_DOCKER_SECCOMP: "/app/config/sandbox/docker-seccomp.json"
   CREG_SANDBOX_ROOTFS_DIR: "/app/config/sandbox/rootfs"
   CREG_SANDBOX_TIMEOUT: "${CREG_SANDBOX_TIMEOUT:-120}"
   CREG_SANDBOX_MEMORY_MB: "${CREG_SANDBOX_MEMORY_MB:-512}"
@@ -111,6 +110,9 @@ services:
       - ./rules:/app/rules:ro
       - ./testnet/certs:/app/certs:ro
       # SBX-01: no host Docker socket in validators - creg-node refuses to start with one.
+    tmpfs:
+      # P0-04: sandbox staging + decoy homes live on a size-limited tmpfs.
+      - /var/lib/creg-sandbox-scratch:size=1g,mode=0700
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/v1/health"]
       interval: 10s

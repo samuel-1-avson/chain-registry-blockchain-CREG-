@@ -276,6 +276,7 @@ fn write_text(path: &Path, value: &str) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .open(path)
         .with_context(|| format!("open cgroup file {}", path.display()))?;
     file.write_all(value.as_bytes())

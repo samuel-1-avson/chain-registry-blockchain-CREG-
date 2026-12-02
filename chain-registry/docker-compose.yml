@@ -160,7 +160,6 @@ services:
       # See crates/ipfs-pinner/README or docs for standalone pinner deployment.
 
       CREG_SANDBOX_NSJAIL_CONFIG: "/app/config/sandbox/nsjail-seccomp.cfg"
-      CREG_SANDBOX_DOCKER_SECCOMP: "/app/config/sandbox/docker-seccomp.json"
       CREG_SANDBOX_ROOTFS_DIR: "/app/config/sandbox/rootfs"
       CREG_SANDBOX_TIMEOUT: "120"
       CREG_SANDBOX_MEMORY_MB: "512"
@@ -189,6 +188,9 @@ services:
       - ./circuits:/app/circuits:ro
       - ./validators:/app/validators:ro
       - ./config/sandbox:/app/config/sandbox:ro
+    tmpfs:
+      # P0-04: sandbox staging + decoy homes live on a size-limited tmpfs.
+      - /var/lib/creg-sandbox-scratch:size=1g,mode=0700
     depends_on:
       ipfs:
         condition: service_healthy

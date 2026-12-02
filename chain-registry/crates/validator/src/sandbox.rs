@@ -11,12 +11,13 @@ use crate::bundle::AnalysisBundleSet;
 use crate::kernel_sandbox::{
     detect_cgroup_v2, detect_firecracker_ready, detect_nsjail_ready, nsjail_self_test,
     run_firecracker_sandbox, run_nsjail_sandbox_strict, CgroupV2Status, KernelBehaviorGraphV1,
-    TriggerSpecV1, SB_ENGINE_FAILED, SB_OUTPUT_FLOOD,
+    TriggerSpecV1, ROOTFS_DIGEST_MANIFEST_FILENAME, SB_ENGINE_FAILED, SB_OUTPUT_FLOOD,
 };
 use anyhow::Result;
 use common::{Finding, FindingSeverity, PackageManifest};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -29,6 +30,12 @@ fn seccomp_policy_sha256(path: Option<&Path>) -> String {
         Some(bytes) => hex::encode(Sha256::digest(&bytes)),
         None => "unavailable".to_string(),
     }
+}
+
+fn firecracker_requested() -> bool {
+    std::env::var("CREG_SANDBOX_ENGINE")
+        .map(|value| value.trim().eq_ignore_ascii_case("firecracker"))
+        .unwrap_or(false)
 }
 
 async fn command_ready(program: &str, args: &[&str]) -> bool {
@@ -147,6 +154,55 @@ pub async fn engine_status() -> SandboxStatus {
         .clone()
 }
 
+/// P0-06: one readiness view for health, metrics, sandboxd capabilities and
+/// tier selection. It reports what actually exists, not just the selected
+/// engine.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SandboxReadiness {
+    pub engine: String,
+    pub isolated: bool,
+    pub degraded: bool,
+    pub telemetry_sources: Vec<String>,
+    pub ecosystems: BTreeMap<String, String>,
+    pub last_self_test: Option<String>,
+}
+
+pub async fn readiness() -> SandboxReadiness {
+    let status = engine_status().await;
+    let config = SandboxConfig::default();
+    let mut ecosystems = BTreeMap::new();
+    for ecosystem in ["npm", "pip", "cargo", "rubygems", "maven"] {
+        let state = match config.rootfs_base_dir.as_deref() {
+            None => "not_configured",
+            Some(base) if !base.join(ecosystem).is_dir() => "missing_rootfs",
+            Some(base) if !base.join(ROOTFS_DIGEST_MANIFEST_FILENAME).is_file() => {
+                "missing_manifest"
+            }
+            Some(_) => "ready",
+        };
+        ecosystems.insert(ecosystem.to_string(), state.to_string());
+    }
+    let telemetry_sources = match status.engine.as_str() {
+        "firecracker" => vec!["vsock-ebpf".to_string()],
+        "nsjail" => vec!["seccomp-kill".to_string(), "stdio-canary".to_string()],
+        "wasm" => vec!["wasm-stdio".to_string()],
+        _ => Vec::new(),
+    };
+    let last_self_test = status
+        .self_test_error
+        .as_ref()
+        .map(|reason| format!("failed: {reason}"))
+        .or_else(|| status.isolated.then(|| "passed".to_string()));
+    SandboxReadiness {
+        engine: status.engine,
+        isolated: status.isolated,
+        degraded: status.degraded,
+        telemetry_sources,
+        ecosystems,
+        last_self_test,
+    }
+}
+
 /// For read-only observer nodes, probe validator HTTP peers for fleet sandbox posture.
 pub async fn fleet_sandbox_from_peers(peer_urls: &[String]) -> Option<SandboxStatus> {
     if peer_urls.is_empty() {
@@ -217,7 +273,7 @@ async fn detect_engine_status() -> SandboxStatus {
     let cfg = SandboxConfig::default();
     let cgroup_v2 = detect_cgroup_v2();
 
-    if detect_firecracker_ready().await {
+    if firecracker_requested() && detect_firecracker_ready().await {
         return SandboxStatus {
             engine: "firecracker".into(),
             dev_bypass,
@@ -411,6 +467,7 @@ impl Default for SandboxConfig {
             nsjail_config_path: env_path("CREG_SANDBOX_NSJAIL_CONFIG")
                 .or_else(|| config_base.as_ref().map(|d| d.join("nsjail-seccomp.cfg"))),
             rootfs_base_dir: env_path("CREG_SANDBOX_ROOTFS_DIR")
+                .or_else(|| env_path("CREG_SANDBOX_ROOTFS"))
                 .or_else(|| config_base.as_ref().map(|d| d.join("rootfs"))),
             tarball_hash: None,
             policy_bundle_id: AnalysisBundleSet::current().policy_bundle_id,
@@ -427,6 +484,38 @@ static RESULT_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Sandbo
 /// Canonical-keyed store for the most-recent sandbox result per package (Stage 3 diffing).
 static CANONICAL_STORE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, SandboxResult>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// P0-06: run counters exposed as `creg_sandbox_runs_total`.
+static SANDBOX_RUN_COUNTS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(String, String, String), u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn record_sandbox_run(engine: &str, ecosystem: &str, outcome: &str) {
+    if let Ok(mut counts) = SANDBOX_RUN_COUNTS.lock() {
+        *counts
+            .entry((
+                engine.to_string(),
+                ecosystem.to_string(),
+                outcome.to_string(),
+            ))
+            .or_insert(0) += 1;
+    }
+}
+
+/// Snapshot of `(engine, ecosystem, outcome, count)` for the metrics endpoint.
+pub fn sandbox_run_counts() -> Vec<(String, String, String, u64)> {
+    SANDBOX_RUN_COUNTS
+        .lock()
+        .map(|counts| {
+            counts
+                .iter()
+                .map(|((engine, ecosystem, outcome), count)| {
+                    (engine.clone(), ecosystem.clone(), outcome.clone(), *count)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 fn sandbox_store_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("CREG_SANDBOX_STORE_DIR") {
@@ -466,7 +555,20 @@ pub fn store_result(canonical: &str, result: &SandboxResult) {
     }
     let file_path = dir.join(canonical_to_filename(canonical));
     if let Ok(json) = serde_json::to_string_pretty(result) {
-        if let Err(e) = std::fs::write(&file_path, json) {
+        // P0-04: write a sibling temp file and rename atomically. A crash or
+        // cancelled future must never leave a half-written result visible.
+        let mut tmp = match tempfile::NamedTempFile::new_in(&dir) {
+            Ok(tmp) => tmp,
+            Err(e) => {
+                tracing::warn!("Failed to create sandbox result temp file: {}", e);
+                return;
+            }
+        };
+        if let Err(e) = tmp.write_all(json.as_bytes()).and_then(|()| tmp.flush()) {
+            tracing::warn!("Failed to write sandbox result to {:?}: {}", file_path, e);
+            return;
+        }
+        if let Err(e) = tmp.persist(&file_path) {
             tracing::warn!("Failed to persist sandbox result to {:?}: {}", file_path, e);
         } else {
             tracing::debug!("Persisted sandbox result durably for {}", canonical);
@@ -678,6 +780,33 @@ pub async fn run_with_config(
     pkg_id: &common::PackageId,
     tarball_bytes: &[u8],
     manifest: &PackageManifest,
+    config: SandboxConfig,
+) -> Result<SandboxResult> {
+    let ecosystem = pkg_id.ecosystem.clone();
+    let result = run_with_config_inner(pkg_id, tarball_bytes, manifest, config).await;
+    match &result {
+        Ok(sandbox) => {
+            let outcome = if sandbox.findings.iter().any(|finding| {
+                matches!(
+                    finding.severity,
+                    FindingSeverity::Critical | FindingSeverity::High
+                )
+            }) {
+                "finding"
+            } else {
+                "clean"
+            };
+            record_sandbox_run(&sandbox.metrics.engine_used, &ecosystem, outcome);
+        }
+        Err(_) => record_sandbox_run("error", &ecosystem, "error"),
+    }
+    result
+}
+
+async fn run_with_config_inner(
+    pkg_id: &common::PackageId,
+    tarball_bytes: &[u8],
+    manifest: &PackageManifest,
     mut config: SandboxConfig,
 ) -> Result<SandboxResult> {
     config.trigger_spec.validate()?;
@@ -712,9 +841,9 @@ pub async fn run_with_config(
     let resolved_ips = resolve_manifest_domains(&manifest.allowed_network_hosts).await;
 
     // ── Tier 1: Firecracker microVM + jailer + in-guest eBPF CO-RE ───────────
-    if detect_firecracker_ready().await {
+    if firecracker_requested() && detect_firecracker_ready().await {
         tracing::info!(
-            "Tier 1 Firecracker detected — launching microVM sandbox for {}",
+            "Tier 1 Firecracker requested — launching microVM sandbox for {}",
             pkg_id
         );
         let outcome = run_firecracker_sandbox(

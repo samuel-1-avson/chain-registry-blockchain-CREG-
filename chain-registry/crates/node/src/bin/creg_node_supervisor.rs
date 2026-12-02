@@ -235,6 +235,11 @@ pub fn build_zone_child_envs(
         &[
             "RUST_LOG",
             "CREG_SANDBOX_ROOTFS",
+            "CREG_SANDBOX_ROOTFS_DIR",
+            "CREG_SANDBOX_SCRATCH_DIR",
+            "CREG_SANDBOX_NSJAIL_CONFIG",
+            "CREG_SANDBOX_TIMEOUT",
+            "CREG_SANDBOX_MEMORY_MB",
             "CREG_SANDBOX_ENGINE",
             "CREG_FIRECRACKER_BIN",
             "CREG_JAILER_BIN",
