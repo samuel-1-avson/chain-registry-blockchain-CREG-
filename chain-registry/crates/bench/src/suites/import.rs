@@ -10,7 +10,7 @@
 //! expensive (authorized publishes, hybrid signatures) is measured per
 //! primitive elsewhere, and the annotation says so.
 
-use crate::{Ctx, Profile};
+use crate::Ctx;
 use chrono::Utc;
 use common::{sha256_hex, Block, BlockHeader, ChainRecord, PackageId, Transaction};
 use node::chain_store::ChainStore;
@@ -32,15 +32,15 @@ fn record(index: usize, publisher: &str) -> ChainRecord {
     }
 }
 
-fn block(height: u64, prev_hash: &str, publisher: &str) -> Block {
-    let transactions: Vec<Transaction> = (0..TRANSACTIONS)
+fn block_with(height: u64, prev_hash: &str, publisher: &str, transactions: usize) -> Block {
+    let body: Vec<Transaction> = (0..transactions)
         .map(|index| Transaction::Publish(record(index, publisher)))
         .collect();
     Block {
         header: BlockHeader {
             height,
             prev_hash: prev_hash.to_string(),
-            merkle_root: common::merkle_root(&transactions),
+            merkle_root: common::merkle_root(&body),
             proposer_id: "bench-validator".to_string(),
             timestamp: Utc::now(),
             validator_set_hash: "00".repeat(32),
@@ -50,9 +50,51 @@ fn block(height: u64, prev_hash: &str, publisher: &str) -> Block {
             view_change_certificate: vec![],
             status_root: None,
         },
-        transactions,
+        transactions: body,
         pbft_signatures: vec![],
     }
+}
+
+fn block(height: u64, prev_hash: &str, publisher: &str) -> Block {
+    block_with(height, prev_hash, publisher, TRANSACTIONS)
+}
+
+/// Walk the chain forward one height per iteration and record the insert cost.
+///
+/// `insert_block` refuses a second canonical block at the same height, so each
+/// iteration appends a new height instead of re-inserting a fixed block;
+/// otherwise the metric would measure an idempotence check, not a write.
+#[allow(clippy::too_many_arguments)]
+fn store_metric(
+    ctx: &mut Ctx,
+    chain: &ChainStore,
+    name: &str,
+    transactions: usize,
+    iters: u64,
+    samples: usize,
+    height: &Cell<u64>,
+    prev_hash: &RefCell<String>,
+    base_time: chrono::DateTime<Utc>,
+) {
+    let mut template = block_with(1, &"00".repeat(32), "0xbenchpublisher", transactions);
+    ctx.time("import", name, iters, samples, || {
+        let next = height.get() + 1;
+        height.set(next);
+        template.header.height = next;
+        template.header.prev_hash = prev_hash.borrow().clone();
+        // Storage enforces "timestamp strictly later than the canonical parent",
+        // and successive inserts happen in microseconds, so advance one second
+        // per height rather than calling Utc::now() and hoping the clock ticked.
+        template.header.timestamp = base_time + chrono::Duration::seconds(next as i64);
+        chain
+            .insert_block(black_box(&template))
+            .expect("insert block");
+        *prev_hash.borrow_mut() = template.hash();
+    });
+    ctx.annotate(json!({
+        "transactions": transactions,
+        "note": "insert_block re-validates the block, does per-transaction index work, then writes with sync=true (fsync)"
+    }));
 }
 
 pub fn run(ctx: &mut Ctx) {
@@ -63,8 +105,16 @@ pub fn run(ctx: &mut Ctx) {
     let chain = ChainStore::open(&dir).expect("open chain store");
     let config = NamespaceConsensusConfig::default();
 
-    let mut template = block(1, &"00".repeat(32), "0xbenchpublisher");
+    // A fresh store already carries a canonical genesis block, and every insert
+    // must descend from it: linking to the zero hash is rejected with "block 1
+    // does not descend from canonical parent 0".
+    let genesis = chain
+        .get_block_by_height(0)
+        .expect("genesis lookup")
+        .expect("chain store has a canonical genesis block");
+    let genesis_hash = genesis.hash();
 
+    let template = block(1, &genesis_hash, "0xbenchpublisher");
     ctx.time(
         "import",
         "block_validate_1000_tx",
@@ -81,32 +131,34 @@ pub fn run(ctx: &mut Ctx) {
         "note": "legacy Publish records under the default (pre-activation) config: body and transition checks only"
     }));
 
-    // `insert_block` refuses a second canonical block at the same height, so the
-    // loop walks the chain forward one height per iteration instead of
-    // re-inserting a fixed block — otherwise the metric would measure an
-    // idempotence check, not a write.
     let height = Cell::new(0u64);
-    let prev_hash = RefCell::new("00".repeat(32));
-    ctx.time(
-        "import",
+    let prev_hash = RefCell::new(genesis_hash);
+    let base_time = Utc::now();
+    store_metric(
+        ctx,
+        &chain,
         "block_store_1000_tx",
+        TRANSACTIONS,
         profile.iters(4, 12),
         profile.samples(4, 6),
-        || {
-            let next = height.get() + 1;
-            height.set(next);
-            template.header.height = next;
-            template.header.prev_hash = prev_hash.borrow().clone();
-            chain
-                .insert_block(black_box(&template))
-                .expect("insert block");
-            *prev_hash.borrow_mut() = template.hash();
-        },
+        &height,
+        &prev_hash,
+        base_time,
     );
-    ctx.annotate(json!({
-        "transactions": TRANSACTIONS,
-        "note": "RocksDB write plus the two serde_json serialisations insert_block performs"
-    }));
+    // Fixed-cost probe: the same path with 10x fewer transactions. If this costs
+    // about as much as the 1,000-tx insert, the durability barrier dominates and
+    // per-transaction indexing does not.
+    store_metric(
+        ctx,
+        &chain,
+        "block_store_100_tx",
+        100,
+        profile.iters(10, 30),
+        profile.samples(8, 15),
+        &height,
+        &prev_hash,
+        base_time,
+    );
 
     let tip = height.get();
     let stored = chain

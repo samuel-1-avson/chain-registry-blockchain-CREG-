@@ -15,6 +15,7 @@ noise.
 | `threshold` | Shamir 3-of-5 split/reconstruct, 3-of-5 package encrypt, share unwrap, package decrypt |
 | `chain` | Transaction hash/encode/decode, block hash/encode/decode at 1,000 txs, Merkle root at 1,000 leaves, 10k-leaf tree build, inclusion proof generate/verify, 10k header chain link |
 | `consensus` | Full PBFT round (PRE-PREPARE → PREPARE → COMMIT) under **Ed25519** at 4/7/10 validators (plus 50/100 in `full`), the same round under **hybrid Ed25519+ML-DSA-44** at 4/7 (plus 50/100 in `full`), phase-signature verification for both schemes, and 100-validator set hashing |
+| `import` | *(needs `--features import-suite`)* 1,000-tx block validation, and insert into a live `ChainStore` at 1,000 and 100 transactions to separate per-transaction cost from per-block cost |
 | `pipeline` | End-to-end: assemble a 1,000-tx block, Merkle root, block hash, full 4-validator PBFT round — with derived `tx/s` |
 | `network` | Loopback TCP round-trip, connect, 64 KiB bulk transfer, RTT under 1/8 concurrent clients (1/2/4/8/16 in `full`), optional HTTP latency against a running node. Concurrent rows report a per-request latency distribution; their CV is real tail jitter, not measurement noise, so `compare` will call them `unstable` — read the median and p95, not the delta |
 
@@ -151,9 +152,13 @@ cargo build --release -p creg-bench --features import-suite
 
 It links the node crate, which builds RocksDB from source: on Windows that
 means a C++ toolchain plus LLVM (`LIBCLANG_PATH`) for bindgen, and a release
-RocksDB compile that takes tens of minutes. Without the feature the suite is not
-listed and `--suite import` explains why. Enable it in CI (Linux runners have
-libclang) or after installing LLVM locally.
+RocksDB compile (6m 28s with 8 jobs on a 16-thread laptop, cached afterwards).
+Without the feature the suite is not listed and `--suite import` explains why.
+
+bindgen only loads `libclang.dll`, so a full LLVM install is not needed: the
+PyPI `libclang` wheel for `win_amd64` bundles it. Download that wheel, extract
+`clang/native/libclang.dll` (~84 MB) anywhere, and point `LIBCLANG_PATH` at the
+directory — no installer, no elevation, ~26 MB of download.
 
 ## Findings recorded by this harness
 
@@ -186,6 +191,17 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
   finding, not a throughput one: boxing `Publish`/`PublishAuthorizedV1`
   payloads would shrink it without changing the JSON wire format, and the
   benchmark now records the size so such a change can be verified.
+- **Import is bounded by the store, not by consensus or decode.** Against a live
+  `ChainStore`, a 1,000-tx block costs **7 ms to validate** and **~63 ms to
+  insert** (CV 1.4–4.6%, reproducible across runs) — against a 0.4 ms PBFT round
+  and 2 ms of decode. The insert is data-bound, not barrier-bound: a 100-tx
+  block costs 7.7 ms, so the marginal cost is **~61 µs per transaction** while
+  the fixed per-block cost (including the `sync=true` WAL write) is only ~1.6 ms.
+  Most of that 61 µs is the per-transaction index loop, which re-serialises and
+  hashes the whole 2,920-byte record (`transaction_hash`, a clone, then a second
+  `to_vec` with `block_hash` filled in). At 1,000 tx per block the store admits
+  ~16 blocks/s (~16k tx/s per node), roughly **23× slower than the rest of the
+  block pipeline combined** (assembly + Merkle + hash + round is 2.7 ms).
 - **Phase-signature verification** is 37 µs Ed25519 vs 216 µs hybrid (5.8×), so
   the round cost is signing-bound, not verification-bound.
 
