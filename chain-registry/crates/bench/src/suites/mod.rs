@@ -11,6 +11,7 @@ pub mod crypto;
 pub mod import;
 pub mod key_strength;
 pub mod network;
+pub mod package;
 pub mod pipeline;
 pub mod system;
 pub mod threshold;
@@ -29,6 +30,7 @@ pub fn all_suites() -> Vec<&'static str> {
         "key_strength",
         "threshold",
         "chain",
+        "package",
         "consensus",
     ];
     #[cfg(feature = "import-suite")]
@@ -52,6 +54,7 @@ fn describe_one(name: &'static str) -> &'static str {
         "key_strength" => "RNG entropy quality, KDF work factor, reference parameters",
         "threshold" => "Shamir split/reconstruct, 3-of-5 package encrypt/decrypt",
         "chain" => "tx hash/encode, block hash/encode, Merkle tree and proofs",
+        "package" => "publish cost and size: payload hash, manifest, signed message, record encode",
         "consensus" => "full PBFT rounds at 4/7/10/50/100 validators, signature verification",
         "import" => "1,000-tx block validation and storage against a live ChainStore",
         "pipeline" => "1,000-tx block assembly + Merkle + hash + PBFT round, derived TPS",
@@ -99,6 +102,7 @@ pub fn run_selected(ctx: &mut Ctx, names: &[String]) -> anyhow::Result<()> {
             "key_strength" => key_strength::run(ctx),
             "threshold" => threshold::run(ctx),
             "chain" => chain::run(ctx),
+            "package" => package::run(ctx),
             "consensus" => consensus::run(ctx),
             "pipeline" => pipeline::run(ctx),
             "network" => network::run(ctx),

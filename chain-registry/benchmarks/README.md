@@ -415,6 +415,16 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
 - **Phase-signature verification** is 37 µs Ed25519 vs 216 µs hybrid (5.8×), so
   the round cost is signing-bound, not verification-bound.
 
+- **Publishing a package costs signing and payload hashing, not record encoding.**
+  A record with a 100-entry manifest is **5,925 bytes** and encodes in **6.6 µs**;
+  the 669-byte signing message builds in **1.7 µs** and Ed25519 signing costs
+  **26 µs**, so the publisher-side path prepares **~28,800 publishes/s** excluding
+  payload hashing. Payload hashing is linear and dominates for large packages:
+  **0.9 µs for 1 KiB, 580 µs for 1 MiB, 5.9 ms for 10 MiB**. Decoding a
+  100-entry record costs **34 µs**, five times its encode, so nodes pay more to
+  read records than publishers pay to write them. The `package` suite records
+  size and time together for 1/10/100 manifest entries.
+
 ## Why a bespoke harness
 
 Criterion is the better tool for a statistical microbenchmark of one function,
