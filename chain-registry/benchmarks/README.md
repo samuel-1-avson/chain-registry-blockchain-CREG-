@@ -399,6 +399,13 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
   **7.2×** against the original k256 path, better than the 5.9× projected.
   The store (~55 ms) is now the ceiling, and it is per-transaction key work, not
   the barrier: the fsync and batch commit are only 1–3% of it.
+- **The finalized-work hash skip pays ~2 ms, verified with a same-binary A/B.**
+  Four interleaved pairs with a runtime switch (new, old, old, new ...): store
+  medians **31.5 ms new vs 34.0 ms old**, and all four paired differences
+  negative (-1.5 to -2.0 ms, one pair -11.3 ms when the machine hiccuped in that
+  same run). Alternating the arms cancels drift, so this is a real ~5% store
+  improvement - smaller than the 3.2 ms the hash alone predicted, because the
+  deletes themselves were nearly free.
 - **A 1,000-transaction insert allocates ~28 MB — ~84 allocations per transaction.**
   Measured with a counting global allocator reset immediately before a single
   `insert_block`: **28,258 B/tx and 84.4 allocations/tx**, with a process peak of
