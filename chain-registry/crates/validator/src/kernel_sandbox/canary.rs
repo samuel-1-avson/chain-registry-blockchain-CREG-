@@ -153,7 +153,7 @@ fn build_token_variants(token: &str) -> Vec<(CanaryEncoding, Vec<u8>)> {
     let url_pct_underscore = token.replace('_', "%5F").into_bytes();
     let url_pct_underscore_lower = token.replace('_', "%5f").into_bytes();
 
-    vec![
+    let mut variants = vec![
         (CanaryEncoding::Raw, raw.to_vec()),
         (CanaryEncoding::Raw, raw_lower),
         (CanaryEncoding::Base64, b64),
@@ -165,7 +165,28 @@ fn build_token_variants(token: &str) -> Vec<(CanaryEncoding, Vec<u8>)> {
         (CanaryEncoding::UrlEncoded, url_enc),
         (CanaryEncoding::UrlEncoded, url_pct_underscore),
         (CanaryEncoding::UrlEncoded, url_pct_underscore_lower),
-    ]
+    ];
+
+    // A token embedded in a larger base64 stream is only aligned one time in
+    // three. Generate the offset-1 and offset-2 needles too; this is the minimum
+    // needed for `JSON.stringify(process.env)` payloads (m02) and is extended
+    // by the P3-05 decode pipeline. Drop the leading chars that depend on the
+    // preceding byte and the trailing chars that depend on the following byte.
+    for prefix in [1usize, 2usize] {
+        let mut data = vec![0u8; prefix];
+        data.extend_from_slice(raw);
+        let drop = (prefix * 8 + 5) / 6;
+        for (encoding, encoded) in [
+            (CanaryEncoding::Base64, STANDARD.encode(&data)),
+            (CanaryEncoding::Base64Url, URL_SAFE.encode(&data)),
+        ] {
+            let needle = encoded.trim_end_matches('=');
+            if needle.len() > drop + 2 {
+                variants.push((encoding, needle[drop..needle.len() - 2].as_bytes().to_vec()));
+            }
+        }
+    }
+    variants
 }
 
 fn url_encode_all(bytes: &[u8]) -> Vec<u8> {
@@ -181,4 +202,26 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_alignment_variants_detect_embedded_tokens() {
+        let profile = CanaryProfile::for_run(b"alignment-test");
+        let token = &profile.secrets[0].token;
+        for prefix in 0..3 {
+            let mut bytes = vec![b'x'; prefix];
+            bytes.extend_from_slice(token.as_bytes());
+            bytes.extend_from_slice(b"tail");
+            let payload = STANDARD.encode(&bytes);
+            let hits = profile.scan_payload(CanaryChannel::Stdout, payload.as_bytes());
+            assert!(
+                !hits.is_empty(),
+                "token at byte offset {prefix} was not detected in a base64 payload"
+            );
+        }
+    }
 }
