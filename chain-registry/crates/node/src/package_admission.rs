@@ -584,7 +584,6 @@ pub async fn admit_publish_request(
             .ok()
             .flatten()
             .and_then(|b| b.header.vrf_output.clone());
-        let selection_randomness = recent_vrf.clone().unwrap_or_else(|| tip.clone());
         // A certificate is optional during the migration, but when one is
         // present for the active set it is the only valid committee anchor.
         // Local history entries are deliberately not upgraded by assertion.
@@ -605,12 +604,38 @@ pub async fn admit_publish_request(
                 == common::canonical_validator_set_hash(&state.validator_set)
         });
         let committee = match certified {
-            Some(snapshot) => compute_analysis_committee_for_authenticated_snapshot(
-                &snapshot,
-                &canonical,
-                &request.content_hash,
-                selection_randomness,
-            ),
+            Some(snapshot) => {
+                // Verification derives the expected selection randomness from
+                // the snapshot's anchor block, never from the mutable tip
+                // (verify_analysis_committee_assignment). Admission must use
+                // the same derivation: with tip randomness, every follower
+                // rejects the assignment as soon as the tip advances past the
+                // anchor block.
+                let anchor_randomness = state
+                    .chain
+                    .get_block_by_hash(&snapshot.previous_block_hash)
+                    .ok()
+                    .flatten()
+                    .filter(|block| block.hash() == snapshot.previous_block_hash)
+                    .map(|block| {
+                        block
+                            .header
+                            .vrf_output
+                            .unwrap_or_else(|| snapshot.previous_block_hash.clone())
+                    });
+                let Some(anchor_randomness) = anchor_randomness else {
+                    state.pending_pool.remove(&canonical);
+                    return Err(AdmissionError::CertifiedCommitteeRequired(
+                        "Certified validator snapshot anchor block is unavailable for committee selection".into(),
+                    ));
+                };
+                compute_analysis_committee_for_authenticated_snapshot(
+                    &snapshot,
+                    &canonical,
+                    &request.content_hash,
+                    anchor_randomness,
+                )
+            }
             None => compute_analysis_committee_at_admission(
                 &state.validator_set,
                 &canonical,
