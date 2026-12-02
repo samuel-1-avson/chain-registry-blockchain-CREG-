@@ -14,12 +14,13 @@ default = []
 # Block-import suite. Links the node crate, which builds RocksDB from source:
 # needs a C++ toolchain and LLVM (LIBCLANG_PATH) on Windows. Off by default so
 # the harness builds anywhere.
-import-suite = ["dep:node"]
+import-suite = ["dep:node", "dep:secp256k1"]
 
 [dependencies]
 common               = { path = "../common" }
 consensus            = { path = "../consensus" }
 node                 = { package = "chain-registry-node", path = "../node", optional = true }
+secp256k1            = { version = "0.29", features = ["recovery"], optional = true }
 threshold-encryption = { path = "../threshold-encryption" }
 
 serde        = { workspace = true }

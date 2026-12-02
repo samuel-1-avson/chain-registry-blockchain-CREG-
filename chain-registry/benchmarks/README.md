@@ -282,6 +282,26 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
   its way to **~2.2 blocks/s (~2.2k tx/s)** — not the ~27 blocks/s the legacy
   path suggests. This is a floor: the benchmark uses a one-key keyset, and a
   real 2-of-3 publisher verifies more signatures.
+- **The 388 ms is 99% signature work, and both obvious levers pay.** Over the
+  same 1,000 authorized transactions, keyset verification plus EVM recovery takes
+  **354.9 ms** serially while record binding and the state checks cost **4.0 ms**.
+  Measured candidates: `k256` recovers an EVM signer in **258 µs**,
+  `libsecp256k1` in **74 µs** (3.5× faster); the same verification across 16
+  threads takes **42.8 ms** (8.3×, 52% of linear scaling).
+
+  | Change | validation | + store | blocks/s | speedup |
+  | --- | ---: | ---: | ---: | ---: |
+  | today | 359 ms | 412 ms | 2.4 | — |
+  | native `secp256k1` | 175 ms | 228 ms | 4.4 | 1.8× |
+  | parallel verify (16 threads) | 47 ms | 100 ms | 10.0 | 4.1× |
+  | both | 16 ms | 70 ms | 14.3 | 5.9× |
+
+  Parallelism is the bigger single lever and needs no new dependency, but it is a
+  real refactor: signature checks have to be hoisted ahead of the sequential
+  controller/nonce walk, with errors attributed deterministically. The native
+  recovery swap is a small change inside `recover_evm_personal_signature`, and
+  `secp256k1` is already in the dependency graph. Either way the store becomes the
+  next ceiling, so this work and store batching should land together.
 - **Phase-signature verification** is 37 µs Ed25519 vs 216 µs hybrid (5.8×), so
   the round cost is signing-bound, not verification-bound.
 

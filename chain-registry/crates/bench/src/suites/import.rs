@@ -12,6 +12,7 @@
 
 use crate::Ctx;
 use chrono::Utc;
+use common::publisher_signature::PublisherSignaturePolicy;
 use common::{
     publish_signature_message_v2, sha256_hex, Block, BlockHeader, ChainRecord, PackageId,
     PackageManifest, PublishRequest, PublisherAuthorizationV1, Transaction,
@@ -19,6 +20,8 @@ use common::{
 use k256::ecdsa::SigningKey as EvmSigningKey;
 use node::chain_store::ChainStore;
 use node::namespace_consensus::{validate_block, NamespaceConsensusConfig};
+use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
+use secp256k1::{Message as SecpMessage, Secp256k1};
 use serde_json::json;
 use sha3::{Digest as _, Keccak256};
 use std::cell::{Cell, RefCell};
@@ -190,6 +193,98 @@ fn authorized_publish(
     }
 }
 
+/// The digest an EVM wallet signs for `personal_sign`: the message wrapped in
+/// the EIP-191 prefix and keccak256-hashed. Both recoverers must consume the
+/// same bytes or the comparison is meaningless.
+fn evm_digest(message: &str) -> [u8; 32] {
+    let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
+    let mut payload = Vec::with_capacity(prefix.len() + message.len());
+    payload.extend_from_slice(prefix.as_bytes());
+    payload.extend_from_slice(message.as_bytes());
+    Keccak256::digest(&payload).into()
+}
+
+/// The recovery the node performs today: pure-Rust `k256`.
+fn k256_recover(message: &str, signature_hex: &str) -> String {
+    use k256::ecdsa::{RecoveryId as K256RecoveryId, Signature, VerifyingKey};
+    let bytes = hex::decode(signature_hex.trim().trim_start_matches("0x")).expect("hex");
+    let recovery = match bytes[64] {
+        0 | 1 => bytes[64],
+        v => v - 27,
+    };
+    let recovery_id = K256RecoveryId::from_byte(recovery).expect("recovery id");
+    let signature = Signature::try_from(&bytes[..64]).expect("r/s");
+    let digest = evm_digest(message);
+    let key = VerifyingKey::recover_from_prehash(&digest, &signature, recovery_id)
+        .expect("k256 recovery");
+    let point = key.to_encoded_point(false);
+    let hash = Keccak256::digest(&point.as_bytes()[1..]);
+    format!("0x{}", hex::encode(&hash[12..]))
+}
+
+/// The same recovery through `libsecp256k1`, the C library Bitcoin Core uses.
+fn libsecp256k1_recover(message: &str, signature_hex: &str) -> String {
+    let bytes = hex::decode(signature_hex.trim().trim_start_matches("0x")).expect("hex");
+    let recovery = match bytes[64] {
+        0 | 1 => bytes[64],
+        v => v - 27,
+    };
+    let recovery_id = RecoveryId::from_i32(i32::from(recovery)).expect("recovery id");
+    let signature = RecoverableSignature::from_compact(&bytes[..64], recovery_id).expect("r/s");
+    let digest = SecpMessage::from_digest(evm_digest(message));
+    let secp = Secp256k1::verification_only();
+    let pubkey = secp
+        .recover_ecdsa(&digest, &signature)
+        .expect("libsecp256k1 recovery");
+    let hash = Keccak256::digest(&pubkey.serialize_uncompressed()[1..]);
+    format!("0x{}", hex::encode(&hash[12..]))
+}
+
+/// What the node spends per authorized transaction: keyset verification plus EVM
+/// recovery. Binding and state checks are excluded, because those are the parts
+/// that cannot be parallelised.
+fn verify_authorized_signatures(tx: &Transaction) -> bool {
+    let Transaction::PublishAuthorizedV1 {
+        record,
+        authorization,
+        ..
+    } = tx
+    else {
+        return false;
+    };
+    let message = authorization.signing_message(&record.id, &record.content_hash);
+    let (valid, primary_signed) =
+        authorization.count_valid_signatures(&message, PublisherSignaturePolicy::Ed25519Only);
+    if valid == 0 || !primary_signed {
+        return false;
+    }
+    k256_recover(&message, &authorization.publisher_evm_signature)
+        == common::canonical_publisher_address(&authorization.publisher_address)
+}
+
+fn count_valid_authorized(txs: &[Transaction]) -> usize {
+    txs.iter()
+        .filter(|tx| verify_authorized_signatures(tx))
+        .count()
+}
+
+/// The same work split across `workers` OS threads. Signature verification reads
+/// nothing but the transaction, so it parallelises; the controller and nonce
+/// bookkeeping around it does not.
+fn count_valid_authorized_parallel(txs: &[Transaction], workers: usize) -> usize {
+    let chunk = txs.len().div_ceil(workers.max(1)).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = txs
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || count_valid_authorized(part)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("verify worker"))
+            .sum()
+    })
+}
+
 fn block(height: u64, prev_hash: &str, publisher: &str) -> Block {
     block_with(height, prev_hash, publisher, TRANSACTIONS)
 }
@@ -328,6 +423,96 @@ pub fn run(ctx: &mut Ctx) {
         "transactions": TRANSACTIONS,
         "note": "PublishAuthorizedV1: Ed25519 verify + EVM personal-sign recovery + record binding; pre-activation skips only the authority certificate"
     }));
+
+    // Which lever pays? Both candidates for the 388 ms above, measured against
+    // the same 1,000 transactions.
+    let (sample_message, sample_signature, sample_address) = match &authorized_block.transactions[0]
+    {
+        Transaction::PublishAuthorizedV1 {
+            record,
+            authorization,
+            ..
+        } => (
+            authorization.signing_message(&record.id, &record.content_hash),
+            authorization.publisher_evm_signature.clone(),
+            common::canonical_publisher_address(&authorization.publisher_address),
+        ),
+        _ => unreachable!("authorized block is built from PublishAuthorizedV1"),
+    };
+
+    ctx.time(
+        "import",
+        "evm_recover_k256",
+        profile.iters(300, 1_000),
+        profile.samples(5, 5),
+        || {
+            black_box(k256_recover(
+                black_box(&sample_message),
+                black_box(&sample_signature),
+            ));
+        },
+    );
+    ctx.time(
+        "import",
+        "evm_recover_libsecp256k1",
+        profile.iters(300, 1_000),
+        profile.samples(5, 5),
+        || {
+            black_box(libsecp256k1_recover(
+                black_box(&sample_message),
+                black_box(&sample_signature),
+            ));
+        },
+    );
+    ctx.check(
+        "import",
+        "evm_recoverers_agree",
+        k256_recover(&sample_message, &sample_signature) == sample_address
+            && libsecp256k1_recover(&sample_message, &sample_signature) == sample_address,
+        "both recoverers return the address the block was signed with",
+    );
+
+    let serial_valid = count_valid_authorized(&authorized_block.transactions);
+    ctx.time(
+        "import",
+        "authorized_sig_verify_1000_serial",
+        profile.iters(1, 2),
+        profile.samples(3, 5),
+        || {
+            black_box(count_valid_authorized(black_box(
+                &authorized_block.transactions,
+            )));
+        },
+    );
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    ctx.time(
+        "import",
+        "authorized_sig_verify_1000_parallel",
+        profile.iters(1, 2),
+        profile.samples(3, 5),
+        || {
+            black_box(count_valid_authorized_parallel(
+                black_box(&authorized_block.transactions),
+                workers,
+            ));
+        },
+    );
+    ctx.annotate(json!({
+        "transactions": TRANSACTIONS,
+        "workers": workers,
+        "note": "Ed25519 keyset verification plus EVM recovery, with and without OS threads; excludes binding and state checks"
+    }));
+    ctx.check(
+        "import",
+        "authorized_signatures_all_valid",
+        serial_valid == TRANSACTIONS
+            && count_valid_authorized_parallel(&authorized_block.transactions, workers)
+                == TRANSACTIONS,
+        format!("{serial_valid}/{TRANSACTIONS} signatures verify serially and in parallel"),
+    );
 
     let tip = height.get();
     let stored = chain
