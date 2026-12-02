@@ -1,4 +1,5 @@
 use super::*;
+use alloy::primitives::{keccak256, Address};
 use crate::{
     consensus_admission::AttestationStore,
     events::new_event_bus,
