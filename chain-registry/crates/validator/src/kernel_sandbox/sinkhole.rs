@@ -256,10 +256,12 @@ fn record(
 fn http_host(payload: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(payload);
     for line in text.lines().take(64) {
-        if let Some(value) = line.strip_prefix("Host:") {
-            let host = value.trim().split(':').next().unwrap_or("").trim();
-            if !host.is_empty() {
-                return Some(host.to_ascii_lowercase());
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("host") {
+                let host = value.trim().split(':').next().unwrap_or("").trim();
+                if !host.is_empty() {
+                    return Some(host.to_ascii_lowercase());
+                }
             }
         }
     }
