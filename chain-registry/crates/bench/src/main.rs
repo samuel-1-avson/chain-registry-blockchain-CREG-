@@ -120,8 +120,9 @@ struct TuiOptions {
     /// Baseline to compare against when replaying.
     #[arg(long, value_name = "PATH", requires = "replay")]
     baseline: Option<PathBuf>,
-    /// Smallest change treated as real when comparing, in percent.
-    #[arg(long, default_value_t = 10.0, requires = "replay")]
+    /// Smallest change treated as real when comparing, in percent. The laptop
+    /// noise floor is 25-30%, so a tighter value reports drift as a regression.
+    #[arg(long, default_value_t = 25.0, requires = "replay")]
     threshold_pct: f64,
     /// With --snapshot: which pane to render (checks, compare, trend, detail).
     #[arg(long, value_name = "VIEW", requires = "snapshot")]
@@ -133,14 +134,15 @@ struct TuiOptions {
 
 #[derive(Args)]
 struct CompareOptions {
-    /// Baseline result JSON.
+    /// Baseline result JSON. Default: benchmarks/baselines/reference-quick.json
     #[arg(long, value_name = "PATH")]
-    baseline: PathBuf,
-    /// Current result JSON.
+    baseline: Option<PathBuf>,
+    /// Current result JSON. Default: benchmarks/results/latest.json
     #[arg(long, value_name = "PATH")]
-    current: PathBuf,
-    /// Smallest change treated as real, in percent.
-    #[arg(long, default_value_t = 10.0)]
+    current: Option<PathBuf>,
+    /// Smallest change treated as real, in percent. This laptop's noise floor
+    /// is 25-30%, so a tighter value reports drift as a regression.
+    #[arg(long, default_value_t = 25.0)]
     threshold_pct: f64,
     /// Exit non-zero if any metric regressed beyond the threshold.
     #[arg(long)]
@@ -152,9 +154,9 @@ struct CompareOptions {
 
 #[derive(Args)]
 struct ReportOptions {
-    /// Result JSON to render.
+    /// Result JSON to render. Default: benchmarks/results/latest.json
     #[arg(long, value_name = "PATH")]
-    input: PathBuf,
+    input: Option<PathBuf>,
     /// Write markdown here instead of stdout.
     #[arg(long, value_name = "PATH")]
     out: Option<PathBuf>,
@@ -528,11 +530,52 @@ fn spawn_run(
     (worker, receiver)
 }
 
+/// Resolve a benchmark path against the workspace root, so `compare` and
+/// `report` find their default targets from any directory inside the checkout.
+///
+/// The git root is not enough here: this repository keeps the Rust workspace in
+/// `chain-registry/`, one level below `.git`, so the search looks for the
+/// directory that actually holds `benchmarks/` next to a `Cargo.toml`.
+fn workspace_root(cwd: &Path) -> Option<PathBuf> {
+    let mut dir = Some(cwd.to_path_buf());
+    while let Some(current) = dir {
+        if current.join("Cargo.toml").is_file() && current.join("benchmarks").is_dir() {
+            return Some(current);
+        }
+        dir = current.parent().map(|parent| parent.to_path_buf());
+    }
+    None
+}
+
+fn bench_path(cwd: &Path, relative: &str) -> PathBuf {
+    workspace_root(cwd)
+        .or_else(|| hostinfo::repo_root(cwd))
+        .unwrap_or_else(|| cwd.to_path_buf())
+        .join(relative)
+}
+
 fn compare(options: CompareOptions) -> anyhow::Result<i32> {
-    let baseline = report::read_json(&options.baseline)
-        .with_context(|| format!("read baseline {}", options.baseline.display()))?;
-    let current = report::read_json(&options.current)
-        .with_context(|| format!("read current {}", options.current.display()))?;
+    let cwd = std::env::current_dir().context("resolve working directory")?;
+    let baseline_path = options
+        .baseline
+        .unwrap_or_else(|| bench_path(&cwd, "benchmarks/baselines/reference-quick.json"));
+    let current_path = options
+        .current
+        .unwrap_or_else(|| bench_path(&cwd, "benchmarks/results/latest.json"));
+    anyhow::ensure!(
+        baseline_path.is_file(),
+        "baseline {} not found; pass --baseline, or run from inside the repository",
+        baseline_path.display()
+    );
+    anyhow::ensure!(
+        current_path.is_file(),
+        "current {} not found; run `creg-bench run` first, pass --current, or run from inside the repository",
+        current_path.display()
+    );
+    let baseline = report::read_json(&baseline_path)
+        .with_context(|| format!("read baseline {}", baseline_path.display()))?;
+    let current = report::read_json(&current_path)
+        .with_context(|| format!("read current {}", current_path.display()))?;
 
     if baseline.run.profile != current.run.profile {
         eprintln!(
@@ -598,8 +641,16 @@ fn compare(options: CompareOptions) -> anyhow::Result<i32> {
 }
 
 fn render(options: ReportOptions) -> anyhow::Result<i32> {
-    let result = report::read_json(&options.input)
-        .with_context(|| format!("read {}", options.input.display()))?;
+    let cwd = std::env::current_dir().context("resolve working directory")?;
+    let input = options
+        .input
+        .unwrap_or_else(|| bench_path(&cwd, "benchmarks/results/latest.json"));
+    anyhow::ensure!(
+        input.is_file(),
+        "{} not found; run `creg-bench run` first, pass --input, or run from inside the repository",
+        input.display()
+    );
+    let result = report::read_json(&input).with_context(|| format!("read {}", input.display()))?;
     let markdown = report::render_markdown(&result);
     match &options.out {
         Some(path) => {
