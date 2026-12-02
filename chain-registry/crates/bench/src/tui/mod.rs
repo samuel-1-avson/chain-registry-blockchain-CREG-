@@ -438,8 +438,31 @@ impl App {
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or(path);
+                // A one-glance verdict for the run: a failed check is always a
+                // D regardless of throughput, and regressions against the
+                // baseline downgrade an otherwise clean run.
+                let improved = self
+                    .compare
+                    .iter()
+                    .filter(|row| row.verdict == Verdict::Improved)
+                    .count();
+                let regressed = self
+                    .compare
+                    .iter()
+                    .filter(|row| row.verdict == Verdict::Regressed)
+                    .count();
+                let grade = if failed > 0 {
+                    "D"
+                } else if regressed == 0 {
+                    "A"
+                } else if regressed <= 2 {
+                    "B"
+                } else {
+                    "C"
+                };
                 self.finished = Some(format!(
-                    "{metrics} metrics · {checks} checks ({failed} failed) · {:.1}s · {name}",
+                    "grade {grade} · {metrics} metrics · {checks} checks ({failed} failed) · \
+                     {improved} improved / {regressed} regressed · {:.1}s · {name}",
                     duration_ms as f64 / 1000.0
                 ));
             }
