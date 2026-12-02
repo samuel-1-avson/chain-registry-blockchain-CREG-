@@ -9,9 +9,9 @@
 
 use crate::bundle::AnalysisBundleSet;
 use crate::kernel_sandbox::{
-    detect_firecracker_ready, detect_nsjail_ready, nsjail_self_test, run_firecracker_sandbox,
-    run_nsjail_sandbox_strict, KernelBehaviorGraphV1, TriggerSpecV1, SB_ENGINE_FAILED,
-    SB_OUTPUT_FLOOD,
+    detect_cgroup_v2, detect_firecracker_ready, detect_nsjail_ready, nsjail_self_test,
+    run_firecracker_sandbox, run_nsjail_sandbox_strict, CgroupV2Status, KernelBehaviorGraphV1,
+    TriggerSpecV1, SB_ENGINE_FAILED, SB_OUTPUT_FLOOD,
 };
 use anyhow::Result;
 use common::{Finding, FindingSeverity, PackageManifest};
@@ -70,6 +70,9 @@ pub struct SandboxStatus {
     pub degraded: bool,
     /// Human-readable status note for operators.
     pub note: String,
+    /// cgroup v2 delegation probe (P2-05); always populated at startup.
+    #[serde(default)]
+    pub cgroup_v2: CgroupV2Status,
     /// Set when an engine is installed but its startup self-test failed, so it
     /// cannot run packages (SBX-38). `isolated` is false in that case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,6 +189,7 @@ fn dev_sandbox_bypass_active() -> bool {
 async fn detect_engine_status() -> SandboxStatus {
     let dev_bypass = dev_sandbox_bypass_active();
     let cfg = SandboxConfig::default();
+    let cgroup_v2 = detect_cgroup_v2();
 
     if detect_firecracker_ready().await {
         return SandboxStatus {
@@ -194,6 +198,7 @@ async fn detect_engine_status() -> SandboxStatus {
             isolated: true,
             degraded: false,
             note: "Tier 1 Firecracker microVM + jailer + in-guest eBPF CO-RE".into(),
+            cgroup_v2: cgroup_v2.clone(),
             self_test_error: None,
         };
     }
@@ -210,6 +215,7 @@ async fn detect_engine_status() -> SandboxStatus {
             "sandbox findings are advisory"
         };
         let policy_sha = seccomp_policy_sha256(cfg.nsjail_config_path.as_deref());
+        let cgroup_note = cgroup_v2.summary();
         return match nsjail_self_test(
             cfg.nsjail_config_path.as_deref(),
             cfg.rootfs_base_dir.as_deref(),
@@ -222,9 +228,10 @@ async fn detect_engine_status() -> SandboxStatus {
                 isolated: true,
                 degraded: false,
                 note: format!(
-                    "Tier 2 nsjail self-test passed (seccomp policy compiles, jail starts, digest-pinned rootfs; seccomp_policy_sha256={policy_sha}). \
+                    "Tier 2 nsjail self-test passed (seccomp policy compiles, jail starts, digest-pinned rootfs; seccomp_policy_sha256={policy_sha}; cgroup v2 {cgroup_note}). \
                      Behavioural telemetry is limited to seccomp kills and stdio canaries; {advisory}."
                 ),
+                cgroup_v2: cgroup_v2.clone(),
                 self_test_error: None,
             },
             Err(reason) => {
@@ -239,8 +246,9 @@ async fn detect_engine_status() -> SandboxStatus {
                     degraded: true,
                     note: format!(
                         "Tier 2 nsjail is installed but its self-test failed, so packages are not executed \
-                         (each run records SB-ENGINE-FAILED; seccomp_policy_sha256={policy_sha}; {advisory}): {reason}"
+                         (each run records SB-ENGINE-FAILED; seccomp_policy_sha256={policy_sha}; cgroup v2 {cgroup_note}; {advisory}): {reason}"
                     ),
+                    cgroup_v2: cgroup_v2.clone(),
                     self_test_error: Some(reason),
                 }
             }
@@ -254,6 +262,7 @@ async fn detect_engine_status() -> SandboxStatus {
             isolated: false,
             degraded: true,
             note: "CREG_DEV_SANDBOX=true — behavioural analysis skipped; every package receives SB012 (High). Local development only.".into(),
+            cgroup_v2: cgroup_v2.clone(),
             self_test_error: None,
         };
     }
@@ -264,6 +273,7 @@ async fn detect_engine_status() -> SandboxStatus {
         isolated: false,
         degraded: true,
         note: "no isolated sandbox engine available (Firecracker/hardened nsjail missing) — non-WASM packages fail closed and this validator abstains".into(),
+        cgroup_v2,
         self_test_error: None,
     }
 }

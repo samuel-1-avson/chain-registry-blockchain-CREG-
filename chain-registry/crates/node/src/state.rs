@@ -279,6 +279,7 @@ impl Default for NodeHealthSnapshot {
                 dev_bypass: false,
                 degraded: false,
                 note: "Initializing sandbox probe".into(),
+                cgroup_v2: Default::default(),
                 self_test_error: None,
             },
         }
