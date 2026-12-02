@@ -501,6 +501,40 @@ pub fn run(ctx: &mut Ctx) {
         "note": "PublishAuthorizedV1: Ed25519 verify + EVM personal-sign recovery + record binding; pre-activation skips only the authority certificate"
     }));
 
+    // Error attribution for the parallel pre-pass. Break an early Ed25519
+    // signature (index 50) and a later EVM signature (index 500): serial
+    // evaluation must report the earlier failure. A pre-pass that misaligned
+    // results by transaction index would surface the EVM error instead.
+    let mut corrupted = authorized_block.clone();
+    if let Transaction::PublishAuthorizedV1 { authorization, .. } = &mut corrupted.transactions[50]
+    {
+        // The keyset signature is what `verify_publisher_signatures` checks;
+        // the single-signature field above it is only a policy witness.
+        // 64 zero bytes is syntactically valid, so this reaches verification
+        // instead of tripping the policy check.
+        authorization.signatures[0] = "00".repeat(64);
+    }
+    if let Transaction::PublishAuthorizedV1 { authorization, .. } =
+        &mut corrupted.transactions[500]
+    {
+        authorization.publisher_evm_signature = "not-hex".into();
+    }
+    let attribution_error = validate_block(&chain, &corrupted, &auth_config)
+        .expect_err("corrupted signatures must fail validation");
+    let attribution_message = format!("{attribution_error:#}");
+    let lowered = attribution_message.to_ascii_lowercase();
+    ctx.check(
+        "import",
+        "parallel_error_attribution",
+        // The walk must stop at 50 with a signature fault. If the pre-pass
+        // handed it the index-500 result instead, the message would be the EVM
+        // recovery error.
+        lowered.contains("index 50")
+            && lowered.contains("signature")
+            && !lowered.contains("evm"),
+        attribution_message.chars().take(200).collect::<String>(),
+    );
+
     // Which lever pays? Both candidates for the 388 ms above, measured against
     // the same 1,000 transactions.
     let (sample_message, sample_signature, sample_address) = match &authorized_block.transactions[0]

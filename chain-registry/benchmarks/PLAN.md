@@ -52,7 +52,8 @@ change, not a harness change, and needs its own before/after.
 | Task | Deliverable | Acceptance | Effort |
 | --- | --- | --- | --- |
 | C1 | `k256` → `rust-secp256k1` recovery | Same address for a known signature; import suite shows the recovery cost drop | 0.5 d |
-| C2 | Parallel signature verification | Pre-pass verifies signatures across threads; sequential state walk preserved; error attributed to the same transaction index; all node tests green | 2 d |
+| C2 | Parallel signature verification | Pre-pass verifies signatures across threads; sequential state walk preserved; error attributed to the same index; all node tests green — **landed, 171 → 51.5 ms** | done |
+| C2-test | Parallel error attribution | Import suite corrupts index 50 (Ed25519 keyset) and index 500 (EVM) and asserts the walk reports index 50 with a signature fault, not the index-500 EVM fault — **passing** | done |
 | C3 | Re-measure end to end | Before/after table in README; `block_validate_1000_tx_authorized` target < 100 ms | 0.5 d |
 
 C2 is the biggest single win measured so far (4.1× end-to-end projected). It is
