@@ -1,17 +1,23 @@
 {
   "schema_version": 1,
   "run": {
-    "id": "20261202T115146Z-quick",
-    "label": null,
+    "id": "20261202T161440Z-quick",
+    "label": "post-c1-c2-store",
     "profile": "quick",
-    "started_at": "2026-12-02T11:51:46.536887+00:00",
-    "duration_ms": 23167,
+    "started_at": "2026-12-02T16:14:40.177181600+00:00",
+    "duration_ms": 21067,
     "stabilize_secs": 5,
     "command": [
-      "C:\\Users\\samue\\.creg\\bin\\creg-bench.exe",
+      "C:\\Users\\samue\\OneDrive\\Desktop\\projects\\chain-registry-blockchain-CREG-\\chain-registry\\target\\release\\creg-bench.exe",
       "run",
       "--profile",
-      "quick"
+      "quick",
+      "--label",
+      "post-c1-c2-store",
+      "--out",
+      "C:/Users/samue/AppData/Local/hermes/cache/scratch/full-post.json",
+      "--markdown",
+      "C:/Users/samue/AppData/Local/hermes/cache/scratch/full-post.md"
     ],
     "host": {
       "os": "windows",
@@ -25,10 +31,10 @@
       "debug_assertions": false
     },
     "git": {
-      "commit": "9dea7bb72b7dd18e47479288f20d4a068a9a67a1",
+      "commit": "a8daf6c1cbef9c25872f63fba96796b39bcc7a4e",
       "branch": "fix/console-cli-path-order",
-      "describe": "v0.4.12-testnet-local-1-g9dea7bb",
-      "dirty_files": 62,
+      "describe": "v0.4.12-testnet-local-11-ga8daf6c",
+      "dirty_files": 64,
       "root": "C:\\Users\\samue\\OneDrive\\Desktop\\projects\\chain-registry-blockchain-CREG-"
     }
   },
@@ -37,40 +43,40 @@
       "suite": "system",
       "name": "disk_write_8mib",
       "unit": "MiB/s",
-      "value": 638.0366900719881,
+      "value": 940.9395447728335,
       "stats": {
         "n": 5,
-        "mean": 638.0366900719881,
-        "median": 633.3623624416119,
-        "p95": 654.3106250559064,
-        "min": 625.5913793507925,
-        "max": 655.4583292367188,
-        "stddev": 13.78755725677923,
-        "cv_pct": 2.160934860223103
+        "mean": 940.9395447728335,
+        "median": 1002.3429767080551,
+        "p95": 1180.0669830139555,
+        "min": 651.5878381130016,
+        "max": 1223.6157846436217,
+        "stddev": 215.60113961837484,
+        "cv_pct": 22.913389156199866
       },
       "meta": {
-        "note": "write + fsync, page-cache affected",
-        "payload_bytes": 8388608
+        "payload_bytes": 8388608,
+        "note": "write + fsync, page-cache affected"
       }
     },
     {
       "suite": "system",
       "name": "disk_read_8mib",
       "unit": "MiB/s",
-      "value": 5018.132706435188,
+      "value": 3297.124418115771,
       "stats": {
         "n": 5,
-        "mean": 5018.132706435188,
-        "median": 5115.743701240568,
-        "p95": 5490.441183337237,
-        "min": 4436.065210158589,
-        "max": 5579.189622707301,
-        "stddev": 422.63493777106,
-        "cv_pct": 8.422155460916338
+        "mean": 3297.124418115771,
+        "median": 3264.6398694144054,
+        "p95": 3492.9331024373355,
+        "min": 3054.251135799641,
+        "max": 3515.2473855347566,
+        "stddev": 174.21658578495715,
+        "cv_pct": 5.283894803233353
       },
       "meta": {
-        "note": "page-cache affected",
-        "payload_bytes": 8388608
+        "payload_bytes": 8388608,
+        "note": "page-cache affected"
       }
     },
     {
@@ -96,17 +102,17 @@
       "suite": "crypto",
       "name": "sha256_1kib",
       "unit": "ns/op",
-      "value": 638.32925,
-      "ops_per_sec": 1566589.6557301737,
+      "value": 694.4815,
+      "ops_per_sec": 1439923.1656998782,
       "stats": {
         "n": 20,
-        "mean": 638.32925,
-        "median": 636.1225,
-        "p95": 673.64675,
-        "min": 610.425,
-        "max": 675.295,
-        "stddev": 18.09537264744774,
-        "cv_pct": 2.8348023606074357
+        "mean": 694.4815,
+        "median": 546.9449999999999,
+        "p95": 1288.52825,
+        "min": 490.88,
+        "max": 1293.15,
+        "stddev": 275.5459270014806,
+        "cv_pct": 39.67649635036795
       },
       "meta": {
         "algorithm": "sha256",
@@ -117,17 +123,17 @@
       "suite": "crypto",
       "name": "sha256_1mib",
       "unit": "ns/op",
-      "value": 577932.6,
-      "ops_per_sec": 1730.3055754252314,
+      "value": 467638.8,
+      "ops_per_sec": 2138.4025448701004,
       "stats": {
         "n": 10,
-        "mean": 577932.6,
-        "median": 577639.0,
-        "p95": 585568.5,
-        "min": 569826.0,
-        "max": 585906.0,
-        "stddev": 6366.229936155306,
-        "cv_pct": 1.101552315296854
+        "mean": 467638.8,
+        "median": 462479.0,
+        "p95": 482498.9,
+        "min": 459458.0,
+        "max": 485900.0,
+        "stddev": 9188.649868179764,
+        "cv_pct": 1.9649032262035921
       },
       "meta": {
         "payload_bytes": 1048576
@@ -137,16 +143,16 @@
       "suite": "crypto",
       "name": "sha256_bulk",
       "unit": "MiB/s",
-      "value": 1774.2866672715215,
+      "value": 2161.3039573362234,
       "stats": {
         "n": 5,
-        "mean": 1774.2866672715215,
-        "median": 1719.39477303989,
-        "p95": 1935.2739457861323,
-        "min": 1699.8708098184538,
-        "max": 1977.9263420230232,
-        "stddev": 116.51167354786676,
-        "cv_pct": 6.566676946687376
+        "mean": 2161.3039573362234,
+        "median": 2168.350752417711,
+        "p95": 2177.075486980225,
+        "min": 2137.0261144591186,
+        "max": 2177.7952001393787,
+        "stddev": 17.49961059214208,
+        "cv_pct": 0.8096783672070865
       },
       "meta": {
         "payload_bytes": 1048576
@@ -156,21 +162,21 @@
       "suite": "crypto",
       "name": "ed25519_keygen",
       "unit": "ns/op",
-      "value": 22732.32,
-      "ops_per_sec": 43990.230649577345,
+      "value": 15024.499999999996,
+      "ops_per_sec": 66557.95533961199,
       "stats": {
         "n": 10,
-        "mean": 22732.32,
-        "median": 22464.800000000003,
-        "p95": 24988.079999999998,
-        "min": 19520.4,
-        "max": 25408.2,
-        "stddev": 1893.4753097002458,
-        "cv_pct": 8.32944156029937
+        "mean": 15024.499999999996,
+        "median": 15057.2,
+        "p95": 15436.25,
+        "min": 14294.6,
+        "max": 15498.8,
+        "stddev": 329.4628389093708,
+        "cv_pct": 2.192837291819168
       },
       "meta": {
-        "key_bits": 256,
         "scheme": "ed25519",
+        "key_bits": 256,
         "seed_bytes": 32
       }
     },
@@ -178,85 +184,85 @@
       "suite": "crypto",
       "name": "ed25519_sign",
       "unit": "ns/op",
-      "value": 24136.066666666666,
-      "ops_per_sec": 41431.7715396875,
+      "value": 17158.43333333333,
+      "ops_per_sec": 58280.37913329306,
       "stats": {
         "n": 15,
-        "mean": 24136.066666666666,
-        "median": 23895.7,
-        "p95": 26327.945,
-        "min": 22115.1,
-        "max": 26451.95,
-        "stddev": 1208.4725914006767,
-        "cv_pct": 5.006916031888696
+        "mean": 17158.43333333333,
+        "median": 17249.1,
+        "p95": 18839.429999999997,
+        "min": 15476.15,
+        "max": 19752.65,
+        "stddev": 1160.3481833771561,
+        "cv_pct": 6.762553205384853
       },
       "meta": {
-        "message_bytes": 64,
-        "scheme": "ed25519"
+        "scheme": "ed25519",
+        "message_bytes": 64
       }
     },
     {
       "suite": "crypto",
       "name": "ed25519_verify",
       "unit": "ns/op",
-      "value": 45020.01333333333,
-      "ops_per_sec": 22212.343488125727,
+      "value": 32045.100000000002,
+      "ops_per_sec": 31206.019016947987,
       "stats": {
         "n": 15,
-        "mean": 45020.01333333333,
-        "median": 44912.6,
-        "p95": 47772.81,
-        "min": 42407.4,
-        "max": 50483.7,
-        "stddev": 1991.4754666064139,
-        "cv_pct": 4.423533711243712
+        "mean": 32045.100000000002,
+        "median": 31920.0,
+        "p95": 34001.159999999996,
+        "min": 30731.5,
+        "max": 34342.2,
+        "stddev": 1060.0835741986166,
+        "cv_pct": 3.3080988175996224
       },
       "meta": {
-        "mode": "strict",
-        "scheme": "ed25519"
+        "scheme": "ed25519",
+        "mode": "strict"
       }
     },
     {
       "suite": "crypto",
       "name": "ed25519_verify_reject",
       "unit": "ns/op",
-      "value": 44402.939999999995,
-      "ops_per_sec": 22521.031265046866,
+      "value": 31977.04,
+      "ops_per_sec": 31272.43797424652,
       "stats": {
         "n": 10,
-        "mean": 44402.939999999995,
-        "median": 43967.350000000006,
-        "p95": 45798.91,
-        "min": 43076.4,
-        "max": 45802.6,
-        "stddev": 1014.7180672482384,
-        "cv_pct": 2.2852497317705507
+        "mean": 31977.04,
+        "median": 31488.4,
+        "p95": 34710.19499999999,
+        "min": 30498.5,
+        "max": 36606.0,
+        "stddev": 1752.6326852290908,
+        "cv_pct": 5.480909694046387
       },
       "meta": {
-        "expected": "reject",
-        "scheme": "ed25519"
+        "scheme": "ed25519",
+        "expected": "reject"
       }
     },
     {
       "suite": "crypto",
       "name": "hybrid_keygen",
       "unit": "ns/op",
-      "value": 287389.4,
-      "ops_per_sec": 3479.5994563473805,
+      "value": 201801.8,
+      "ops_per_sec": 4955.357187101404,
       "stats": {
         "n": 10,
-        "mean": 287389.4,
-        "median": 284440.0,
-        "p95": 308994.69999999995,
-        "min": 267330.0,
-        "max": 313492.0,
-        "stddev": 12929.01116954511,
-        "cv_pct": 4.498778023665838
+        "mean": 201801.8,
+        "median": 201674.0,
+        "p95": 209414.3,
+        "min": 192880.0,
+        "max": 210218.0,
+        "stddev": 5366.253354684874,
+        "cv_pct": 2.6591702128944705
       },
       "meta": {
+        "scheme": "hybrid-ed25519-mldsa44-v1",
         "key_bits": 512,
         "public_key_bytes": 1344,
-        "scheme": "hybrid-ed25519-mldsa44-v1",
         "signature_bytes": 2484
       }
     },
@@ -264,38 +270,38 @@
       "suite": "crypto",
       "name": "hybrid_sign",
       "unit": "ns/op",
-      "value": 1127348.0,
-      "ops_per_sec": 887.037542976969,
+      "value": 885012.0,
+      "ops_per_sec": 1129.928181764767,
       "stats": {
         "n": 10,
-        "mean": 1127348.0,
-        "median": 1097888.0,
-        "p95": 1315348.5,
-        "min": 964290.0,
-        "max": 1321968.0,
-        "stddev": 124242.79235969117,
-        "cv_pct": 11.020802126733818
+        "mean": 885012.0,
+        "median": 885049.0,
+        "p95": 1048836.5,
+        "min": 725720.0,
+        "max": 1092842.0,
+        "stddev": 113534.3881219352,
+        "cv_pct": 12.82857047383936
       },
       "meta": {
-        "message_bytes": 64,
-        "scheme": "hybrid-ed25519-mldsa44-v1"
+        "scheme": "hybrid-ed25519-mldsa44-v1",
+        "message_bytes": 64
       }
     },
     {
       "suite": "crypto",
       "name": "hybrid_verify",
       "unit": "ns/op",
-      "value": 166126.8,
-      "ops_per_sec": 6019.498359084748,
+      "value": 141240.4,
+      "ops_per_sec": 7080.127215725813,
       "stats": {
         "n": 10,
-        "mean": 166126.8,
-        "median": 166196.5,
-        "p95": 178271.6,
-        "min": 148832.0,
-        "max": 178961.0,
-        "stddev": 9082.983611616222,
-        "cv_pct": 5.46750049457175
+        "mean": 141240.4,
+        "median": 142529.5,
+        "p95": 147100.65,
+        "min": 131262.0,
+        "max": 149667.0,
+        "stddev": 4927.719918988903,
+        "cv_pct": 3.4888883909907533
       },
       "meta": {
         "scheme": "hybrid-ed25519-mldsa44-v1"
@@ -305,17 +311,17 @@
       "suite": "crypto",
       "name": "aes256gcm_seal_1kib",
       "unit": "ns/op",
-      "value": 881.04475,
-      "ops_per_sec": 1135016.1271603967,
+      "value": 699.05525,
+      "ops_per_sec": 1430502.0955067573,
       "stats": {
         "n": 20,
-        "mean": 881.04475,
-        "median": 881.0174999999999,
-        "p95": 938.4240000000001,
-        "min": 802.3,
-        "max": 1036.635,
-        "stddev": 50.00784892275991,
-        "cv_pct": 5.675971501193318
+        "mean": 699.05525,
+        "median": 678.5875,
+        "p95": 777.2325,
+        "min": 654.04,
+        "max": 832.76,
+        "stddev": 47.261607498637446,
+        "cv_pct": 6.760782856381874
       },
       "meta": {
         "algorithm": "aes-256-gcm",
@@ -326,17 +332,17 @@
       "suite": "crypto",
       "name": "aes256gcm_open_1kib",
       "unit": "ns/op",
-      "value": 1000.6987499999999,
-      "ops_per_sec": 999301.7379106351,
+      "value": 749.2070000000001,
+      "ops_per_sec": 1334744.6032938825,
       "stats": {
         "n": 20,
-        "mean": 1000.6987499999999,
-        "median": 999.3299999999999,
-        "p95": 1039.59625,
-        "min": 948.17,
-        "max": 1060.33,
-        "stddev": 27.533203394170044,
-        "cv_pct": 2.751397800204112
+        "mean": 749.2070000000001,
+        "median": 751.3199999999999,
+        "p95": 780.04675,
+        "min": 721.245,
+        "max": 795.565,
+        "stddev": 19.63101764260352,
+        "cv_pct": 2.6202394855632045
       },
       "meta": {
         "algorithm": "aes-256-gcm",
@@ -347,16 +353,16 @@
       "suite": "crypto",
       "name": "aes256gcm_seal_bulk",
       "unit": "MiB/s",
-      "value": 940.8585854466913,
+      "value": 1123.4656771797465,
       "stats": {
         "n": 10,
-        "mean": 940.8585854466913,
-        "median": 943.8047368080308,
-        "p95": 990.4548845214994,
-        "min": 895.5093210253985,
-        "max": 995.7633492876045,
-        "stddev": 36.570288891338635,
-        "cv_pct": 3.8869060087256537
+        "mean": 1123.4656771797465,
+        "median": 1122.2504894058866,
+        "p95": 1198.5514943347973,
+        "min": 1042.3340200011075,
+        "max": 1206.174625837148,
+        "stddev": 51.572363306549406,
+        "cv_pct": 4.5904707508299065
       },
       "meta": {
         "algorithm": "aes-256-gcm",
@@ -367,16 +373,16 @@
       "suite": "crypto",
       "name": "aes256gcm_open_bulk",
       "unit": "MiB/s",
-      "value": 943.3873302470289,
+      "value": 1135.3840618561799,
       "stats": {
         "n": 10,
-        "mean": 943.3873302470289,
-        "median": 943.1518479565129,
-        "p95": 996.0411952025825,
-        "min": 892.6100811382563,
-        "max": 1006.6843843118305,
-        "stddev": 35.40310273053508,
-        "cv_pct": 3.7527642777717474
+        "mean": 1135.3840618561799,
+        "median": 1151.4366862209936,
+        "p95": 1208.9653415353878,
+        "min": 988.4548473825715,
+        "max": 1215.258789359194,
+        "stddev": 70.42224920354829,
+        "cv_pct": 6.2025046474951075
       },
       "meta": {
         "algorithm": "aes-256-gcm",
@@ -387,17 +393,17 @@
       "suite": "crypto",
       "name": "x25519_dh",
       "unit": "ns/op",
-      "value": 68088.87999999999,
-      "ops_per_sec": 14686.685990428983,
+      "value": 49305.95333333334,
+      "ops_per_sec": 20281.526517487473,
       "stats": {
         "n": 15,
-        "mean": 68088.87999999999,
-        "median": 67361.5,
-        "p95": 71478.3,
-        "min": 64313.1,
-        "max": 73525.1,
-        "stddev": 2429.6781342391855,
-        "cv_pct": 3.5683919815382277
+        "mean": 49305.95333333334,
+        "median": 49027.5,
+        "p95": 56713.59,
+        "min": 42980.7,
+        "max": 57402.6,
+        "stddev": 4902.409913482299,
+        "cv_pct": 9.942835665988472
       },
       "meta": {
         "curve": "x25519",
@@ -408,39 +414,39 @@
       "suite": "crypto",
       "name": "secp256k1_ecdh",
       "unit": "ns/op",
-      "value": 76023.51999999999,
-      "ops_per_sec": 13153.82397447527,
+      "value": 53245.25333333333,
+      "ops_per_sec": 18781.016849326665,
       "stats": {
         "n": 15,
-        "mean": 76023.51999999999,
-        "median": 74809.6,
-        "p95": 82537.92,
-        "min": 68602.2,
-        "max": 82577.4,
-        "stddev": 4062.564644443915,
-        "cv_pct": 5.343826021794197
+        "mean": 53245.25333333333,
+        "median": 51929.4,
+        "p95": 59194.899999999994,
+        "min": 48450.8,
+        "max": 65718.2,
+        "stddev": 4114.313615011215,
+        "cv_pct": 7.727099332693974
       },
       "meta": {
-        "compressed_public_key_bytes": 33,
         "curve": "secp256k1",
-        "security_bits": 128
+        "security_bits": 128,
+        "compressed_public_key_bytes": 33
       }
     },
     {
       "suite": "crypto",
       "name": "pbkdf2_sha256_100k",
       "unit": "ns/op",
-      "value": 11970100.0,
-      "ops_per_sec": 83.54149088144626,
+      "value": 9255880.0,
+      "ops_per_sec": 108.0394300703985,
       "stats": {
         "n": 5,
-        "mean": 11970100.0,
-        "median": 12148900.0,
-        "p95": 12155400.0,
-        "min": 11531100.0,
-        "max": 12156800.0,
-        "stddev": 275280.702193234,
-        "cv_pct": 2.2997360272114182
+        "mean": 9255880.0,
+        "median": 9243600.0,
+        "p95": 9373120.0,
+        "min": 9141400.0,
+        "max": 9377200.0,
+        "stddev": 108715.555464708,
+        "cv_pct": 1.1745566652193848
       },
       "meta": {
         "algorithm": "pbkdf2-hmac-sha256",
@@ -451,54 +457,54 @@
       "suite": "key_strength",
       "name": "rng_min_entropy",
       "unit": "bits/byte",
-      "value": 7.95117258663611,
+      "value": 7.918849478728132,
       "stats": {
         "n": 1,
-        "mean": 7.95117258663611,
-        "median": 7.95117258663611,
-        "p95": 7.95117258663611,
-        "min": 7.95117258663611,
-        "max": 7.95117258663611,
+        "mean": 7.918849478728132,
+        "median": 7.918849478728132,
+        "p95": 7.918849478728132,
+        "min": 7.918849478728132,
+        "max": 7.918849478728132,
         "stddev": 0.0,
         "cv_pct": 0.0
       },
       "meta": {
-        "estimator": "NIST SP 800-90B most-common-value",
-        "sample_bytes": 1048576
+        "sample_bytes": 1048576,
+        "estimator": "NIST SP 800-90B most-common-value"
       }
     },
     {
       "suite": "key_strength",
       "name": "rng_shannon_entropy",
       "unit": "bits/byte",
-      "value": 7.999795201748347,
+      "value": 7.999800132152426,
       "stats": {
         "n": 1,
-        "mean": 7.999795201748347,
-        "median": 7.999795201748347,
-        "p95": 7.999795201748347,
-        "min": 7.999795201748347,
-        "max": 7.999795201748347,
+        "mean": 7.999800132152426,
+        "median": 7.999800132152426,
+        "p95": 7.999800132152426,
+        "min": 7.999800132152426,
+        "max": 7.999800132152426,
         "stddev": 0.0,
         "cv_pct": 0.0
       },
       "meta": {
-        "estimator": "byte-frequency Shannon",
-        "sample_bytes": 1048576
+        "sample_bytes": 1048576,
+        "estimator": "byte-frequency Shannon"
       }
     },
     {
       "suite": "key_strength",
       "name": "rng_chi_square",
       "unit": "chi2",
-      "value": 296.69189453125,
+      "value": 290.96484375,
       "stats": {
         "n": 1,
-        "mean": 296.69189453125,
-        "median": 296.69189453125,
-        "p95": 296.69189453125,
-        "min": 296.69189453125,
-        "max": 296.69189453125,
+        "mean": 290.96484375,
+        "median": 290.96484375,
+        "p95": 290.96484375,
+        "min": 290.96484375,
+        "max": 290.96484375,
         "stddev": 0.0,
         "cv_pct": 0.0
       },
@@ -511,17 +517,17 @@
       "suite": "key_strength",
       "name": "kdf_cost_per_derivation",
       "unit": "ns/op",
-      "value": 11715533.333333334,
-      "ops_per_sec": 85.35676281631794,
+      "value": 9513400.0,
+      "ops_per_sec": 105.11489057539892,
       "stats": {
         "n": 3,
-        "mean": 11715533.333333334,
-        "median": 11565500.0,
-        "p95": 12079580.0,
-        "min": 11444400.0,
-        "max": 12136700.0,
-        "stddev": 369732.77286891046,
-        "cv_pct": 3.155919259919114
+        "mean": 9513400.0,
+        "median": 9473200.0,
+        "p95": 9595780.0,
+        "min": 9457600.0,
+        "max": 9609400.0,
+        "stddev": 83503.53285939463,
+        "cv_pct": 0.8777464719174495
       },
       "meta": {
         "algorithm": "pbkdf2-hmac-sha256",
@@ -533,39 +539,39 @@
       "suite": "threshold",
       "name": "shamir_split_3of5",
       "unit": "ns/op",
-      "value": 7610.153333333333,
-      "ops_per_sec": 131403.3970406203,
+      "value": 6037.570000000001,
+      "ops_per_sec": 165629.54963669158,
       "stats": {
         "n": 15,
-        "mean": 7610.153333333333,
-        "median": 7581.1,
-        "p95": 8182.26,
-        "min": 7021.05,
-        "max": 8227.9,
-        "stddev": 398.3333669655294,
-        "cv_pct": 5.2342357573898575
+        "mean": 6037.570000000001,
+        "median": 5774.95,
+        "p95": 7178.564999999999,
+        "min": 5081.25,
+        "max": 7798.45,
+        "stddev": 753.9246947047922,
+        "cv_pct": 12.48722076439349
       },
       "meta": {
-        "seed_bytes": 32,
         "threshold": 3,
-        "total": 5
+        "total": 5,
+        "seed_bytes": 32
       }
     },
     {
       "suite": "threshold",
       "name": "shamir_reconstruct_3of5",
       "unit": "ns/op",
-      "value": 3498.526666666666,
-      "ops_per_sec": 285834.6084732812,
+      "value": 2631.0899999999997,
+      "ops_per_sec": 380070.6171206611,
       "stats": {
         "n": 15,
-        "mean": 3498.526666666666,
-        "median": 3504.3,
-        "p95": 3874.4399999999996,
-        "min": 3073.5,
-        "max": 3913.15,
-        "stddev": 264.19547137534,
-        "cv_pct": 7.551620912098427
+        "mean": 2631.0899999999997,
+        "median": 2562.3,
+        "p95": 2954.8749999999995,
+        "min": 2462.6,
+        "max": 3195.5,
+        "stddev": 186.56750712352274,
+        "cv_pct": 7.090882756710062
       },
       "meta": {
         "threshold": 3,
@@ -576,22 +582,22 @@
       "suite": "threshold",
       "name": "threshold_encrypt_1kib",
       "unit": "ns/op",
-      "value": 864086.0,
-      "ops_per_sec": 1157.2922139694429,
+      "value": 521547.4,
+      "ops_per_sec": 1917.3712686517083,
       "stats": {
         "n": 10,
-        "mean": 864086.0,
-        "median": 849922.0,
-        "p95": 985419.0999999997,
-        "min": 785346.0,
-        "max": 1071892.0,
-        "stddev": 78784.68216037373,
-        "cv_pct": 9.117689924425779
+        "mean": 521547.4,
+        "median": 522564.0,
+        "p95": 553472.3,
+        "min": 494558.0,
+        "max": 554690.0,
+        "stddev": 22174.00598398444,
+        "cv_pct": 4.251580198460282
       },
       "meta": {
-        "payload_bytes": 1024,
         "threshold": 3,
         "total": 5,
+        "payload_bytes": 1024,
         "wrap": "secp256k1-ecies"
       }
     },
@@ -599,17 +605,17 @@
       "suite": "threshold",
       "name": "threshold_share_unwrap",
       "unit": "ns/op",
-      "value": 82800.15,
-      "ops_per_sec": 12077.272806872936,
+      "value": 52946.45,
+      "ops_per_sec": 18887.007533082957,
       "stats": {
         "n": 10,
-        "mean": 82800.15,
-        "median": 83005.0,
-        "p95": 90849.275,
-        "min": 71163.0,
-        "max": 93153.5,
-        "stddev": 6275.506850048049,
-        "cv_pct": 7.579100822943014
+        "mean": 52946.45,
+        "median": 52804.25,
+        "p95": 54993.325,
+        "min": 51188.0,
+        "max": 55367.5,
+        "stddev": 1466.7598351089687,
+        "cv_pct": 2.770270405492661
       },
       "meta": {
         "wrap": "secp256k1-ecies"
@@ -619,39 +625,39 @@
       "suite": "threshold",
       "name": "threshold_decrypt_1kib",
       "unit": "ns/op",
-      "value": 5743.6,
-      "ops_per_sec": 174106.83195208578,
+      "value": 3844.4,
+      "ops_per_sec": 260118.61408802413,
       "stats": {
         "n": 10,
-        "mean": 5743.6,
-        "median": 5558.0,
-        "p95": 6899.499999999999,
-        "min": 4818.0,
-        "max": 7300.0,
-        "stddev": 728.6692894127852,
-        "cv_pct": 12.686630152043756
+        "mean": 3844.4,
+        "median": 3824.0,
+        "p95": 3934.9,
+        "min": 3812.0,
+        "max": 3970.0,
+        "stddev": 49.89589161444056,
+        "cv_pct": 1.2978850175434542
       },
       "meta": {
-        "payload_bytes": 1024,
+        "threshold": 3,
         "shares_used": 3,
-        "threshold": 3
+        "payload_bytes": 1024
       }
     },
     {
       "suite": "chain",
       "name": "transaction_hash",
       "unit": "ns/op",
-      "value": 748.9695,
-      "ops_per_sec": 1335167.8539646808,
+      "value": 489.48875,
+      "ops_per_sec": 2042947.8716313706,
       "stats": {
         "n": 20,
-        "mean": 748.9695,
-        "median": 760.4224999999999,
-        "p95": 834.519,
-        "min": 587.08,
-        "max": 837.445,
-        "stddev": 59.09926914010642,
-        "cv_pct": 7.890744434867697
+        "mean": 489.48875,
+        "median": 485.9625,
+        "p95": 522.58675,
+        "min": 471.335,
+        "max": 524.995,
+        "stddev": 14.798322884616642,
+        "cv_pct": 3.0232202240841373
       },
       "meta": {
         "variant": "Revoke"
@@ -661,59 +667,59 @@
       "suite": "chain",
       "name": "transaction_encode",
       "unit": "ns/op",
-      "value": 222.74625000000006,
-      "ops_per_sec": 4489413.402021357,
+      "value": 184.61375,
+      "ops_per_sec": 5416714.627160761,
       "stats": {
         "n": 20,
-        "mean": 222.74625000000006,
-        "median": 212.04000000000002,
-        "p95": 301.0012500000001,
-        "min": 183.06,
-        "max": 324.015,
-        "stddev": 38.486278548505545,
-        "cv_pct": 17.278081470958785
+        "mean": 184.61375,
+        "median": 181.3725,
+        "p95": 203.31675,
+        "min": 176.115,
+        "max": 208.67,
+        "stddev": 9.240309842577902,
+        "cv_pct": 5.005212148378927
       },
       "meta": {
-        "encoded_bytes": 200,
-        "encoding": "json"
+        "encoding": "json",
+        "encoded_bytes": 200
       }
     },
     {
       "suite": "chain",
       "name": "transaction_decode",
       "unit": "ns/op",
-      "value": 742.5432500000001,
-      "ops_per_sec": 1346722.9013259497,
+      "value": 568.316,
+      "ops_per_sec": 1759584.4565347447,
       "stats": {
         "n": 20,
-        "mean": 742.5432500000001,
-        "median": 730.3225,
-        "p95": 848.1675,
-        "min": 622.125,
-        "max": 856.29,
-        "stddev": 73.14814019427683,
-        "cv_pct": 9.85102755890338
+        "mean": 568.316,
+        "median": 558.7075,
+        "p95": 590.4680000000001,
+        "min": 548.215,
+        "max": 729.13,
+        "stddev": 38.7567423200552,
+        "cv_pct": 6.819576137229147
       },
       "meta": {
-        "encoded_bytes": 200,
-        "encoding": "json"
+        "encoding": "json",
+        "encoded_bytes": 200
       }
     },
     {
       "suite": "chain",
       "name": "block_hash_1000_tx",
       "unit": "ns/op",
-      "value": 1135.6333333333334,
-      "ops_per_sec": 880565.9103583902,
+      "value": 1313.1333333333334,
+      "ops_per_sec": 761537.2899426308,
       "stats": {
         "n": 15,
-        "mean": 1135.6333333333334,
-        "median": 1169.5,
-        "p95": 1446.3999999999999,
-        "min": 897.5,
-        "max": 1511.5,
-        "stddev": 212.9868764121619,
-        "cv_pct": 18.75489827222653
+        "mean": 1313.1333333333334,
+        "median": 1229.0,
+        "p95": 1737.4499999999998,
+        "min": 909.5,
+        "max": 1784.0,
+        "stddev": 258.28213163865894,
+        "cv_pct": 19.669147456871013
       },
       "meta": {
         "transactions": 1000
@@ -723,144 +729,144 @@
       "suite": "chain",
       "name": "block_encode_1000_tx",
       "unit": "ns/op",
-      "value": 394415.6,
-      "ops_per_sec": 2535.39667295107,
+      "value": 200782.0,
+      "ops_per_sec": 4980.526142781723,
       "stats": {
         "n": 10,
-        "mean": 394415.6,
-        "median": 408182.0,
-        "p95": 443161.0,
-        "min": 321150.0,
-        "max": 446212.0,
-        "stddev": 42705.5731444972,
-        "cv_pct": 10.827556806702676
+        "mean": 200782.0,
+        "median": 221958.0,
+        "p95": 280882.69999999995,
+        "min": 116294.0,
+        "max": 291356.0,
+        "stddev": 69806.6088498153,
+        "cv_pct": 34.76736403154431
       },
       "meta": {
-        "encoded_bytes": 203311,
-        "transactions": 1000
+        "transactions": 1000,
+        "encoded_bytes": 203311
       }
     },
     {
       "suite": "chain",
       "name": "block_decode_1000_tx",
       "unit": "ns/op",
-      "value": 3284002.5,
-      "ops_per_sec": 304.5064673367331,
+      "value": 1552764.5,
+      "ops_per_sec": 644.0126625769716,
       "stats": {
         "n": 10,
-        "mean": 3284002.5,
-        "median": 3080117.5,
-        "p95": 4207837.5,
-        "min": 2551100.0,
-        "max": 4454415.0,
-        "stddev": 582618.8638488287,
-        "cv_pct": 17.741121203434794
+        "mean": 1552764.5,
+        "median": 1556555.0,
+        "p95": 1656120.25,
+        "min": 1453535.0,
+        "max": 1705105.0,
+        "stddev": 71795.06317947248,
+        "cv_pct": 4.623692979809396
       },
       "meta": {
+        "transactions": 1000,
         "encoded_bytes": 203311,
-        "transaction_enum_size_bytes": 2920,
-        "transactions": 1000
+        "transaction_enum_size_bytes": 2920
       }
     },
     {
       "suite": "chain",
       "name": "block_to_value_1000_tx",
       "unit": "ns/op",
-      "value": 2646453.5,
-      "ops_per_sec": 377.86418692034454,
+      "value": 1003610.5,
+      "ops_per_sec": 996.4024888141365,
       "stats": {
         "n": 10,
-        "mean": 2646453.5,
-        "median": 2632677.5,
-        "p95": 3079136.2499999995,
-        "min": 2335220.0,
-        "max": 3263175.0,
-        "stddev": 270091.89093765436,
-        "cv_pct": 10.205805276293514
+        "mean": 1003610.5,
+        "median": 982805.0,
+        "p95": 1141842.75,
+        "min": 913670.0,
+        "max": 1186035.0,
+        "stddev": 82146.67855089727,
+        "cv_pct": 8.185115495592889
       },
       "meta": {
-        "note": "the identity DOM insert_block builds before it knows whether it is needed",
-        "transactions": 1000
+        "transactions": 1000,
+        "note": "the identity DOM insert_block builds before it knows whether it is needed"
       }
     },
     {
       "suite": "chain",
       "name": "block_decode_from_str_1000_tx",
       "unit": "ns/op",
-      "value": 4147872.0,
-      "ops_per_sec": 241.08747810925698,
+      "value": 1421260.0,
+      "ops_per_sec": 703.601030071908,
       "stats": {
         "n": 10,
-        "mean": 4147872.0,
-        "median": 4063215.0,
-        "p95": 4987973.499999999,
-        "min": 3475010.0,
-        "max": 5336440.0,
-        "stddev": 573709.198835864,
-        "cv_pct": 13.83141039154207
+        "mean": 1421260.0,
+        "median": 1401505.0,
+        "p95": 1522586.75,
+        "min": 1357420.0,
+        "max": 1561190.0,
+        "stddev": 64174.3286334618,
+        "cv_pct": 4.515312373067686
       },
       "meta": {
-        "note": "same decode as block_decode_1000_tx but without per-call UTF-8 validation",
-        "transactions": 1000
+        "transactions": 1000,
+        "note": "same decode as block_decode_1000_tx but without per-call UTF-8 validation"
       }
     },
     {
       "suite": "chain",
       "name": "transactions_decode_1000",
       "unit": "ns/op",
-      "value": 4323030.0,
-      "ops_per_sec": 231.31923673904646,
+      "value": 1820515.0,
+      "ops_per_sec": 549.2951170410571,
       "stats": {
         "n": 10,
-        "mean": 4323030.0,
-        "median": 4126767.5,
-        "p95": 5831918.999999998,
-        "min": 3144090.0,
-        "max": 6723270.0,
-        "stddev": 966179.6306243127,
-        "cv_pct": 22.349593470882983
+        "mean": 1820515.0,
+        "median": 1816110.0,
+        "p95": 2267460.5,
+        "min": 1471550.0,
+        "max": 2275475.0,
+        "stddev": 343536.3084239504,
+        "cv_pct": 18.87028167435865
       },
       "meta": {
-        "encoded_bytes": 202891,
-        "transactions": 1000
+        "transactions": 1000,
+        "encoded_bytes": 202891
       }
     },
     {
       "suite": "chain",
       "name": "transactions_decode_boxed_1000",
       "unit": "ns/op",
-      "value": 2193431.5,
-      "ops_per_sec": 455.9066467313887,
+      "value": 1090239.0,
+      "ops_per_sec": 917.230075240383,
       "stats": {
         "n": 10,
-        "mean": 2193431.5,
-        "median": 2166680.0,
-        "p95": 2694971.9999999995,
-        "min": 1820770.0,
-        "max": 2945685.0,
-        "stddev": 330149.21244500275,
-        "cv_pct": 15.051722036681007
+        "mean": 1090239.0,
+        "median": 1097317.5,
+        "p95": 1211697.75,
+        "min": 957570.0,
+        "max": 1218405.0,
+        "stddev": 90758.97077791631,
+        "cv_pct": 8.324685759536791
       },
       "meta": {
-        "note": "same JSON with boxed elements: isolates Vec growth over a large enum",
-        "transactions": 1000
+        "transactions": 1000,
+        "note": "same JSON with boxed elements: isolates Vec growth over a large enum"
       }
     },
     {
       "suite": "chain",
       "name": "header_decode",
       "unit": "ns/op",
-      "value": 899.6306666666666,
-      "ops_per_sec": 1111567.2653814973,
+      "value": 547.7786666666666,
+      "ops_per_sec": 1825554.8469698227,
       "stats": {
         "n": 15,
-        "mean": 899.6306666666666,
-        "median": 898.18,
-        "p95": 1133.954,
-        "min": 636.48,
-        "max": 1173.14,
-        "stddev": 159.29654787160183,
-        "cv_pct": 17.706882810234926
+        "mean": 547.7786666666666,
+        "median": 542.3,
+        "p95": 574.4,
+        "min": 536.94,
+        "max": 617.38,
+        "stddev": 20.04959203954986,
+        "cv_pct": 3.660162992756782
       },
       "meta": {
         "encoded_bytes": 372
@@ -870,59 +876,59 @@
       "suite": "chain",
       "name": "json_dom_parse_1000_tx",
       "unit": "ns/op",
-      "value": 1532670.5,
-      "ops_per_sec": 652.4559584072375,
+      "value": 1104589.5,
+      "ops_per_sec": 905.3136934580674,
       "stats": {
         "n": 10,
-        "mean": 1532670.5,
-        "median": 1462552.5,
-        "p95": 2070425.7499999995,
-        "min": 1242005.0,
-        "max": 2292395.0,
-        "stddev": 314743.11601729714,
-        "cv_pct": 20.535602141314595
+        "mean": 1104589.5,
+        "median": 1102082.5,
+        "p95": 1233873.5,
+        "min": 999555.0,
+        "max": 1263245.0,
+        "stddev": 84428.04232171783,
+        "cv_pct": 7.643386282570841
       },
       "meta": {
-        "note": "parses into Value: no enum dispatch, no struct mapping",
-        "transactions": 1000
+        "transactions": 1000,
+        "note": "parses into Value: no enum dispatch, no struct mapping"
       }
     },
     {
       "suite": "chain",
       "name": "publisher_signature_verify",
       "unit": "ns/op",
-      "value": 50669.64,
-      "ops_per_sec": 19735.683932232398,
+      "value": 35976.70666666667,
+      "ops_per_sec": 27795.76266569517,
       "stats": {
         "n": 15,
-        "mean": 50669.64,
-        "median": 49376.6,
-        "p95": 58016.380000000005,
-        "min": 45397.4,
-        "max": 59552.6,
-        "stddev": 4720.481670459367,
-        "cv_pct": 9.316193425608247
+        "mean": 35976.70666666667,
+        "median": 35805.6,
+        "p95": 38101.020000000004,
+        "min": 34575.0,
+        "max": 38993.8,
+        "stddev": 1280.3397336347143,
+        "cv_pct": 3.558801936756989
       },
       "meta": {
-        "note": "paid once per publish transaction on import; compare with transaction_decode",
-        "scheme": "ed25519"
+        "scheme": "ed25519",
+        "note": "paid once per publish transaction on import; compare with transaction_decode"
       }
     },
     {
       "suite": "chain",
       "name": "transaction_hash_publish",
       "unit": "ns/op",
-      "value": 3292.733333333333,
-      "ops_per_sec": 303699.0544836104,
+      "value": 2074.8,
+      "ops_per_sec": 481974.16618469247,
       "stats": {
         "n": 15,
-        "mean": 3292.733333333333,
-        "median": 2624.5,
-        "p95": 6886.999999999996,
-        "min": 1992.5,
-        "max": 9711.5,
-        "stddev": 1988.1025220282877,
-        "cv_pct": 60.378485615647215
+        "mean": 2074.8,
+        "median": 2003.0,
+        "p95": 2557.749999999999,
+        "min": 1839.0,
+        "max": 3025.0,
+        "stddev": 295.4443868383451,
+        "cv_pct": 14.23965620003591
       },
       "meta": {
         "note": "insert_block hashes the whole transaction to key the finalized-work delete"
@@ -932,17 +938,17 @@
       "suite": "chain",
       "name": "record_encode",
       "unit": "ns/op",
-      "value": 2578.4666666666667,
-      "ops_per_sec": 387827.39095586527,
+      "value": 1222.1333333333334,
+      "ops_per_sec": 818241.3266419375,
       "stats": {
         "n": 15,
-        "mean": 2578.4666666666667,
-        "median": 2462.5,
-        "p95": 3937.7,
-        "min": 1205.5,
-        "max": 4119.0,
-        "stddev": 779.9507646243418,
-        "cv_pct": 30.248627011829065
+        "mean": 1222.1333333333334,
+        "median": 1122.5,
+        "p95": 1605.75,
+        "min": 1111.5,
+        "max": 1684.5,
+        "stddev": 199.42251150569257,
+        "cv_pct": 16.317574037668496
       },
       "meta": {
         "note": "insert_block serialises the record again after setting block_hash"
@@ -952,17 +958,17 @@
       "suite": "chain",
       "name": "record_clone",
       "unit": "ns/op",
-      "value": 446.85333333333335,
-      "ops_per_sec": 2237870.740586024,
+      "value": 290.43999999999994,
+      "ops_per_sec": 3443051.9212229727,
       "stats": {
         "n": 15,
-        "mean": 446.85333333333335,
-        "median": 461.9,
-        "p95": 561.5299999999996,
-        "min": 281.1,
-        "max": 754.8,
-        "stddev": 111.572166694711,
-        "cv_pct": 24.96840873098802
+        "mean": 290.43999999999994,
+        "median": 269.6,
+        "p95": 410.49,
+        "min": 268.2,
+        "max": 428.9,
+        "stddev": 51.309269560744504,
+        "cv_pct": 17.666047913766874
       },
       "meta": {
         "note": "clone before rewriting block_hash"
@@ -972,17 +978,17 @@
       "suite": "chain",
       "name": "merkle_root_1000_tx",
       "unit": "ns/op",
-      "value": 1156386.8,
-      "ops_per_sec": 864.7625517690101,
+      "value": 883183.4666666667,
+      "ops_per_sec": 1132.2675726417583,
       "stats": {
         "n": 15,
-        "mean": 1156386.8,
-        "median": 1148748.0,
-        "p95": 1266472.4,
-        "min": 1024698.0,
-        "max": 1310788.0,
-        "stddev": 70640.88836522777,
-        "cv_pct": 6.108759488194415
+        "mean": 883183.4666666667,
+        "median": 885266.0,
+        "p95": 904828.8,
+        "min": 852268.0,
+        "max": 910972.0,
+        "stddev": 16309.29131273979,
+        "cv_pct": 1.8466481686183196
       },
       "meta": {
         "leaves": 1000
@@ -992,17 +998,17 @@
       "suite": "chain",
       "name": "merkle_tree_build_10k",
       "unit": "ns/op",
-      "value": 7170393.333333334,
-      "ops_per_sec": 139.46236329201838,
+      "value": 4889550.000000001,
+      "ops_per_sec": 204.51779816138495,
       "stats": {
         "n": 10,
-        "mean": 7170393.333333334,
-        "median": 7222416.666666666,
-        "p95": 7996175.0,
-        "min": 6077033.333333333,
-        "max": 8015300.0,
-        "stddev": 771085.5944865599,
-        "cv_pct": 10.753741930752657
+        "mean": 4889550.000000001,
+        "median": 4865516.666666667,
+        "p95": 5506095.0,
+        "min": 4358900.0,
+        "max": 5655300.0,
+        "stddev": 428502.7580331022,
+        "cv_pct": 8.763644057901077
       },
       "meta": {
         "leaves": 10000
@@ -1012,17 +1018,17 @@
       "suite": "chain",
       "name": "merkle_proof_generate_10k",
       "unit": "ns/op",
-      "value": 8211270.000000002,
-      "ops_per_sec": 121.78384098927447,
+      "value": 4829520.000000001,
+      "ops_per_sec": 207.05991485696296,
       "stats": {
         "n": 10,
-        "mean": 8211270.000000002,
-        "median": 7773850.0,
-        "p95": 10873006.666666662,
-        "min": 6126966.666666667,
-        "max": 12455566.666666666,
-        "stddev": 1673629.240875523,
-        "cv_pct": 20.382099734578485
+        "mean": 4829520.000000001,
+        "median": 4811566.666666667,
+        "p95": 5250443.333333333,
+        "min": 4445300.0,
+        "max": 5357933.333333333,
+        "stddev": 329933.771206762,
+        "cv_pct": 6.831605857450884
       },
       "meta": {
         "leaves": 10000,
@@ -1033,38 +1039,38 @@
       "suite": "chain",
       "name": "merkle_proof_verify_10k",
       "unit": "ns/op",
-      "value": 4701.2119999999995,
-      "ops_per_sec": 212711.10513629252,
+      "value": 4141.274666666667,
+      "ops_per_sec": 241471.54692468274,
       "stats": {
         "n": 15,
-        "mean": 4701.2119999999995,
-        "median": 4593.0,
-        "p95": 5102.022,
-        "min": 4113.9,
-        "max": 5135.16,
-        "stddev": 337.00134622876516,
-        "cv_pct": 7.168392878873899
+        "mean": 4141.274666666667,
+        "median": 4172.96,
+        "p95": 4289.91,
+        "min": 3998.98,
+        "max": 4316.72,
+        "stddev": 107.79097483202432,
+        "cv_pct": 2.602845343720846
       },
       "meta": {
-        "audit_path_len": 14,
-        "leaves": 10000
+        "leaves": 10000,
+        "audit_path_len": 14
       }
     },
     {
       "suite": "chain",
       "name": "header_chain_link_10k",
       "unit": "ns/op",
-      "value": 14900180.0,
-      "ops_per_sec": 67.11328319523656,
+      "value": 13102740.0,
+      "ops_per_sec": 76.3199147659192,
       "stats": {
         "n": 5,
-        "mean": 14900180.0,
-        "median": 15032200.0,
-        "p95": 15642220.0,
-        "min": 14034700.0,
-        "max": 15692100.0,
-        "stddev": 715738.6233814688,
-        "cv_pct": 4.803556892476928
+        "mean": 13102740.0,
+        "median": 13079800.0,
+        "p95": 13318480.0,
+        "min": 12834500.0,
+        "max": 13320400.0,
+        "stddev": 212864.27130920775,
+        "cv_pct": 1.6245783043028235
       },
       "meta": {
         "blocks": 10000
@@ -1074,114 +1080,114 @@
       "suite": "consensus",
       "name": "pbft_round_n4",
       "unit": "ns/op",
-      "value": 453219.0,
-      "ops_per_sec": 2206.4388297931023,
+      "value": 404096.0,
+      "ops_per_sec": 2474.659486854609,
       "stats": {
         "n": 10,
-        "mean": 453219.0,
-        "median": 441695.0,
-        "p95": 509177.4999999999,
-        "min": 424610.0,
-        "max": 536200.0,
-        "stddev": 34287.15209650531,
-        "cv_pct": 7.565250374875129
+        "mean": 404096.0,
+        "median": 400677.5,
+        "p95": 423857.25,
+        "min": 391440.0,
+        "max": 429435.0,
+        "stddev": 12673.56540204847,
+        "cv_pct": 3.136275885445159
       },
       "meta": {
-        "note": "all validators run in-process",
+        "validators": 4,
         "quorum": 3,
-        "scheme": "ed25519",
         "signatures_per_round": 8,
-        "validators": 4
+        "scheme": "ed25519",
+        "note": "all validators run in-process"
       }
     },
     {
       "suite": "consensus",
       "name": "pbft_round_n7",
       "unit": "ns/op",
-      "value": 762502.5,
-      "ops_per_sec": 1311.4711099307872,
+      "value": 681395.5,
+      "ops_per_sec": 1467.5764662373026,
       "stats": {
         "n": 10,
-        "mean": 762502.5,
-        "median": 752572.5,
-        "p95": 811285.0,
-        "min": 728650.0,
-        "max": 839005.0,
-        "stddev": 32116.458159676047,
-        "cv_pct": 4.211980702971603
+        "mean": 681395.5,
+        "median": 681817.5,
+        "p95": 698150.75,
+        "min": 655865.0,
+        "max": 698765.0,
+        "stddev": 15405.912907062664,
+        "cv_pct": 2.2609355223306675
       },
       "meta": {
-        "note": "all validators run in-process",
+        "validators": 7,
         "quorum": 5,
-        "scheme": "ed25519",
         "signatures_per_round": 14,
-        "validators": 7
+        "scheme": "ed25519",
+        "note": "all validators run in-process"
       }
     },
     {
       "suite": "consensus",
       "name": "pbft_round_n10",
       "unit": "ns/op",
-      "value": 1215944.0,
-      "ops_per_sec": 822.4062950267446,
+      "value": 1131849.5,
+      "ops_per_sec": 883.5096892298843,
       "stats": {
         "n": 10,
-        "mean": 1215944.0,
-        "median": 1217067.5,
-        "p95": 1429244.0,
-        "min": 1018515.0,
-        "max": 1448270.0,
-        "stddev": 151532.77032451503,
-        "cv_pct": 12.462150421772304
+        "mean": 1131849.5,
+        "median": 1130400.0,
+        "p95": 1305570.25,
+        "min": 979980.0,
+        "max": 1340875.0,
+        "stddev": 126515.46013234905,
+        "cv_pct": 11.177763486430752
       },
       "meta": {
-        "note": "all validators run in-process",
+        "validators": 10,
         "quorum": 7,
-        "scheme": "ed25519",
         "signatures_per_round": 20,
-        "validators": 10
+        "scheme": "ed25519",
+        "note": "all validators run in-process"
       }
     },
     {
       "suite": "consensus",
       "name": "pbft_round_n4_hybrid",
       "unit": "ns/op",
-      "value": 7294041.666666667,
-      "ops_per_sec": 137.09820229982233,
+      "value": 7464954.166666666,
+      "ops_per_sec": 133.9592953517799,
       "stats": {
         "n": 8,
-        "mean": 7294041.666666667,
-        "median": 7361516.666666666,
-        "p95": 8280391.666666666,
-        "min": 6130433.333333333,
-        "max": 8430600.0,
-        "stddev": 837352.7795266176,
-        "cv_pct": 11.479956076385875
+        "mean": 7464954.166666666,
+        "median": 7506000.0,
+        "p95": 8921036.666666666,
+        "min": 6260266.666666667,
+        "max": 9129566.666666666,
+        "stddev": 1043984.3684497674,
+        "cv_pct": 13.985141035580382
       },
       "meta": {
-        "activation_height": 0,
-        "note": "all validators run in-process",
+        "validators": 4,
         "quorum": 3,
-        "scheme": "hybrid-ed25519-mldsa44-v1",
         "signatures_per_round": 8,
-        "validators": 4
+        "scheme": "hybrid-ed25519-mldsa44-v1",
+        "activation_height": 0,
+        "note": "all validators run in-process"
       }
     },
     {
       "suite": "consensus",
       "name": "pbft_verify_phase_signature",
       "unit": "ns/op",
-      "value": 41496.10666666666,
-      "ops_per_sec": 24098.646362968033,
+      "value": 39776.0,
+      "ops_per_sec": 25140.788415124698,
       "stats": {
         "n": 15,
-        "mean": 41496.10666666666,
-        "median": 40482.8,
-        "p95": 48214.369999999995,
-        "min": 39161.9,
-        "max": 49816.6,
-        "stddev": 3073.5701961508316,
-        "cv_pct": 7.406888122879717
+        "mean": 39776.0,
+        "median": 38391.7,
+        "p95": 44350.909999999996,
+        "min": 36842.9,
+        "max": 48143.3,
+        "stddev": 3087.3700793948988,
+        "cv_pct": 7.76189179252539
       },
       "meta": {
         "phase": "prepare",
@@ -1193,17 +1199,17 @@
       "suite": "consensus",
       "name": "pbft_verify_phase_signature_hybrid",
       "unit": "ns/op",
-      "value": 237841.15,
-      "ops_per_sec": 4204.486902287515,
+      "value": 212857.4,
+      "ops_per_sec": 4697.980901768038,
       "stats": {
         "n": 10,
-        "mean": 237841.15,
-        "median": 233002.5,
-        "p95": 254633.47499999998,
-        "min": 228455.5,
-        "max": 259090.5,
-        "stddev": 10306.275569471683,
-        "cv_pct": 4.333260064320949
+        "mean": 212857.4,
+        "median": 211688.75,
+        "p95": 221675.625,
+        "min": 207177.0,
+        "max": 227637.0,
+        "stddev": 5693.23232150829,
+        "cv_pct": 2.674669671577446
       },
       "meta": {
         "phase": "prepare",
@@ -1215,181 +1221,417 @@
       "suite": "consensus",
       "name": "validator_set_hash_100",
       "unit": "ns/op",
-      "value": 8337.086666666666,
-      "ops_per_sec": 119945.97633225996,
+      "value": 7038.9800000000005,
+      "ops_per_sec": 142066.03797709325,
       "stats": {
         "n": 15,
-        "mean": 8337.086666666666,
-        "median": 8062.05,
-        "p95": 9698.285,
-        "min": 7395.15,
-        "max": 9839.65,
-        "stddev": 717.6013565708895,
-        "cv_pct": 8.607339533124955
+        "mean": 7038.9800000000005,
+        "median": 6937.15,
+        "p95": 7387.064999999999,
+        "min": 6841.1,
+        "max": 7722.4,
+        "stddev": 235.20796178215195,
+        "cv_pct": 3.3415063231057895
       },
       "meta": {
         "validators": 100
       }
     },
     {
+      "suite": "import",
+      "name": "block_validate_1000_tx",
+      "unit": "ns/op",
+      "value": 3343113.333333333,
+      "ops_per_sec": 299.1223749518912,
+      "stats": {
+        "n": 5,
+        "mean": 3343113.333333333,
+        "median": 3384500.0,
+        "p95": 3524920.0,
+        "min": 3088500.0,
+        "max": 3539633.3333333335,
+        "stddev": 181360.68513079433,
+        "cv_pct": 5.424903885922534
+      },
+      "meta": {
+        "transactions": 1000,
+        "note": "legacy Publish records under the default (pre-activation) config: body and transition checks only"
+      }
+    },
+    {
+      "suite": "import",
+      "name": "block_store_1000_tx",
+      "unit": "ns/op",
+      "value": 31741662.5,
+      "ops_per_sec": 31.504335981141505,
+      "stats": {
+        "n": 4,
+        "mean": 31741662.5,
+        "median": 31284262.5,
+        "p95": 33960657.5,
+        "min": 29998500.0,
+        "max": 34399625.0,
+        "stddev": 1879111.9833691835,
+        "cv_pct": 5.920017527025195
+      },
+      "meta": {
+        "transactions": 1000,
+        "note": "allocation probe: one insert_block call, counters reset after the block was built"
+      }
+    },
+    {
+      "suite": "import",
+      "name": "alloc_bytes_per_tx",
+      "unit": "B/tx",
+      "value": 26161.804,
+      "stats": {
+        "n": 1,
+        "mean": 26161.804,
+        "median": 26161.804,
+        "p95": 26161.804,
+        "min": 26161.804,
+        "max": 26161.804,
+        "stddev": 0.0,
+        "cv_pct": 0.0
+      },
+      "meta": {
+        "allocations": 78430,
+        "bytes": 26161804,
+        "transactions": 1000
+      }
+    },
+    {
+      "suite": "import",
+      "name": "alloc_count_per_tx",
+      "unit": "allocs/tx",
+      "value": 78.43,
+      "stats": {
+        "n": 1,
+        "mean": 78.43,
+        "median": 78.43,
+        "p95": 78.43,
+        "min": 78.43,
+        "max": 78.43,
+        "stddev": 0.0,
+        "cv_pct": 0.0
+      },
+      "meta": {
+        "allocations": 78430,
+        "transactions": 1000
+      }
+    },
+    {
+      "suite": "import",
+      "name": "insert_probe_ms",
+      "unit": "ms/op",
+      "value": 30.0752,
+      "stats": {
+        "n": 1,
+        "mean": 30.0752,
+        "median": 30.0752,
+        "p95": 30.0752,
+        "min": 30.0752,
+        "max": 30.0752,
+        "stddev": 0.0,
+        "cv_pct": 0.0
+      },
+      "meta": {
+        "note": "single wall-time sample of the allocation probe insert, not a distribution"
+      }
+    },
+    {
+      "suite": "import",
+      "name": "rss_peak_mib",
+      "unit": "MiB",
+      "value": 87.5859375,
+      "stats": {
+        "n": 1,
+        "mean": 87.5859375,
+        "median": 87.5859375,
+        "p95": 87.5859375,
+        "min": 87.5859375,
+        "max": 87.5859375,
+        "stddev": 0.0,
+        "cv_pct": 0.0
+      },
+      "meta": {
+        "note": "process peak working set after the import suite"
+      }
+    },
+    {
+      "suite": "import",
+      "name": "block_store_100_tx",
+      "unit": "ns/op",
+      "value": 3486556.25,
+      "ops_per_sec": 286.81596632780554,
+      "stats": {
+        "n": 8,
+        "mean": 3486556.25,
+        "median": 3451760.0,
+        "p95": 3861886.4999999995,
+        "min": 3146540.0,
+        "max": 3983060.0,
+        "stddev": 249763.16878981292,
+        "cv_pct": 7.1636064609545
+      },
+      "meta": {
+        "transactions": 100,
+        "note": "insert_block re-validates the block, does per-transaction index work, then writes with sync=true (fsync)"
+      }
+    },
+    {
+      "suite": "import",
+      "name": "block_validate_1000_tx_authorized",
+      "unit": "ns/op",
+      "value": 42983766.666666664,
+      "ops_per_sec": 23.26459678964074,
+      "stats": {
+        "n": 3,
+        "mean": 42983766.666666664,
+        "median": 41117700.0,
+        "p95": 47723700.0,
+        "min": 39375900.0,
+        "max": 48457700.0,
+        "stddev": 4819899.004474402,
+        "cv_pct": 11.21330069058878
+      },
+      "meta": {
+        "transactions": 1000,
+        "note": "PublishAuthorizedV1: Ed25519 verify + EVM personal-sign recovery + record binding; pre-activation skips only the authority certificate"
+      }
+    },
+    {
+      "suite": "import",
+      "name": "evm_recover_k256",
+      "unit": "ns/op",
+      "value": 193546.2,
+      "ops_per_sec": 5166.725050659738,
+      "stats": {
+        "n": 5,
+        "mean": 193546.2,
+        "median": 183052.33333333334,
+        "p95": 216514.46666666667,
+        "min": 180971.66666666666,
+        "max": 220296.33333333334,
+        "stddev": 17161.415141078684,
+        "cv_pct": 8.866831351418258
+      }
+    },
+    {
+      "suite": "import",
+      "name": "evm_recover_libsecp256k1",
+      "unit": "ns/op",
+      "value": 52669.666666666664,
+      "ops_per_sec": 18986.260276313376,
+      "stats": {
+        "n": 5,
+        "mean": 52669.666666666664,
+        "median": 53119.666666666664,
+        "p95": 53568.73333333334,
+        "min": 50691.666666666664,
+        "max": 53670.0,
+        "stddev": 1157.6722574008402,
+        "cv_pct": 2.1979866793679603
+      }
+    },
+    {
+      "suite": "import",
+      "name": "authorized_sig_verify_1000_serial",
+      "unit": "ns/op",
+      "value": 238854833.33333334,
+      "ops_per_sec": 4.186643351715023,
+      "stats": {
+        "n": 3,
+        "mean": 238854833.33333334,
+        "median": 237457900.0,
+        "p95": 245050930.0,
+        "min": 233212000.0,
+        "max": 245894600.0,
+        "stddev": 6455668.264659618,
+        "cv_pct": 2.7027580621114855
+      }
+    },
+    {
+      "suite": "import",
+      "name": "authorized_sig_verify_1000_parallel",
+      "unit": "ns/op",
+      "value": 41221400.0,
+      "ops_per_sec": 24.259243984920452,
+      "stats": {
+        "n": 3,
+        "mean": 41221400.0,
+        "median": 41789900.0,
+        "p95": 44623190.0,
+        "min": 36936300.0,
+        "max": 44938000.0,
+        "stddev": 4031029.0137879187,
+        "cv_pct": 9.77897163557744
+      },
+      "meta": {
+        "transactions": 1000,
+        "workers": 16,
+        "note": "Ed25519 keyset verification plus EVM recovery, with and without OS threads; excludes binding and state checks"
+      }
+    },
+    {
       "suite": "pipeline",
       "name": "block_pipeline_1000_tx",
       "unit": "ns/op",
-      "value": 2701714.0,
-      "ops_per_sec": 370.135402933101,
+      "value": 3263324.0,
+      "ops_per_sec": 306.4360143215936,
       "stats": {
         "n": 10,
-        "mean": 2701714.0,
-        "median": 2713420.0,
-        "p95": 2925261.0,
-        "min": 2423500.0,
-        "max": 2948940.0,
-        "stddev": 167903.67980879196,
-        "cv_pct": 6.214709617997759
+        "mean": 3263324.0,
+        "median": 3264120.0,
+        "p95": 3558917.0,
+        "min": 2834400.0,
+        "max": 3621800.0,
+        "stddev": 242918.2722737103,
+        "cv_pct": 7.443890716144345
       },
       "meta": {
+        "transactions": 1000,
+        "validators": 4,
+        "scope": "block assembly + merkle root + block hash + full pbft round, in-process",
         "excluded": [
           "networking",
           "disk persistence",
           "mempool admission"
-        ],
-        "scope": "block assembly + merkle root + block hash + full pbft round, in-process",
-        "transactions": 1000,
-        "validators": 4
+        ]
       }
     },
     {
       "suite": "pipeline",
       "name": "block_pipeline_tps",
       "unit": "tx/s",
-      "value": 370135.402933101,
+      "value": 306436.01432159357,
       "stats": {
         "n": 1,
-        "mean": 370135.402933101,
-        "median": 370135.402933101,
-        "p95": 370135.402933101,
-        "min": 370135.402933101,
-        "max": 370135.402933101,
+        "mean": 306436.01432159357,
+        "median": 306436.01432159357,
+        "p95": 306436.01432159357,
+        "min": 306436.01432159357,
+        "max": 306436.01432159357,
         "stddev": 0.0,
         "cv_pct": 0.0
       },
       "meta": {
-        "derived_from": "block_pipeline_1000_tx",
-        "note": "throughput, not latency: 1000 / mean block time",
         "transactions_per_block": 1000,
-        "validators": 4
+        "validators": 4,
+        "derived_from": "block_pipeline_1000_tx",
+        "note": "throughput, not latency: 1000 / mean block time"
       }
     },
     {
       "suite": "network",
       "name": "tcp_echo_rtt",
       "unit": "ns/op",
-      "value": 35277.853333333325,
-      "ops_per_sec": 28346.395982521997,
+      "value": 31696.359999999997,
+      "ops_per_sec": 31549.364027919928,
       "stats": {
         "n": 15,
-        "mean": 35277.853333333325,
-        "median": 33892.8,
-        "p95": 52033.389999999985,
-        "min": 23533.6,
-        "max": 63901.4,
-        "stddev": 9936.447658125446,
-        "cv_pct": 28.166247997682724
+        "mean": 31696.359999999997,
+        "median": 31810.5,
+        "p95": 34504.56,
+        "min": 29088.1,
+        "max": 35773.1,
+        "stddev": 1878.735382720439,
+        "cv_pct": 5.92729065015806
       },
       "meta": {
-        "nodelay": true,
+        "transport": "tcp-loopback",
         "payload_bytes": 64,
-        "transport": "tcp-loopback"
+        "nodelay": true
       }
     },
     {
       "suite": "network",
       "name": "tcp_connect",
       "unit": "ns/op",
-      "value": 301390.0,
-      "ops_per_sec": 3317.9601181193802,
+      "value": 165849.5,
+      "ops_per_sec": 6029.562947129777,
       "stats": {
         "n": 10,
-        "mean": 301390.0,
-        "median": 287970.0,
-        "p95": 376123.75,
-        "min": 254720.0,
-        "max": 389455.0,
-        "stddev": 45134.11219170411,
-        "cv_pct": 14.975318421879994
+        "mean": 165849.5,
+        "median": 159720.0,
+        "p95": 204267.75,
+        "min": 131255.0,
+        "max": 207735.0,
+        "stddev": 25376.21069361355,
+        "cv_pct": 15.300745973677069
       },
       "meta": {
-        "note": "connect + close",
-        "transport": "tcp-loopback"
+        "transport": "tcp-loopback",
+        "note": "connect + close"
       }
     },
     {
       "suite": "network",
       "name": "tcp_bulk_roundtrip",
       "unit": "MiB/s",
-      "value": 450.1135673590792,
+      "value": 1040.6525362426398,
       "stats": {
         "n": 10,
-        "mean": 450.1135673590792,
-        "median": 501.81513767299555,
-        "p95": 922.0377954727035,
-        "min": 39.37826445812358,
-        "max": 937.7344336084021,
-        "stddev": 368.90498943774986,
-        "cv_pct": 81.95820259367011
+        "mean": 1040.6525362426398,
+        "median": 970.4301656906018,
+        "p95": 1469.2636882556285,
+        "min": 671.1049071190808,
+        "max": 1496.1101137043686,
+        "stddev": 307.6147143436217,
+        "cv_pct": 29.559790960995446
       },
       "meta": {
-        "note": "MiB/s counts one direction; the wire carries 2x",
+        "transport": "tcp-loopback",
         "payload_bytes": 65536,
-        "transport": "tcp-loopback"
+        "note": "MiB/s counts one direction; the wire carries 2x"
       }
     },
     {
       "suite": "network",
       "name": "tcp_echo_rtt_concurrent_1c",
       "unit": "ns/op",
-      "value": 56021.875,
-      "ops_per_sec": 17850.170134434095,
+      "value": 24421.875,
+      "ops_per_sec": 40946.896992962254,
       "stats": {
         "n": 64,
-        "mean": 56021.875,
-        "median": 49100.0,
-        "p95": 85869.99999999996,
-        "min": 27100.0,
-        "max": 351500.0,
-        "stddev": 41947.93624433424,
-        "cv_pct": 74.87777987497604
+        "mean": 24421.875,
+        "median": 20700.0,
+        "p95": 35619.999999999985,
+        "min": 18400.0,
+        "max": 119600.0,
+        "stddev": 13667.276046228433,
+        "cv_pct": 55.9632544439296
       },
       "meta": {
-        "aggregate_requests_per_sec": 12901.6651211547,
+        "transport": "tcp-loopback",
         "concurrency": 1,
-        "note": "per-request RTT distribution; aggregate is derived from wall clock, not gated",
         "requests": 64,
-        "transport": "tcp-loopback"
+        "aggregate_requests_per_sec": 33631.108775617446,
+        "note": "per-request RTT distribution; aggregate is derived from wall clock, not gated"
       }
     },
     {
       "suite": "network",
       "name": "tcp_echo_rtt_concurrent_8c",
       "unit": "ns/op",
-      "value": 64886.328125,
-      "ops_per_sec": 15411.567103528407,
+      "value": 38240.8203125,
+      "ops_per_sec": 26150.066652025354,
       "stats": {
         "n": 512,
-        "mean": 64886.328125,
-        "median": 44200.0,
-        "p95": 71215.0,
-        "min": 23100.0,
-        "max": 2643700.0,
-        "stddev": 175879.2217251141,
-        "cv_pct": 271.0574427732947
+        "mean": 38240.8203125,
+        "median": 32700.0,
+        "p95": 51990.0,
+        "min": 24000.0,
+        "max": 377500.0,
+        "stddev": 33328.03386346755,
+        "cv_pct": 87.15303069106345
       },
       "meta": {
-        "aggregate_requests_per_sec": 75388.35308841935,
+        "transport": "tcp-loopback",
         "concurrency": 8,
-        "note": "per-request RTT distribution; aggregate is derived from wall clock, not gated",
         "requests": 512,
-        "transport": "tcp-loopback"
+        "aggregate_requests_per_sec": 160996.16376328532,
+        "note": "per-request RTT distribution; aggregate is derived from wall clock, not gated"
       }
     }
   ],
@@ -1422,19 +1664,19 @@
       "suite": "crypto",
       "name": "pbkdf2_meets_100ms_floor",
       "passed": true,
-      "detail": "100000 iterations in the quick profile (12 ms); floor enforced by --profile full"
+      "detail": "100000 iterations in the quick profile (9 ms); floor enforced by --profile full"
     },
     {
       "suite": "key_strength",
       "name": "rng_min_entropy_above_7_9",
       "passed": true,
-      "detail": "7.9512 bits/byte over 1048576 bytes"
+      "detail": "7.9188 bits/byte over 1048576 bytes"
     },
     {
       "suite": "key_strength",
       "name": "rng_byte_distribution_uniform",
       "passed": true,
-      "detail": "chi-square 296.7 (df 255, accepted 196..310)"
+      "detail": "chi-square 291.0 (df 255, accepted 196..310)"
     },
     {
       "suite": "key_strength",
@@ -1495,6 +1737,30 @@
       "name": "pbft_rejects_pq_downgrade",
       "passed": true,
       "detail": "hybrid verification must not accept a stripped ML-DSA-44 component"
+    },
+    {
+      "suite": "import",
+      "name": "parallel_error_attribution",
+      "passed": true,
+      "detail": "invalid CR-07 transaction at block index 50: publisher multisig threshold or controller signature is missing"
+    },
+    {
+      "suite": "import",
+      "name": "evm_recoverers_agree",
+      "passed": true,
+      "detail": "both recoverers return the address the block was signed with"
+    },
+    {
+      "suite": "import",
+      "name": "authorized_signatures_all_valid",
+      "passed": true,
+      "detail": "1000/1000 signatures verify serially and in parallel"
+    },
+    {
+      "suite": "import",
+      "name": "stored_block_reads_back",
+      "passed": true,
+      "detail": "block at height 111 must be retrievable after insert"
     },
     {
       "suite": "network",
@@ -1585,31 +1851,31 @@
     {
       "name": "offline_guess_rate_single_core",
       "unit": "guesses/s",
-      "value": 85.35676281631794,
-      "assumption": "measured PBKDF2-HMAC-SHA256 (100000 iterations, 11.7 ms/derivation) on one core"
+      "value": 105.11489057539892,
+      "assumption": "measured PBKDF2-HMAC-SHA256 (100000 iterations, 9.5 ms/derivation) on one core"
     },
     {
       "name": "offline_guess_rate_farm",
       "unit": "guesses/s",
-      "value": 85356.76281631793,
+      "value": 105114.89057539892,
       "assumption": "1000x the measured single-core rate"
     },
     {
       "name": "exhaust_8_char_lowercase",
       "unit": "years",
-      "value": 0.07752555441295537,
+      "value": 0.06295331064901381,
       "assumption": "26^8 = 2.09e11 candidates at the modelled farm rate"
     },
     {
       "name": "exhaust_12_char_alnum",
       "unit": "years",
-      "value": 1197728464.683563,
+      "value": 972595071.1523112,
       "assumption": "62^12 = 3.23e21 candidates at the modelled farm rate"
     },
     {
       "name": "brute_force_128_bit_key",
       "unit": "years",
-      "value": 1.2632739537885702e+26,
+      "value": 1.0258201731011407e+26,
       "assumption": "2^128 candidates at the modelled farm rate"
     }
   ]
