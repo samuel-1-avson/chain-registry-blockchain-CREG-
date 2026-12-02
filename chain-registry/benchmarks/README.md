@@ -327,12 +327,13 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
   publish block costs ~2 ms to decode and ~36 ms to verify, so decode is ~5% of
   import. About half of decode is JSON parsing itself (parse-into-`Value` floor:
   0.89–1.17 ms). Parsing from `&str` instead of `&[u8]` is 10–22% faster.
-- **Whether boxing `Transaction` elements speeds up array decode is not
-  established.** Quick measured `Vec<Transaction>` and `Vec<Box<Transaction>>`
-  identical (1.82 vs 1.82 ms); full measured boxed 44% faster (1.70 vs
-  0.95 ms). CVs on those rows are 13–17%, so allocator state dominates and any
-  boxing gain must be re-measured on the target hardware before it is claimed.
-  The metric stays in the suite as the probe.
+- **Boxing `Transaction` elements makes array decode ~1.7× faster, but it is not
+  worth the type change.** Repeated measurement (n=10, CV 6.7% plain / 9.9%
+  boxed) gives **3.30 ms for `Vec<Transaction>` vs 1.99 ms for
+  `Vec<Box<Transaction>>`** — a 40% saving, consistent with reallocations having
+  to memcpy 2,920-byte enum values. At 1,000 transactions that is ~1.3 ms, or 2%
+  of an authorized block's 51 ms validation, and it would touch every consumer of
+  `Block`. The probe stays in the suite; the change does not.
 - **`Transaction` is 2,920 bytes** as measured by
   `transaction_enum_size_bytes` — the record-bearing variants are inlined, so a
   1,000-tx block's transaction vector alone is ~2.9 MB. This is a memory
@@ -351,9 +352,13 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
 - **Where the ~35 µs per transaction goes** (measured by the `chain` suite, not
   assumed): validation 7.6 µs, `transaction_hash` over the whole record 3.2 µs,
   a second record `to_vec` 2.1 µs, a record clone 0.4 µs — **~13 µs owned by
-  code worth optimising**. The other ~22 µs is inside RocksDB's per-key write
-  path (batch puts, publisher-index point reads, WAL), so the next lever is
-  **batch shape or sync policy**, not micro-optimisation of the loop.
+  code worth optimising**. The rest is inside RocksDB's per-key write path, and
+  the 100-tx probe shows what that is *not*: with one `WriteBatch` and
+  `sync=true`, the fixed per-block cost is **0.6–1.8 ms — 1–3% of a 1,000-tx
+  insert** — while the marginal cost is **50–60 µs/tx**. Splitting the batch would
+  add commits; dropping `sync` would buy ~1–2 ms and lose per-block durability.
+  The next lever is **fewer keys and fewer read-modify-writes per transaction**,
+  not batch shape or sync policy.
 - **A lazy identity check removed ~15% of insert time.** `insert_block` built a
   `serde_json` DOM of the whole block on every insert to compare block identity,
   even when no block existed at that height. Making both comparisons lazy moved
@@ -392,8 +397,8 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
   order, so the first error and its message stay serial. Measured twice:
   **53.7 / 49.3 ms** validation, from 171 ms — **3.3×** for that step alone and
   **7.2×** against the original k256 path, better than the 5.9× projected.
-  The store (~55 ms) is now the ceiling, so batch shape and sync policy are the
-  next lever.
+  The store (~55 ms) is now the ceiling, and it is per-transaction key work, not
+  the barrier: the fsync and batch commit are only 1–3% of it.
 - **A 1,000-transaction insert allocates ~28 MB — ~84 allocations per transaction.**
   Measured with a counting global allocator reset immediately before a single
   `insert_block`: **28,258 B/tx and 84.4 allocations/tx**, with a process peak of

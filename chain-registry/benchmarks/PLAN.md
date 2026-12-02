@@ -38,9 +38,14 @@ already found, without two tracks editing the same files.
 
 | Task | Deliverable | Acceptance | Effort |
 | --- | --- | --- | --- |
-| B1 | Allocator + RSS metrics | `alloc_bytes_per_tx`, `allocs_per_block`, `rss_peak_mb` in JSON; check that values are non-zero | 1 d |
-| B2 | Store batching matrix | Batch size × `sync` policy table; fixed vs marginal cost per configuration | 1 d |
-| B3 | Decode growth verification | Boxed vs preallocated vs plain `Vec` decode; verdict on whether growth copying dominates | 1 d |
+| B1 ✅ | Allocator + RSS metrics | `alloc_bytes_per_tx`, `alloc_count_per_tx`, `rss_peak_mib` in JSON — **28,258 B/tx, 84.4 allocs/tx, 86.6 MiB peak** | done |
+| B2 ✅ | Store batching matrix | Answered without code: fixed cost 0.6–1.8 ms (1–3%), marginal 50–60 µs/tx — **batch/sync is not the lever** | done |
+| B3 ✅ | Decode growth verification | Boxed vec 1.99 ms vs plain 3.30 ms — growth memcpy is real but only ~1.3 ms; **no type change** | done |
+
+**B2's successor:** the store is 55 ms of per-transaction key work. The next
+experiment is counting keys and read-modify-writes per transaction (publisher
+index, stats, nonces), then removing a redundant one. That is a store-code
+change, not a harness change, and needs its own before/after.
 
 ## Track C — System crypto path (the real bottleneck)
 
