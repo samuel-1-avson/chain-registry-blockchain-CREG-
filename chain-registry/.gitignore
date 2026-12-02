@@ -22,6 +22,9 @@
 !testnet/SOAK_TEST.md
 !testnet/bootstrap/README.md
 !testnet/spec-server/README.md
+# Benchmark rubric and baseline renders travel with the committed JSON.
+!benchmarks/README.md
+!benchmarks/baselines/*.md
 !testnet/sepolia-nethermind/README.md
 !k8s/README.md
 !scripts/gates/README.md

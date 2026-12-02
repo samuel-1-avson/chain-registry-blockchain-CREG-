@@ -46,7 +46,103 @@ pub fn run(ctx: &mut Ctx) {
     let address = serve_echo();
     eprintln!("[creg-bench]   echo server on {}", address);
     loopback(ctx, profile, &address);
+    concurrent(ctx, profile, &address);
     http(ctx, profile);
+}
+
+/// Requests each client thread issues per measured pass.
+const CONCURRENT_REQUESTS: usize = 64;
+
+/// RTT under concurrency.
+///
+/// The single-connection rows above are a floor; what an operator sees is the
+/// tail when several connections share the same host. Each client owns one
+/// connection and every request's latency is recorded, so p95 is real rather
+/// than a batch mean.
+fn concurrent(ctx: &mut Ctx, profile: Profile, address: &str) {
+    let clients: &[usize] = match profile {
+        Profile::Quick => &[1, 8],
+        Profile::Full => &[1, 2, 4, 8, 16],
+    };
+
+    for &threads in clients {
+        // Warm the listener and one server thread per connection before timing.
+        let (_, warm) = run_concurrent(address, threads, 8);
+        if !warm {
+            ctx.check(
+                "network",
+                &format!("tcp_concurrent_echo_integrity_{}c", threads),
+                false,
+                format!("echo payload mismatch while warming {} clients", threads),
+            );
+            continue;
+        }
+
+        let started = std::time::Instant::now();
+        let (samples, integrity) = run_concurrent(address, threads, CONCURRENT_REQUESTS);
+        let wall = started.elapsed();
+
+        ctx.record_distribution(
+            "network",
+            &format!("tcp_echo_rtt_concurrent_{}c", threads),
+            "ns/op",
+            samples,
+        );
+        let total = threads * CONCURRENT_REQUESTS;
+        ctx.annotate(json!({
+            "transport": "tcp-loopback",
+            "concurrency": threads,
+            "requests": total,
+            "aggregate_requests_per_sec": total as f64 / wall.as_secs_f64(),
+            "note": "per-request RTT distribution; aggregate is derived from wall clock, not gated"
+        }));
+
+        ctx.check(
+            "network",
+            &format!("tcp_concurrent_echo_integrity_{}c", threads),
+            integrity,
+            format!(
+                "every echoed payload must match with {} concurrent clients",
+                threads
+            ),
+        );
+    }
+}
+
+/// Run `threads` clients, each issuing `per_thread` echo round trips, and return
+/// every per-request latency in nanoseconds plus whether all payloads matched.
+fn run_concurrent(address: &str, threads: usize, per_thread: usize) -> (Vec<f64>, bool) {
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let address = address.to_string();
+        handles.push(std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(&address).expect("connect concurrent client");
+            stream
+                .set_nodelay(true)
+                .expect("disable Nagle for latency measurement");
+            let request = vec![0x5Au8; PAYLOAD];
+            let mut response = vec![0u8; PAYLOAD];
+            let mut samples = Vec::with_capacity(per_thread);
+            let mut matched = true;
+            for _ in 0..per_thread {
+                let start = std::time::Instant::now();
+                stream.write_all(&request).expect("write");
+                stream.read_exact(&mut response).expect("read");
+                samples.push(start.elapsed().as_nanos() as f64);
+                matched &= response == request;
+            }
+            (samples, matched)
+        }));
+    }
+
+    let mut samples = Vec::with_capacity(threads * per_thread);
+    let mut integrity = true;
+    for handle in handles {
+        let (thread_samples, matched) = handle.join().expect("client thread panicked");
+        samples.extend(thread_samples);
+        integrity &= matched;
+    }
+    (samples, integrity)
 }
 
 fn loopback(ctx: &mut Ctx, profile: Profile, address: &str) {

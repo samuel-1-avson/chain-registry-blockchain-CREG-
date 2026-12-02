@@ -7,6 +7,8 @@
 pub mod chain;
 pub mod consensus;
 pub mod crypto;
+#[cfg(feature = "import-suite")]
+pub mod import;
 pub mod key_strength;
 pub mod network;
 pub mod pipeline;
@@ -16,65 +18,66 @@ pub mod threshold;
 use crate::Ctx;
 
 /// Every suite name, in run order (cheap/stable first).
-pub const ALL: &[&str] = &[
-    "system",
-    "crypto",
-    "key_strength",
-    "threshold",
-    "chain",
-    "consensus",
-    "pipeline",
-    "network",
-];
+///
+/// `import` is opt-in: it links the node crate, which builds RocksDB from
+/// source and therefore needs a C++ toolchain plus LLVM for bindgen on Windows.
+/// Enable it with `--features import-suite` on a machine that has both.
+pub fn all_suites() -> Vec<&'static str> {
+    let mut suites = vec![
+        "system",
+        "crypto",
+        "key_strength",
+        "threshold",
+        "chain",
+        "consensus",
+    ];
+    #[cfg(feature = "import-suite")]
+    suites.push("import");
+    suites.extend(["pipeline", "network"]);
+    suites
+}
 
 /// One-line description per suite, for `creg-bench list` and docs.
 pub fn describe() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (
-            "system",
-            "disk write/read throughput, available parallelism",
-        ),
-        (
-            "crypto",
-            "sha256, ed25519, hybrid ML-DSA, AES-256-GCM, ECDH, PBKDF2",
-        ),
-        (
-            "key_strength",
-            "RNG entropy quality, KDF work factor, reference parameters",
-        ),
-        (
-            "threshold",
-            "Shamir split/reconstruct, 3-of-5 package encrypt/decrypt",
-        ),
-        (
-            "chain",
-            "tx hash/encode, block hash/encode, Merkle tree and proofs",
-        ),
-        (
-            "consensus",
-            "full PBFT rounds at 4/7/10/50/100 validators, signature verification",
-        ),
-        (
-            "pipeline",
-            "1,000-tx block assembly + Merkle + hash + PBFT round, derived TPS",
-        ),
-        (
-            "network",
-            "loopback TCP RTT/connect/bulk, optional HTTP latency",
-        ),
-    ]
+    all_suites()
+        .into_iter()
+        .map(|name| (name, describe_one(name)))
+        .collect()
+}
+
+fn describe_one(name: &'static str) -> &'static str {
+    match name {
+        "system" => "disk write/read throughput, available parallelism",
+        "crypto" => "sha256, ed25519, hybrid ML-DSA, AES-256-GCM, ECDH, PBKDF2",
+        "key_strength" => "RNG entropy quality, KDF work factor, reference parameters",
+        "threshold" => "Shamir split/reconstruct, 3-of-5 package encrypt/decrypt",
+        "chain" => "tx hash/encode, block hash/encode, Merkle tree and proofs",
+        "consensus" => "full PBFT rounds at 4/7/10/50/100 validators, signature verification",
+        "import" => "1,000-tx block validation and storage against a live ChainStore",
+        "pipeline" => "1,000-tx block assembly + Merkle + hash + PBFT round, derived TPS",
+        "network" => "loopback TCP RTT/connect/bulk, optional HTTP latency",
+        _ => "no description",
+    }
 }
 
 pub fn run_selected(ctx: &mut Ctx, names: &[String]) -> anyhow::Result<()> {
+    let available = all_suites();
     let selected: Vec<String> = if names.is_empty() {
-        ALL.iter().map(|s| s.to_string()).collect()
+        available.iter().map(|s| s.to_string()).collect()
     } else {
         for name in names {
+            #[cfg(not(feature = "import-suite"))]
+            if name == "import" {
+                anyhow::bail!(
+                    "suite 'import' needs --features import-suite: it links the node crate, \
+                     which builds RocksDB from source and needs LLVM (LIBCLANG_PATH) on Windows"
+                );
+            }
             anyhow::ensure!(
-                ALL.contains(&name.as_str()),
+                available.contains(&name.as_str()),
                 "unknown suite '{}' (available: {})",
                 name,
-                ALL.join(", ")
+                available.join(", ")
             );
         }
         names.to_vec()
@@ -91,6 +94,13 @@ pub fn run_selected(ctx: &mut Ctx, names: &[String]) -> anyhow::Result<()> {
             "consensus" => consensus::run(ctx),
             "pipeline" => pipeline::run(ctx),
             "network" => network::run(ctx),
+            #[cfg(feature = "import-suite")]
+            "import" => import::run(ctx),
+            #[cfg(not(feature = "import-suite"))]
+            "import" => anyhow::bail!(
+                "suite 'import' needs --features import-suite: it links the node crate, which \
+                 builds RocksDB from source and needs LLVM (LIBCLANG_PATH) on Windows"
+            ),
             other => anyhow::bail!("suite '{}' is listed but not dispatched", other),
         }
     }

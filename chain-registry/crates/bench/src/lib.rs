@@ -296,6 +296,33 @@ impl Ctx {
         summary
     }
 
+    /// Record a distribution the caller already measured.
+    ///
+    /// A concurrency benchmark has no single closure to time: N client threads
+    /// each produce their own per-request latency, and the number that matters
+    /// is the tail (p95), not one batch mean. The caller collects raw
+    /// per-operation values in nanoseconds and hands them over here.
+    pub fn record_distribution(
+        &mut self,
+        suite: &str,
+        name: &str,
+        unit: &str,
+        per_op_ns: Vec<f64>,
+    ) -> stats::Stats {
+        let summary = stats::summarize(&per_op_ns);
+        let ops_per_sec = (summary.mean > 0.0).then(|| 1e9 / summary.mean);
+        self.metrics.push(Metric {
+            suite: suite.to_string(),
+            name: name.to_string(),
+            unit: unit.to_string(),
+            value: summary.mean,
+            ops_per_sec,
+            stats: summary.clone(),
+            meta: serde_json::Value::Null,
+        });
+        summary
+    }
+
     /// Time a closure that reports how many bytes it moved per call. The
     /// recorded value is MiB/s, which is the only sensible unit for I/O and
     /// bulk AEAD.

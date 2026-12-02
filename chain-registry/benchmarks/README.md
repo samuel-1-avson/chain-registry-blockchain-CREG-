@@ -1,0 +1,247 @@
+# Benchmarks
+
+`creg-bench` is the measurement harness for this repository. It exists because a
+single hard-coded "6,223 TPS" line in a stress test is not a benchmark: it has no
+baseline, no variance, no host fingerprint and no way to tell a regression from
+noise.
+
+## What it measures
+
+| Suite | Covers |
+| --- | --- |
+| `system` | Disk write (with fsync) / read throughput, available parallelism |
+| `crypto` | SHA-256 (1 KiB, 1 MiB, bulk), Ed25519 keygen/sign/verify (+ reject path), hybrid Ed25519+ML-DSA-44 keygen/sign/verify, AES-256-GCM seal/open (1 KiB, 1 MiB), X25519 and secp256k1 ECDH, PBKDF2-HMAC-SHA256 |
+| `key_strength` | OS RNG entropy (Shannon, SP 800-90B MCV min-entropy, chi-square), KDF work factor, modelled offline-cracking times, reference security parameters |
+| `threshold` | Shamir 3-of-5 split/reconstruct, 3-of-5 package encrypt, share unwrap, package decrypt |
+| `chain` | Transaction hash/encode/decode, block hash/encode/decode at 1,000 txs, Merkle root at 1,000 leaves, 10k-leaf tree build, inclusion proof generate/verify, 10k header chain link |
+| `consensus` | Full PBFT round (PRE-PREPARE → PREPARE → COMMIT) under **Ed25519** at 4/7/10 validators (plus 50/100 in `full`), the same round under **hybrid Ed25519+ML-DSA-44** at 4/7 (plus 50/100 in `full`), phase-signature verification for both schemes, and 100-validator set hashing |
+| `pipeline` | End-to-end: assemble a 1,000-tx block, Merkle root, block hash, full 4-validator PBFT round — with derived `tx/s` |
+| `network` | Loopback TCP round-trip, connect, 64 KiB bulk transfer, RTT under 1/8 concurrent clients (1/2/4/8/16 in `full`), optional HTTP latency against a running node. Concurrent rows report a per-request latency distribution; their CV is real tail jitter, not measurement noise, so `compare` will call them `unstable` — read the median and p95, not the delta |
+
+Every suite also records **correctness checks** (tampered ciphertext rejected,
+forged signature rejected, proofs verify, threshold round-trip matches, ...).
+A fast implementation that accepts a forgery is not a good result.
+
+## Running
+
+```bash
+# From chain-registry/
+cargo run --release -p creg-bench -- run --profile quick
+cargo run --release -p creg-bench -- run --profile full --node-url http://127.0.0.1:8080
+cargo run --release -p creg-bench -- run --suite crypto --suite key_strength
+cargo run --release -p creg-bench -- list
+```
+
+Results land in `benchmarks/results/<timestamp>-<profile>.json` plus a
+`latest.json` pointer, and the markdown report is printed to stdout (or written
+with `--markdown`).
+
+**Always use `--release`.** The harness refuses to record numbers from a debug
+build unless you pass `--allow-debug`, which is only useful for checking that a
+suite runs.
+
+Every run begins with a **stabilization phase**: all cores are held busy for 5 s
+(`quick`) or 15 s (`full`) before the first measurement. A laptop starting from
+an idle power state runs every CPU-bound primitive 20–35% slower, which is enough
+to make two identical runs look like a code change. `--no-stabilize` disables it;
+numbers recorded that way are not comparable.
+
+Profiles:
+
+| Profile | Sample counts | PBKDF2 rounds | Use |
+| --- | --- | --- | --- |
+| `quick` | lower | 100,000 | Every commit / local loop |
+| `full` | higher | 600,000 (OWASP floor) | Before a release, on a quiet machine |
+
+## Comparing against a baseline
+
+```bash
+cargo run --release -p creg-bench -- compare \
+  --baseline benchmarks/baselines/reference-quick.json \
+  --current  benchmarks/results/latest.json \
+  --threshold-pct 10 \
+  --fail-on-regression
+```
+
+Verdicts are computed per metric with a percentage threshold, and the direction
+is taken from the unit: for `ns/op` lower is better, for `MiB/s` higher is
+better. `--fail-on-regression` makes CI fail when any metric regresses beyond the
+threshold (exit code 1).
+
+Two rules keep the gate from crying wolf:
+
+- A metric whose own run-to-run noise (the larger CV of the two runs) exceeds
+  the threshold is reported as **unstable**, not improved or regressed. The
+  harness will not call a change it cannot distinguish from variance.
+- Single-sample scalars — entropy over one buffer, core count, the `tx/s` value
+  derived from a block time — are never gated. They have no noise estimate, so
+  a CV of zero would make every delta look like signal.
+
+Only `REGRESSED` rows fail the gate; `unstable` rows are visible but do not.
+
+Set the threshold above the run-to-run noise of the metric you care about — the
+`CV` column in the report tells you what that noise is. A 10% gate on a metric
+whose CV is 25% will flap.
+
+## Recording a baseline
+
+```bash
+# On a quiet machine, with nothing else running:
+cargo run --release -p creg-bench -- run --profile quick \
+  --out benchmarks/baselines/reference-quick.json \
+  --markdown benchmarks/baselines/reference-quick.md
+```
+
+Commit the baseline JSON. It carries the host fingerprint (CPU model, core
+count, RAM, rustc version, build profile) and the git commit, so a comparison
+across different machines is visibly non-comparable rather than silently wrong.
+
+**Record the second run, not the first.** The first run after a build pays
+cold-cache and thermal warm-up costs — in the reference run for this repo the
+first pass reported 360 MiB/s disk writes and the immediately following pass
+reported 1,069 MiB/s on the same machine. Run once, discard it, then record.
+
+Baselines are machine-specific. A baseline from a laptop must not be the gate for
+a CI runner. Either pin jobs to one machine class, or record one baseline per
+class (`reference-quick-<class>.json`).
+
+## The JSON format
+
+`schema/run-v1.schema.json` is the authoritative shape. Summary:
+
+- `schema_version` — bumped when the shape breaks; `report::compare` is the
+  reason it exists.
+- `run` — id, profile, timings, argv, host fingerprint, git state.
+- `metrics` — `{suite, name, unit, value, ops_per_sec?, stats{n, mean, median,
+  p95, min, max, stddev, cv_pct}, meta}`. `value` and every statistic share
+  `unit`.
+- `checks` — `{suite, name, passed, detail}`.
+- `key_strength` — reference security parameters with sources.
+- `models` — numbers derived from measurements (cracking times), each with the
+  assumption it rests on.
+
+Metrics are keyed by `suite.name`. Renaming a metric makes it show up as
+`new`/`removed` in `compare` instead of a false delta, so rename deliberately.
+
+## What this harness does not do
+
+Being explicit about the boundary matters more than the numbers:
+
+- **No end-to-end multi-process cluster benchmarking** (yet). PBFT rounds run
+  in-process on one host, so `consensus` numbers are protocol cost, not network
+  wall-clock. Cluster-level rehearsal timings belong in the integration tests
+  under `crates/node/tests/`.
+- **No sustained-load soak**. These are short, high-resolution measurements of
+  primitives and protocol steps. For admission-pool behaviour under thousands of
+  concurrent transactions see `crates/node/tests/high_throughput_stress_test.rs`.
+- **No side-channel analysis.** The `*_verify_reject` metric and the
+  valid-vs-invalid comparison catch gross asymmetry, not a real timing attack.
+- **No load on shared CI runners.** Numbers from a shared VM are indicative only;
+  use dedicated hardware for anything you intend to gate on.
+
+## Suites requiring extra toolchains
+
+`import` (1,000-tx block validation and storage against a live `ChainStore`) is
+behind the `import-suite` cargo feature and is **not** part of the default
+build:
+
+```bash
+cargo build --release -p creg-bench --features import-suite
+```
+
+It links the node crate, which builds RocksDB from source: on Windows that
+means a C++ toolchain plus LLVM (`LIBCLANG_PATH`) for bindgen, and a release
+RocksDB compile that takes tens of minutes. Without the feature the suite is not
+listed and `--suite import` explains why. Enable it in CI (Linux runners have
+libclang) or after installing LLVM locally.
+
+## Findings recorded by this harness
+
+Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
+`creg-bench run --profile full --suite consensus`:
+
+- **Hybrid PQ activation costs ~18× per PBFT round.** 4 validators: 394 µs
+  (Ed25519) → 7.4 ms (Ed25519+ML-DSA-44). 50 validators: 5.9 ms → 84 ms.
+  100 validators: 10.8 ms → 172 ms. Per-validator cost goes from ~0.1 ms to
+  ~1.7 ms; ML-DSA-44 signing (~1.1 ms) dominates.
+- **What that means against a block budget**: at 100 validators a hybrid round
+  is 8.6% of a 2 s block, 17% of a 1 s block, 4.3% of a 4 s block. At 4
+  validators it is 0.4% of a 2 s block. That is the trade the activation height
+  buys.
+- **Block decode is 7–10× slower than encode** (1.8–2.2 ms vs 170–290 µs for
+  1,000 transactions, JSON) **but it is not the import bottleneck.** Decode is
+  ~2 µs/tx; verifying one publisher signature is 36 µs — 18× more. A 1,000-tx
+  publish block costs ~2 ms to decode and ~36 ms to verify, so decode is ~5% of
+  import. About half of decode is JSON parsing itself (parse-into-`Value` floor:
+  0.89–1.17 ms). Parsing from `&str` instead of `&[u8]` is 10–22% faster.
+- **Whether boxing `Transaction` elements speeds up array decode is not
+  established.** Quick measured `Vec<Transaction>` and `Vec<Box<Transaction>>`
+  identical (1.82 vs 1.82 ms); full measured boxed 44% faster (1.70 vs
+  0.95 ms). CVs on those rows are 13–17%, so allocator state dominates and any
+  boxing gain must be re-measured on the target hardware before it is claimed.
+  The metric stays in the suite as the probe.
+- **`Transaction` is 2,920 bytes** as measured by
+  `transaction_enum_size_bytes` — the record-bearing variants are inlined, so a
+  1,000-tx block's transaction vector alone is ~2.9 MB. This is a memory
+  finding, not a throughput one: boxing `Publish`/`PublishAuthorizedV1`
+  payloads would shrink it without changing the JSON wire format, and the
+  benchmark now records the size so such a change can be verified.
+- **Phase-signature verification** is 37 µs Ed25519 vs 216 µs hybrid (5.8×), so
+  the round cost is signing-bound, not verification-bound.
+
+## Why a bespoke harness
+
+Criterion is the better tool for a statistical microbenchmark of one function,
+and its HTML reports are nicer than this. It is a poor fit for what is needed
+here: it adds a large dependency graph to a workspace that already fights disk
+usage, it has no notion of a *run* with host and git provenance, and it has no
+baseline-vs-current gate you can fail a release on.
+
+`hyperfine` measures whole commands, which is right for CLI start-up latency —
+something this harness deliberately does not measure — but it cannot separate
+signing from verification inside a PBFT round.
+
+Prometheus + Grafana (the node's `/metrics` endpoint and
+`observability/latency-slo.json`) is the right tool for a *live* cluster: SLOs,
+error rates, queue depth over time. `creg-bench` is the right tool for a
+*repeatable* measurement of the same code on the same machine.
+
+Use each for what it is good at. This harness covers the gap between them.
+
+## Reading a result
+
+- **CV** is the run-to-run noise of that metric. A 10% regression gate on a
+  metric with 20% CV will flap; either raise the threshold or raise the sample
+  count (`--profile full`).
+- **p95 vs mean** tells you whether a number is stable or dragged by outliers.
+  A metric where p95 is 3x the mean is not a metric you should gate on.
+- **`ns/op` is per operation**, so the numbers are comparable across iterations
+  within a profile only. Never compare a `quick` baseline to a `full` run: the
+  KDF round count differs, and those metrics are named accordingly
+  (`pbkdf2_sha256_100k` vs `pbkdf2_sha256_600k`).
+
+### Between-run drift
+
+Two back-to-back runs of the same binary on this laptop shifted **every**
+CPU-bound metric in the same direction by 20–35% — SHA-256, X25519, secp256k1,
+PBKDF2, Shamir — while each run's internal CV stayed under 10%. That is CPU
+clock/power-state drift, not measurement noise and not a code change, and adding
+samples does not remove it.
+
+What follows from that:
+
+- On laptop hardware, gate at 20–30%, not 10%.
+- For a release gate, record and compare on one machine with a fixed power
+  plan, and name the baseline for that machine class.
+- A delta is only evidence when the same run's CV is clearly below it **and**
+  the movement is not shared by every unrelated primitive.
+
+## Layout
+
+```
+benchmarks/
+  README.md                     this file
+  schema/run-v1.schema.json     JSON schema for a recorded run
+  baselines/                    committed reference runs
+  results/                      local runs (git-ignored)
+```

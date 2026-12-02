@@ -1,0 +1,101 @@
+name: Benchmark
+
+# Records a creg-bench run and keeps it as an artifact.
+#
+# Deliberately NOT a required check and NOT gated on regressions by default:
+# GitHub-hosted runners are shared VMs with noisy neighbours, so a 10-20% delta
+# there is usually the runner, not the code. Gate regressions on dedicated
+# hardware where a committed baseline for that machine class exists.
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Benchmark profile"
+        type: choice
+        options: [quick, full]
+        default: quick
+      fail_on_regression:
+        description: "Fail the job when a metric regresses past the threshold"
+        type: boolean
+        default: false
+  schedule:
+    # Weekly, Monday 04:00 UTC — enough to spot a slow drift without burning minutes.
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  RUST_BACKTRACE: 1
+
+defaults:
+  run:
+    working-directory: chain-registry
+
+jobs:
+  bench:
+    name: creg-bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PROFILE: ${{ github.event.inputs.profile || 'quick' }}
+      FAIL_ON_REGRESSION: ${{ github.event.inputs.fail_on_regression || 'false' }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: chain-registry
+
+      - name: Build harness
+        run: cargo build --release -p creg-bench
+
+      - name: Run benchmarks
+        run: |
+          ./target/release/creg-bench run \
+            --profile "$PROFILE" \
+            --label "ci-${GITHUB_RUN_ID}" \
+            --markdown benchmarks/results/ci.md
+
+      - name: Correctness checks must pass
+        run: |
+          # A benchmark run whose checks failed measured something that is
+          # behaving incorrectly; the timings do not matter then.
+          python3 - <<'PY'
+          import json, pathlib, sys
+          run = json.loads(pathlib.Path("benchmarks/results/latest.json").read_text())
+          failed = [c for c in run["checks"] if not c["passed"]]
+          for c in failed:
+              print(f"FAILED CHECK {c['suite']}.{c['name']}: {c['detail']}")
+          sys.exit(1 if failed else 0)
+          PY
+
+      - name: Compare against the committed baseline, if one exists
+        run: |
+          baseline="benchmarks/baselines/reference-${PROFILE}.json"
+          if [ ! -f "$baseline" ]; then
+            echo "No baseline at $baseline; recording this run only."
+            exit 0
+          fi
+          args=(compare --baseline "$baseline" --current benchmarks/results/latest.json --threshold-pct 20)
+          if [ "$FAIL_ON_REGRESSION" = "true" ]; then
+            args+=(--fail-on-regression)
+          fi
+          ./target/release/creg-bench "${args[@]}"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: creg-bench-${{ env.PROFILE }}-${{ github.run_id }}
+          path: |
+            chain-registry/benchmarks/results/*.json
+            chain-registry/benchmarks/results/*.md
+          if-no-files-found: warn
+          retention-days: 90

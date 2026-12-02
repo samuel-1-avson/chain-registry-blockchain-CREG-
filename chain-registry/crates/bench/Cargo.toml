@@ -9,9 +9,17 @@ description = "CREG benchmark harness: measures crypto, consensus, chain, networ
 name = "creg-bench"
 path = "src/main.rs"
 
+[features]
+default = []
+# Block-import suite. Links the node crate, which builds RocksDB from source:
+# needs a C++ toolchain and LLVM (LIBCLANG_PATH) on Windows. Off by default so
+# the harness builds anywhere.
+import-suite = ["dep:node"]
+
 [dependencies]
 common               = { path = "../common" }
 consensus            = { path = "../consensus" }
+node                 = { package = "chain-registry-node", path = "../node", optional = true }
 threshold-encryption = { path = "../threshold-encryption" }
 
 serde        = { workspace = true }

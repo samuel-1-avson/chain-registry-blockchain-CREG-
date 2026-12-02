@@ -2579,6 +2579,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "chain-registry-node",
  "chrono",
  "clap",
  "common",
