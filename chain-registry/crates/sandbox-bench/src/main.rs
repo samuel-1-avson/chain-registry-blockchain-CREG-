@@ -8,8 +8,9 @@
 //! config/rootfs.
 //!
 //! `--baseline` reports every failure but exits 0 (baseline mode). Without it,
-//! the process exits 1 when a gate that is measurable today fails. S2 stays
-//! `not_evaluated` until the graph carries `ExecutionCoverageV1` (P2-03).
+//! the process exits 1 when a gate that is measurable today fails. S2 is read
+//! from the graph's `ExecutionCoverageV1` (P2-03); the gate remains unenforced
+//! in the release profile until its corpus baseline is validated.
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
@@ -159,6 +160,11 @@ struct CaseReport {
     findings: Vec<FindingReport>,
     repeats: Vec<RepeatReport>,
     coverage: String,
+    coverage_supported: bool,
+    coverage_install_phase_present: bool,
+    coverage_import_phase_present: bool,
+    coverage_install_reached: bool,
+    coverage_import_reached: bool,
     status: String,
     error: Option<String>,
 }
@@ -192,6 +198,11 @@ impl CaseReport {
             findings: vec![],
             repeats: vec![],
             coverage: "not_reported_by_graph".into(),
+            coverage_supported: false,
+            coverage_install_phase_present: false,
+            coverage_import_phase_present: false,
+            coverage_install_reached: false,
+            coverage_import_reached: false,
             status: "error".into(),
             error: None,
         }
@@ -539,7 +550,7 @@ async fn main() -> Result<()> {
         gates.s6.status
     );
 
-    let failed = [&gates.s3, &gates.s4, &gates.s5, &gates.s6]
+    let failed = [&gates.s2, &gates.s3, &gates.s4, &gates.s5, &gates.s6]
         .iter()
         .any(|gate| gate.status == "fail");
     if failed && !args.baseline {
@@ -769,12 +780,38 @@ async fn run_spec(
                 description: finding.description.clone(),
             })
             .collect();
-        report.phase_observed = match report.engine.as_str() {
-            "nsjail" => "install (single Tier 2 phase)".into(),
-            "firecracker" => "guest install phase".into(),
-            "wasm" => "wasm".into(),
-            other => format!("{other} (not reported)"),
-        };
+        if let Some(graph) = result.kernel_graph.as_ref() {
+            let coverage = &graph.coverage;
+            report.coverage = serde_json::to_string(coverage).unwrap_or_default();
+            report.coverage_install_reached = coverage
+                .phases
+                .iter()
+                .any(|phase| phase.reached_package_code);
+            report.coverage_import_reached = coverage
+                .phases
+                .iter()
+                .any(|phase| phase.reached_package_code && phase.name == "import");
+            report.coverage_install_phase_present = !coverage.phases.is_empty();
+            report.coverage_import_phase_present =
+                coverage.phases.iter().any(|phase| phase.name == "import");
+            report.coverage_supported = !coverage.phases.is_empty()
+                && !report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.id == "SB-COVERAGE-GAP");
+            report.phase_observed = if coverage.phases.is_empty() {
+                "not_reported_by_graph".into()
+            } else {
+                coverage
+                    .phases
+                    .iter()
+                    .map(|phase| phase.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+        } else {
+            report.phase_observed = "not_reported_by_graph".into();
+        }
     } else {
         report.phase_observed = "not_run".into();
     }
@@ -932,19 +969,62 @@ fn evaluate_gates(cases: &[CaseReport], wasm: &[WasmProbeReport]) -> Gates {
     let s2 = if benign.is_empty() {
         Gate::new("not_evaluated", "no benign corpus was run")
     } else {
-        Gate::new(
-            "not_evaluated",
-            "ExecutionCoverageV1 lands with P2-03; the harness records engine/exit, not package-code reach",
-        )
-        .with("benign", benign.len() as i64)
-        .with(
-            "clean",
-            benign.iter().filter(|case| case.status == "clean").count() as i64,
-        )
-        .with(
-            "errors",
-            benign.iter().filter(|case| case.status == "error").count() as i64,
-        )
+        let supported: Vec<&CaseReport> = benign
+            .iter()
+            .filter(|case| case.coverage_supported)
+            .copied()
+            .collect();
+        let install_den = supported
+            .iter()
+            .filter(|case| case.coverage_install_phase_present)
+            .count();
+        let install_hit = supported
+            .iter()
+            .filter(|case| case.coverage_install_reached)
+            .count();
+        let import_den = supported
+            .iter()
+            .filter(|case| case.coverage_import_phase_present)
+            .count();
+        let import_hit = supported
+            .iter()
+            .filter(|case| case.coverage_import_reached)
+            .count();
+        if supported.is_empty() || install_den == 0 {
+            Gate::new(
+                "not_evaluated",
+                "the graph did not report supported execution coverage for any benign case",
+            )
+            .with("benign", benign.len() as i64)
+        } else {
+            let install_ok = install_hit * 100 >= install_den * 99;
+            let import_ok = import_den == 0 || import_hit * 100 >= import_den * 95;
+            let status = if install_ok && import_ok {
+                "pass"
+            } else {
+                "fail"
+            };
+            Gate::new(
+                status,
+                format!(
+                    "S2 thresholds: install {install_hit}/{install_den} >= 99%, import {import_hit}/{import_den} >= 95%"
+                ),
+            )
+            .with("benign", benign.len() as i64)
+            .with("supported", supported.len() as i64)
+            .with("install_reached", install_hit as i64)
+            .with("install_total", install_den as i64)
+            .with("import_reached", import_hit as i64)
+            .with("import_total", import_den as i64)
+            .with(
+                "clean",
+                benign.iter().filter(|case| case.status == "clean").count() as i64,
+            )
+            .with(
+                "errors",
+                benign.iter().filter(|case| case.status == "error").count() as i64,
+            )
+        }
     };
 
     let benign_high = benign

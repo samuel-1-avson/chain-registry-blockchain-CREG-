@@ -108,7 +108,7 @@ def main():
     elif thresholds.get("s2", {}).get("enforced", False):
         emit("sandbox-s2", "FAIL", s2.get("detail", "coverage required but not measured"))
     else:
-        emit("sandbox-s2", "SKIP", "not evaluated until P2-03; not enforced")
+        emit("sandbox-s2", "SKIP", "coverage not reported in this run; not enforced")
 
     s3 = gate("s3")
     s3_status = s3.get("status", "not_evaluated")

@@ -205,6 +205,11 @@ fn parse_kernel_violation_code(raw: &str) -> Result<KernelViolationCode> {
         "KB-SECCOMP-VIOLATION" => Ok(KernelViolationCode::KbSeccompViolation),
         "KB-ROOTFS-DIGEST-MISMATCH" => Ok(KernelViolationCode::KbRootfsDigestMismatch),
         "KB-PROC-UNDECLARED" => Ok(KernelViolationCode::KbProcUndeclared),
+        "SB-NOT-EXECUTED" => Ok(KernelViolationCode::SbNotExecuted),
+        "SB-INSTALL-FAILED" => Ok(KernelViolationCode::SbInstallFailed),
+        "SB-TIMEOUT" => Ok(KernelViolationCode::SbTimeout),
+        "SB-TELEMETRY-TRUNCATED" => Ok(KernelViolationCode::SbTelemetryTruncated),
+        "SB-COVERAGE-GAP" => Ok(KernelViolationCode::SbCoverageGap),
         other => bail!(
             "unknown KernelViolationCode '{}' in TriggerWitnessV1",
             other

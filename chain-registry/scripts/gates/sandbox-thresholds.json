@@ -1,6 +1,6 @@
 {
   "schema": "creg-sandbox-gate-thresholds/v1",
-  "description": "P1-06 baseline-mode thresholds. A gate that reports fail always fails; S2 and S6 are allowed to stay not_evaluated until P2-03/P3-08. The benign counts are the 2026-12-02 baseline: 900 packages, 300 known RubyGems/Maven rootfs errors.",
+  "description": "P1-06 baseline-mode thresholds. A gate that reports fail always fails; S2 is measured from ExecutionCoverageV1 but remains unenforced until its corpus baseline is validated, and S6 remains unenforced until P3-08. The benign counts are the 2026-12-02 baseline: 900 packages, 300 known RubyGems/Maven rootfs errors.",
   "engine": {
     "require": "nsjail",
     "require_isolated": true,
