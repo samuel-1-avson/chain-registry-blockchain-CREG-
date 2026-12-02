@@ -108,7 +108,10 @@ class (`reference-quick-<class>.json`).
 
 ## The JSON format
 
-`schema/run-v1.schema.json` is the authoritative shape. Summary:
+`schema/run-v1.schema.json` is the authoritative shape, and
+`tools/validate_runs.py` validates recorded runs against it (CI runs it on
+every recorded run and on the committed baseline, so a baseline carrying a
+field the schema forbids cannot land). Summary:
 
 - `schema_version` — bumped when the shape breaks; `report::compare` is the
   reason it exists.

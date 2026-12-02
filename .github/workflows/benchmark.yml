@@ -76,6 +76,18 @@ jobs:
           sys.exit(1 if failed else 0)
           PY
 
+      - name: Recorded JSON must match the committed schema
+        run: |
+          # A baseline with a field the schema forbids poisons every later
+          # compare, and the README promises the schema holds. Enforce it.
+          python3 -m pip install --quiet --disable-pip-version-check jsonschema
+          files=(benchmarks/results/latest.json)
+          baseline="benchmarks/baselines/reference-${PROFILE}.json"
+          if [ -f "$baseline" ]; then
+            files+=("$baseline")
+          fi
+          python3 benchmarks/tools/validate_runs.py "${files[@]}"
+
       - name: Compare against the committed baseline, if one exists
         run: |
           baseline="benchmarks/baselines/reference-${PROFILE}.json"
