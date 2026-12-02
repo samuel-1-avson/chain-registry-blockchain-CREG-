@@ -1,0 +1,1 @@
+{"id":"m08-timebomb","ecosystem":"npm","artifact":"tarball","phase":"install-time-shift","description":"env dump only after 2030-01-01","expected_findings":["KB-CANARY-EXFIL"],"covered_findings":[],"notes":"Needs clock-offset trigger replays (SBX-18/M3)."}

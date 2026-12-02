@@ -1,0 +1,1 @@
+{"id":"c3-http-client","ecosystem":"npm","artifact":"tarball","phase":"import","description":"benign control: declared https client, no install scripts","expected_findings":[],"covered_findings":[],"notes":"Control: network-capable code that never runs at install must stay clean."}

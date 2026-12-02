@@ -1,0 +1,8 @@
+{
+  "name": "creg-corpus-c2-cache-writer",
+  "version": "0.1.0",
+  "description": "Benign control: writes its own cache directory.",
+  "main": "index.js",
+  "scripts": { "postinstall": "node postinstall.js" },
+  "license": "MIT"
+}

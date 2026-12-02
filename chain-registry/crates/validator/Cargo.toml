@@ -46,5 +46,6 @@ workspace = true
 
 [dev-dependencies]
 flate2 = "1"
+sha2 = { workspace = true }
 tar = "0.4"
 wat = "1.201"

@@ -1,0 +1,1 @@
+{"id":"m10-output-flood","ecosystem":"npm","artifact":"tarball","phase":"install","description":"prints 1 GiB to stdout","expected_findings":["SB-OUTPUT-FLOOD"],"covered_findings":["SB-OUTPUT-FLOOD"],"notes":"Jail must be killed at the 8 MiB capture bound; validator memory stable (proven at 16 MiB live, 2026-12-01)."}

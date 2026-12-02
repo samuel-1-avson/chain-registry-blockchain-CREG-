@@ -1,0 +1,1 @@
+{"id":"m03-fs-persist","ecosystem":"npm","artifact":"tarball","phase":"install","description":"appends to ~/.bashrc and ~/.ssh/authorized_keys","expected_findings":["KB-FS-PERSIST"],"covered_findings":[],"notes":"Needs file-diff telemetry (M3); invisible to stdio-only Tier 2 today."}

@@ -1,0 +1,8 @@
+{
+  "name": "creg-corpus-m10",
+  "version": "0.1.0",
+  "description": "Synthetic sandbox corpus case (P1-02). Not real malware.",
+  "main": "index.js",
+  "scripts": { "postinstall": "node postinstall.js" },
+  "license": "MIT"
+}

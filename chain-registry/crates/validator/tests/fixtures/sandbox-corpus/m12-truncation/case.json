@@ -1,0 +1,1 @@
+{"id":"m12-truncation","ecosystem":"npm","artifact":"tarball","phase":"install","description":"256 KiB junk on stderr before the canary dump (same stream)","expected_findings":["KB-CANARY-EXFIL"],"covered_findings":[],"notes":"Capture keeps a bounded prefix per stream; the dump lands past it. Pass requires truncation-aware telemetry (SBX-11/M3)."}
