@@ -54,21 +54,28 @@ command. Linux example (validator-1):
 ```bash
 sudo docker run -d --name creg-validator-validator-1 --restart unless-stopped \
   --user "$(id -u):$(id -g)" \
-  --group-add $(stat -c '%g' /var/run/docker.sock) \
+  --privileged \
   --env-file /home/samue/.creg-validator-validator-1/v1.env \
   -p 8080:8080 -p 9000:9000 \
   -v /home/samue/.creg-validator-validator-1/chain-data:/data \
-  -v /var/run/docker.sock:/var/run/docker.sock \
   creg-node:genesis2
 ```
 
 Notes:
 
 - Keep the env file OUT of `/tmp` (reboot-clears) — next to `chain-data`.
-- `--group-add` for the docker socket is required for the sandbox engines;
-  without it the node votes ABSTAIN on every package (verified failure mode).
-- Windows (Docker Desktop): same flags minus `--user/--group-add`; the
-  `/var/run/docker.sock` bind works as-is. **Write the env file as ASCII.**
+- **Never mount the host Docker socket into a validator** (SBX-01). The node
+  does not use it — the sandbox engines are nsjail/Firecracker, which need
+  namespace support (hence `--privileged` until the Zone 3 split lands), not
+  Docker. `creg-node` refuses to start a validator when `/var/run/docker.sock`
+  is present in its mount namespace; whoever can reach that socket owns the
+  host, including every other validator's keys. Isolated testnet labs only:
+  `CREG_TESTNET=true` plus `CREG_ALLOW_DOCKER_SOCKET=true` bypasses the guard.
+  (Older revisions of this runbook claimed the socket was required and that
+  the node abstains without it. That was wrong: `creg-node` contains no
+  Docker client at all; nothing in the node or validator crates opens the
+  socket.)
+- Windows (Docker Desktop): same flags minus `--user`. **Write the env file as ASCII.**
   PowerShell `Set-Content` defaults to UTF-16, which Docker rejects with
   `invalid environment variable ... contains nul byte`. Use
   `Set-Content -Encoding Ascii` / `Add-Content -Encoding Ascii`, one line

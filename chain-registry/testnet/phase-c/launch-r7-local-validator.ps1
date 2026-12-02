@@ -63,13 +63,13 @@ if ($computedProfile -ne $expectedProfile) { throw 'Local scanner bundle does no
 $dataP2pDir = Join-Path $DataDir 'p2p'
 New-Item -ItemType Directory -Path $dataP2pDir -Force | Out-Null
 Copy-Item -LiteralPath $identityPath -Destination (Join-Path $dataP2pDir 'identity.key')
+# SBX-01: no host Docker socket in validators - creg-node refuses to start with one.
 $dockerArgs = @(
     'run', '-d', '--name', $container, '--restart', 'unless-stopped',
     '--privileged', '--env-file', $envPath,
     '-p', '18080:8080', '-p', '9001:9000',
     '--mount', "type=bind,source=$DataDir,target=/data",
     '--mount', "type=bind,source=$ScannerBundlePath,target=/scanner,readonly",
-    '-v', '/var/run/docker.sock:/var/run/docker.sock',
     $Image
 )
 & docker @dockerArgs | Out-Null

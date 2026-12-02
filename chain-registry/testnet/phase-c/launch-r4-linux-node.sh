@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# HISTORICAL (SBX-01): superseded rollout script, kept for provenance only. It still
+# mounts the host Docker socket; current creg-node refuses to start with one. Do not use.
 # Launch the expiry repair with a new signed chain identity and fresh storage.
 set -euo pipefail
 slot=${1:?slot required}

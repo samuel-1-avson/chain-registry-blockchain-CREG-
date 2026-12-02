@@ -73,12 +73,13 @@ try {
     docker rename $container $preserved | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not preserve the prior V1 container.' }
 
+    # SBX-01: no host Docker socket in validators - creg-node refuses to start with one.
     $runArgs = @(
         'run', '-d', '--name', $container, '--restart', 'unless-stopped', '--privileged',
         '--env-file', $envPath, '-p', '18080:8080', '-p', '9001:9000',
         '--mount', "type=bind,source=$data,target=/data",
         '--mount', "type=bind,source=$scanner,target=/scanner,readonly",
-        '-v', '/var/run/docker.sock:/var/run/docker.sock', $image
+        $image
     )
     docker @runArgs | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'R22 V1 container creation failed.' }

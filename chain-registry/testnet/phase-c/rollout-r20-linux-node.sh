@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# HISTORICAL (SBX-01): superseded rollout script, kept for provenance only. It still
+# mounts the host Docker socket; current creg-node refuses to start with one. Do not use.
 # Guarded real-node replacement at the accepted h6 baseline. The journal is
 # never copied, removed or edited; diagnostics use a stopped chain DB copy.
 set -euo pipefail
