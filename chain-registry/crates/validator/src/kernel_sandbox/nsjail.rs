@@ -125,29 +125,45 @@ pub fn normalize_sandbox_ecosystem(ecosystem: &str) -> Result<&'static str> {
 pub const NSJAIL_FILE_MOUNT_TARGETS: &[&str] = &["dev/null", "dev/urandom", "pkg/package.tar.gz"];
 
 /// Directory mount targets nsjail creates in the chroot when they are missing.
-/// P2-01 mounts a tmpfs at `/work`; the empty directory it leaves behind is a
-/// mount artifact, not rootfs content, and is tolerated by the digest check
-/// until P2-06 pins `/work` into the rootfs image.
+/// P2-01 mounts a tmpfs at `/work`; P2-06 pins `/work` into the rootfs. The
+/// tolerance remains for a V1 image or a rootfs whose `/work` was created by
+/// an earlier run.
 pub const NSJAIL_DIR_MOUNT_TARGETS: &[&str] = &["work"];
 
-/// One hashed entry of a rootfs tree, in `CREG-ROOTFS-TREE-V1` line form.
+/// One hashed entry of a rootfs tree. V1 lines are the historical format; V2
+/// adds mode bits and special-file entries. Keeping both lets a V2 binary
+/// verify a V1 manifest during rollout.
 struct RootfsTreeEntry {
     rel: String,
-    line: String,
+    v1_line: String,
+    v2_line: String,
     regular: bool,
     empty_file: bool,
     empty_dir: bool,
 }
 
-fn rootfs_tree_digest<'a>(entries: impl Iterator<Item = &'a RootfsTreeEntry>) -> (String, usize) {
+fn rootfs_tree_digest<'a>(
+    entries: impl Iterator<Item = &'a RootfsTreeEntry>,
+    version: u16,
+) -> (String, usize) {
     let mut tree_hasher = Sha256::new();
-    tree_hasher.update(b"CREG-ROOTFS-TREE-V1\n");
+    let header: &[u8] = if version == 1 {
+        b"CREG-ROOTFS-TREE-V1\n"
+    } else {
+        b"CREG-ROOTFS-TREE-V2\n"
+    };
+    tree_hasher.update(header);
     let mut regular_files = 0usize;
     for entry in entries {
         if entry.regular {
             regular_files += 1;
         }
-        tree_hasher.update(entry.line.as_bytes());
+        let line = if version == 1 {
+            &entry.v1_line
+        } else {
+            &entry.v2_line
+        };
+        tree_hasher.update(line.as_bytes());
     }
     (hex::encode(tree_hasher.finalize()), regular_files)
 }
@@ -155,17 +171,64 @@ fn rootfs_tree_digest<'a>(entries: impl Iterator<Item = &'a RootfsTreeEntry>) ->
 /// Deterministic SHA-256 over a rootfs directory tree without following
 /// symlinks (immune to symlink escape loops and cross-host inode differences).
 pub fn compute_directory_tree_sha256(dir: &Path) -> Result<(String, usize)> {
+    compute_directory_tree_sha256_for_version(dir, 2)
+}
+
+fn compute_directory_tree_sha256_for_version(dir: &Path, version: u16) -> Result<(String, usize)> {
     let entries = rootfs_tree_entries(dir)?;
-    Ok(rootfs_tree_digest(entries.iter()))
+    Ok(rootfs_tree_digest(entries.iter(), version))
+}
+
+#[cfg(unix)]
+fn entry_mode(ft: &std::fs::FileType, meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    let _ = ft;
+    (meta.mode() & 0o7777) as u32
+}
+
+#[cfg(not(unix))]
+fn entry_mode(ft: &std::fs::FileType, _meta: &std::fs::Metadata) -> u32 {
+    // The production rootfs is Linux; this fallback keeps the Windows test
+    // build deterministic and self-consistent.
+    if ft.is_dir() {
+        0o755
+    } else {
+        0o644
+    }
+}
+
+#[cfg(unix)]
+fn special_entry(ft: &std::fs::FileType, meta: &std::fs::Metadata) -> Option<(char, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if ft.is_fifo() {
+        Some(('p', 0))
+    } else if ft.is_socket() {
+        Some(('s', 0))
+    } else if ft.is_char_device() {
+        Some(('c', meta.rdev()))
+    } else if ft.is_block_device() {
+        Some(('b', meta.rdev()))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn special_entry(_ft: &std::fs::FileType, _meta: &std::fs::Metadata) -> Option<(char, u64)> {
+    None
 }
 
 /// Whether `dir` matches `pinned`, where each of [`NSJAIL_FILE_MOUNT_TARGETS`]
 /// may be present as an empty regular file or absent. Everything else must
 /// match exactly, including those paths if they hold any content. Also returns
 /// the exact digest and regular-file count, for error messages.
-fn rootfs_matches_pin(dir: &Path, pinned: &RootfsDigestEntry) -> Result<(bool, String, usize)> {
+fn rootfs_matches_pin(
+    dir: &Path,
+    pinned: &RootfsDigestEntry,
+    version: u16,
+) -> Result<(bool, String, usize)> {
     let entries = rootfs_tree_entries(dir)?;
-    let (exact_sha, exact_count) = rootfs_tree_digest(entries.iter());
+    let (exact_sha, exact_count) = rootfs_tree_digest(entries.iter(), version);
     if exact_sha == pinned.sha256 && exact_count == pinned.file_count {
         return Ok((true, exact_sha, exact_count));
     }
@@ -178,7 +241,7 @@ fn rootfs_matches_pin(dir: &Path, pinned: &RootfsDigestEntry) -> Result<(bool, S
         })
         .map(|(i, _)| i)
         .collect();
-    // Each target may be pinned or created by nsjail: at most 2^3 combinations.
+    // Each target may be pinned or created by nsjail: at most 2^4 combinations.
     for mask in 1u32..(1u32 << optional.len()) {
         let skip: HashSet<usize> = optional
             .iter()
@@ -192,6 +255,7 @@ fn rootfs_matches_pin(dir: &Path, pinned: &RootfsDigestEntry) -> Result<(bool, S
                 .enumerate()
                 .filter(|(i, _)| !skip.contains(i))
                 .map(|(_, e)| e),
+            version,
         );
         if sha == pinned.sha256 && count == pinned.file_count {
             return Ok((true, exact_sha, exact_count));
@@ -234,23 +298,25 @@ fn rootfs_tree_entries(dir: &Path) -> Result<Vec<RootfsTreeEntry>> {
 
     let mut entries = Vec::with_capacity(rel_entries.len());
     for (rel, full_path, ft) in rel_entries {
+        let meta = std::fs::symlink_metadata(&full_path)?;
+        let mode = entry_mode(&ft, &meta);
         if ft.is_symlink() {
             let target = std::fs::read_link(&full_path)?;
             let target_str = target.to_string_lossy().replace('\\', "/");
-            let line = format!("l {} {}\n", rel, target_str);
             entries.push(RootfsTreeEntry {
+                v1_line: format!("l {} {}\n", rel, target_str),
+                v2_line: format!("l {:04o} {} {}\n", mode, rel, target_str),
                 rel,
-                line,
                 regular: false,
                 empty_file: false,
                 empty_dir: false,
             });
         } else if ft.is_dir() {
-            let line = format!("d {}\n", rel);
             let empty_dir = std::fs::read_dir(&full_path)?.next().is_none();
             entries.push(RootfsTreeEntry {
+                v1_line: format!("d {}\n", rel),
+                v2_line: format!("d {:04o} {}\n", mode, rel),
                 rel,
-                line,
                 regular: false,
                 empty_file: false,
                 empty_dir,
@@ -269,17 +335,51 @@ fn rootfs_tree_entries(dir: &Path) -> Result<Vec<RootfsTreeEntry>> {
                 file_hasher.update(&buf[..n]);
             }
             let digest = hex::encode(file_hasher.finalize());
-            let line = format!("f {} {} {}\n", rel, size, digest);
             entries.push(RootfsTreeEntry {
+                v1_line: format!("f {} {} {}\n", rel, size, digest),
+                v2_line: format!("f {:04o} {} {} {}\n", mode, rel, size, digest),
                 rel,
-                line,
                 regular: true,
                 empty_file: size == 0,
+                empty_dir: false,
+            });
+        } else if let Some((kind, rdev)) = special_entry(&ft, &meta) {
+            entries.push(RootfsTreeEntry {
+                v1_line: String::new(),
+                v2_line: if kind == 'c' || kind == 'b' {
+                    format!("{} {:04o} {} {}\n", kind, mode, rel, rdev)
+                } else {
+                    format!("{} {:04o} {}\n", kind, mode, rel)
+                },
+                rel,
+                regular: false,
+                empty_file: false,
                 empty_dir: false,
             });
         }
     }
     Ok(entries)
+}
+
+/// Cross-check the on-disk manifest against the one compiled into the binary
+/// (`CREG_ROOTFS_DIGESTS_JSON`, set by the image build). A local/test build
+/// without the variable relies on the on-disk manifest alone.
+fn verify_rootfs_manifest_against(on_disk: &RootfsDigestManifest, raw: Option<&str>) -> Result<()> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let embedded: RootfsDigestManifest = serde_json::from_str(raw)
+        .context("KB-ROOTFS-DIGEST-MISMATCH: embedded rootfs manifest is corrupt")?;
+    if &embedded != on_disk {
+        anyhow::bail!(
+            "KB-ROOTFS-DIGEST-MISMATCH: embedded rootfs manifest differs from the on-disk manifest"
+        );
+    }
+    Ok(())
+}
+
+fn verify_embedded_rootfs_manifest(on_disk: &RootfsDigestManifest) -> Result<()> {
+    verify_rootfs_manifest_against(on_disk, option_env!("CREG_ROOTFS_DIGESTS_JSON"))
 }
 
 /// Strictly resolve and verify an ecosystem rootfs directory against
@@ -306,12 +406,14 @@ pub fn resolve_rootfs_strict(rootfs_base: &Path, ecosystem: &str) -> Result<Veri
                 manifest_path.display()
             )
         })?;
-    if manifest.schema_version != 1 {
+    if manifest.schema_version != 1 && manifest.schema_version != 2 {
         anyhow::bail!(
             "KB-ROOTFS-DIGEST-MISMATCH: unsupported rootfs manifest schema {}",
             manifest.schema_version
         );
     }
+    verify_embedded_rootfs_manifest(&manifest)?;
+    let tree_version = manifest.schema_version;
     let pinned = manifest.ecosystems.get(eco).with_context(|| {
         format!(
             "KB-ROOTFS-DIGEST-MISMATCH: no pinned digest for ecosystem '{}'",
@@ -320,7 +422,7 @@ pub fn resolve_rootfs_strict(rootfs_base: &Path, ecosystem: &str) -> Result<Veri
     })?;
 
     let eco_dir = rootfs_base.join(eco);
-    let (matches, actual_sha256, actual_files) = rootfs_matches_pin(&eco_dir, pinned)
+    let (matches, actual_sha256, actual_files) = rootfs_matches_pin(&eco_dir, pinned, tree_version)
         .with_context(|| {
             format!(
                 "KB-ROOTFS-DIGEST-MISMATCH: ecosystem rootfs '{}' invalid or missing",
@@ -368,7 +470,7 @@ pub fn write_rootfs_digest_manifest(
         );
     }
     let manifest = RootfsDigestManifest {
-        schema_version: 1,
+        schema_version: 2,
         ecosystems: map,
     };
     let path = rootfs_base.join(ROOTFS_DIGEST_MANIFEST_FILENAME);
@@ -610,6 +712,10 @@ pub fn build_nsjail_args(
         format!("HOSTNAME={}", identity.hostname),
         "--env".to_string(),
         format!("PATH={}", GUEST_PATH),
+        // Node 24's libuv probes io_uring; the sandbox keeps io_uring on the
+        // KILL list (SBX-11), so disable the probe for normal package runs.
+        "--env".to_string(),
+        "UV_USE_IO_URING=0".to_string(),
         "--env".to_string(),
         format!("CREG_TRIGGER_SHA256={}", trigger_spec.canonical_sha256()),
     ];
@@ -1454,6 +1560,75 @@ mod tests {
         // A pinned target that disappears is a real change.
         std::fs::remove_file(base.join("npm/dev/null")).unwrap();
         assert!(resolve_rootfs_strict(base, "npm").is_err());
+    }
+
+    #[test]
+    fn embedded_manifest_must_match_on_disk() {
+        let manifest = RootfsDigestManifest {
+            schema_version: 2,
+            ecosystems: BTreeMap::new(),
+        };
+        let raw = serde_json::to_string(&manifest).unwrap();
+        assert!(verify_rootfs_manifest_against(&manifest, Some(&raw)).is_ok());
+        assert!(verify_rootfs_manifest_against(&manifest, None).is_ok());
+        let mut tampered = manifest.clone();
+        tampered.ecosystems.insert(
+            "npm".into(),
+            RootfsDigestEntry {
+                sha256: "00".repeat(32),
+                file_count: 1,
+                base_image: "tampered".into(),
+            },
+        );
+        assert!(verify_rootfs_manifest_against(&tampered, Some(&raw)).is_err());
+        assert!(verify_rootfs_manifest_against(&manifest, Some("not json")).is_err());
+    }
+
+    /// V2 manifests are the default, but a V1 manifest still verifies so a new
+    /// binary can run against the current fleet image during rollout.
+    #[test]
+    fn v1_manifest_still_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        pristine_rootfs(base);
+        let (sha256, file_count) =
+            compute_directory_tree_sha256_for_version(&base.join("npm"), 1).unwrap();
+        let mut ecosystems = BTreeMap::new();
+        ecosystems.insert(
+            "npm".to_string(),
+            RootfsDigestEntry {
+                sha256,
+                file_count,
+                base_image: "creg-rootfs-npm:v1".into(),
+            },
+        );
+        let manifest = RootfsDigestManifest {
+            schema_version: 1,
+            ecosystems,
+        };
+        std::fs::write(
+            base.join(ROOTFS_DIGEST_MANIFEST_FILENAME),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        resolve_rootfs_strict(base, "npm").expect("V1 manifest verifies");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_digest_covers_mode_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        pristine_rootfs(base);
+        write_rootfs_digest_manifest(base, &["npm"]).unwrap();
+        let sh = base.join("npm/bin/sh");
+        let original = std::fs::metadata(&sh).unwrap().permissions().mode();
+        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = resolve_rootfs_strict(base, "npm").unwrap_err().to_string();
+        assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
+        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(original)).unwrap();
+        resolve_rootfs_strict(base, "npm").unwrap();
     }
 
     /// Every bind mount in the shipped config, and the package bind, must be in

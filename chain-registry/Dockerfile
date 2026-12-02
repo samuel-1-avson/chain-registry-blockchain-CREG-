@@ -17,6 +17,7 @@ ARG CREG_SPEC_SIGNING_PUBKEY=3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734
 ARG CREG_NODE_FEATURES=phase-c-real-fleet
 ARG CREG_CLI_FEATURES=common/phase-c-canonical-transactions
 ARG NSJAIL_VERSION=3.4
+ARG NSJAIL_COMMIT=079d70dda4aa1edd9512cfd25ff1e47e316dc355
 ARG SOURCE_REVISION=""
 ARG SOURCE_MANIFEST_SHA256=""
 ARG SOURCE_DATE_EPOCH=0
@@ -27,6 +28,7 @@ FROM rust:1.98.1-slim-bookworm AS rust-toolchain
 # ── Stage 2: Pinned nsjail 3.4 Builder (Ubuntu 24.04 glibc 2.39) ─────────────
 FROM ubuntu:24.04@sha256:a853f94d226358a79c740cfc7bce0c289748f3fe3488d921d038ccd752c61b60 AS nsjail-builder
 ARG NSJAIL_VERSION
+ARG NSJAIL_COMMIT
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates \
     build-essential \
@@ -40,47 +42,81 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build/nsjail
 RUN git clone --depth 1 --branch "${NSJAIL_VERSION}" https://github.com/google/nsjail.git . && \
+    actual="$(git rev-parse HEAD)" && \
+    test "$actual" = "${NSJAIL_COMMIT}" || { echo "nsjail ${NSJAIL_VERSION} is ${actual}, expected ${NSJAIL_COMMIT}"; exit 1; } && \
     make -j"$(nproc)"
 
 # ── Stage 3: Minimal Alpine Sandbox Rootfs Builders (VNA-14) ─────────────────
-FROM node:20-alpine AS rootfs-npm
+# Every rootfs base is digest-pinned; D9 keeps npm on Node 24 LTS.
+FROM node:24-alpine@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c AS rootfs-npm
 RUN apk add --no-cache ca-certificates && \
-    rm -rf /var/cache/apk/* /tmp/* /root/.cache && \
+    rm -rf /var/cache/apk/* /tmp/* /root/.cache /var/log/apk.log && \
     adduser -D -u 99999 sandbox && \
-    mkdir -p /pkg /home/sandbox && \
-    chown 99999:99999 /pkg /home/sandbox && \
+    mkdir -p /pkg /home/sandbox /work /mnt /proc && \
+    touch /pkg/package.tar.gz /dev/null /dev/urandom && \
+    chown 99999:99999 /pkg /home/sandbox /work && \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
 
-FROM python:3.12-alpine AS rootfs-pip
+FROM python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89 AS rootfs-pip
 RUN apk add --no-cache ca-certificates && \
-    rm -rf /var/cache/apk/* /tmp/* /root/.cache && \
+    rm -rf /var/cache/apk/* /tmp/* /root/.cache /var/log/apk.log && \
     adduser -D -u 99999 sandbox && \
-    mkdir -p /pkg /home/sandbox && \
-    chown 99999:99999 /pkg /home/sandbox && \
+    mkdir -p /pkg /home/sandbox /work /mnt /proc && \
+    touch /pkg/package.tar.gz /dev/null /dev/urandom && \
+    chown 99999:99999 /pkg /home/sandbox /work && \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
 
-FROM rust:1.98.1-alpine AS rootfs-cargo
+FROM rust:1.98.1-alpine@sha256:7cc1c22d77d9432f7fe012a70e6d3e555af54c2a6832700ed7d553f1769ae89f AS rootfs-cargo
 RUN apk add --no-cache ca-certificates musl-dev && \
-    rm -rf /var/cache/apk/* /tmp/* /root/.cache && \
+    rm -rf /var/cache/apk/* /tmp/* /root/.cache /var/log/apk.log && \
     adduser -D -u 99999 sandbox && \
-    mkdir -p /pkg /home/sandbox && \
-    chown 99999:99999 /pkg /home/sandbox && \
+    mkdir -p /pkg /home/sandbox /work /mnt /proc && \
+    touch /pkg/package.tar.gz /dev/null /dev/urandom && \
+    chown 99999:99999 /pkg /home/sandbox /work && \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
 
-# Assemble sandbox rootfs tree and compute CREG-ROOTFS-TREE-V1 digests.
+FROM ruby:3-alpine@sha256:6da3ea1a535eac195b4c4c34007936dda0a3c97468199c28c599e265baa195e7 AS rootfs-rubygems
+RUN apk add --no-cache ca-certificates build-base && \
+    rm -rf /var/cache/apk/* /tmp/* /root/.cache /var/log/apk.log && \
+    adduser -D -u 99999 sandbox && \
+    mkdir -p /pkg /home/sandbox /work /mnt /proc && \
+    touch /pkg/package.tar.gz /dev/null /dev/urandom && \
+    chown 99999:99999 /pkg /home/sandbox /work && \
+    ln -sf /usr/local/bin/gem /usr/bin/gem && \
+    ln -sf /usr/local/bin/ruby /usr/bin/ruby && \
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
+
+FROM maven:3-eclipse-temurin-21-alpine@sha256:78ee9a821e803c2d2f85d9e7c78a1c0bf462c0a2c81beb3d1f36118a102521ed AS rootfs-maven
+RUN apk add --no-cache ca-certificates && \
+    rm -rf /var/cache/apk/* /tmp/* /root/.cache /var/log/apk.log && \
+    adduser -D -u 99999 sandbox && \
+    mkdir -p /pkg /home/sandbox /work /mnt /proc && \
+    touch /pkg/package.tar.gz /dev/null /dev/urandom && \
+    chown 99999:99999 /pkg /home/sandbox /work && \
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
+
+# Assemble sandbox rootfs tree and compute CREG-ROOTFS-TREE-V2 digests.
 FROM ubuntu:24.04@sha256:a853f94d226358a79c740cfc7bce0c289748f3fe3488d921d038ccd752c61b60 AS rootfs-bundle
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     python3 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=rootfs-npm   / /rootfs-out/npm/
-COPY --from=rootfs-pip   / /rootfs-out/pip/
-COPY --from=rootfs-cargo / /rootfs-out/cargo/
+COPY --from=rootfs-npm      / /rootfs-out/npm/
+COPY --from=rootfs-pip      / /rootfs-out/pip/
+COPY --from=rootfs-cargo    / /rootfs-out/cargo/
+COPY --from=rootfs-rubygems / /rootfs-out/rubygems/
+COPY --from=rootfs-maven    / /rootfs-out/maven/
+# Rootfs content is root-owned and read-only in the image; nsjail also mounts
+# it read-only. The digest verification runs as the unprivileged node user, so
+# every entry must remain readable/traversable; the digest is computed after
+# these chmods.
+RUN chmod -R a-w /rootfs-out/npm /rootfs-out/pip /rootfs-out/cargo /rootfs-out/rubygems /rootfs-out/maven && \
+    chmod -R a+rX /rootfs-out/npm /rootfs-out/pip /rootfs-out/cargo /rootfs-out/rubygems /rootfs-out/maven
 RUN ROOTFS_DIR=/rootfs-out python3 - <<'PY'
 import hashlib, json, os, stat
 
 root = os.environ["ROOTFS_DIR"]
-ecosystems = ["npm", "pip", "cargo"]
-manifest = {"schema_version": 1, "ecosystems": {}}
+ecosystems = ["npm", "pip", "cargo", "rubygems", "maven"]
+manifest = {"schema_version": 2, "ecosystems": {}}
 
 for eco in ecosystems:
     eco_dir = os.path.join(root, eco)
@@ -97,15 +133,16 @@ for eco in ecosystems:
             entries.append((rel, p))
     entries.sort(key=lambda x: x[0])
     h = hashlib.sha256()
-    h.update(b"CREG-ROOTFS-TREE-V1\n")
+    h.update(b"CREG-ROOTFS-TREE-V2\n")
     reg_count = 0
     for rel, p in entries:
         st = os.lstat(p)
+        mode = stat.S_IMODE(st.st_mode)
         if stat.S_ISLNK(st.st_mode):
             target = os.readlink(p).replace("\\", "/")
-            h.update(f"l {rel} {target}\n".encode("utf-8"))
+            h.update(f"l {mode:04o} {rel} {target}\n".encode("utf-8"))
         elif stat.S_ISDIR(st.st_mode):
-            h.update(f"d {rel}\n".encode("utf-8"))
+            h.update(f"d {mode:04o} {rel}\n".encode("utf-8"))
         elif stat.S_ISREG(st.st_mode):
             reg_count += 1
             fh = hashlib.sha256()
@@ -117,16 +154,26 @@ for eco in ecosystems:
                         break
                     size += len(chunk)
                     fh.update(chunk)
-            h.update(f"f {rel} {size} {fh.hexdigest()}\n".encode("utf-8"))
+            h.update(f"f {mode:04o} {rel} {size} {fh.hexdigest()}\n".encode("utf-8"))
+        elif stat.S_ISFIFO(st.st_mode):
+            h.update(f"p {mode:04o} {rel}\n".encode("utf-8"))
+        elif stat.S_ISSOCK(st.st_mode):
+            h.update(f"s {mode:04o} {rel}\n".encode("utf-8"))
+        elif stat.S_ISCHR(st.st_mode):
+            h.update(f"c {mode:04o} {rel} {st.st_rdev}\n".encode("utf-8"))
+        elif stat.S_ISBLK(st.st_mode):
+            h.update(f"b {mode:04o} {rel} {st.st_rdev}\n".encode("utf-8"))
     manifest["ecosystems"][eco] = {
         "sha256": h.hexdigest(),
         "file_count": reg_count,
         "base_image": f"creg-rootfs-{eco}:pinned",
     }
 
-with open(os.path.join(root, "rootfs-digests.json"), "w", encoding="utf-8") as out:
+manifest_path = os.path.join(root, "rootfs-digests.json")
+with open(manifest_path, "w", encoding="utf-8") as out:
     json.dump(manifest, out, indent=2, sort_keys=True)
     out.write("\n")
+os.chmod(manifest_path, 0o444)
 PY
 
 # ── Stage 4: Native Rust Workspace Builder (Ubuntu 24.04 + Rust 1.98.1) ──────
@@ -209,6 +256,8 @@ COPY crates/node/Cargo.toml                 crates/node/
 COPY crates/node/build.rs                   crates/node/
 COPY crates/relayer/Cargo.toml              crates/relayer/
 COPY crates/resolver/Cargo.toml             crates/resolver/
+COPY crates/sandbox-bench/Cargo.toml        crates/sandbox-bench/
+COPY crates/sandbox-corpus/Cargo.toml       crates/sandbox-corpus/
 COPY crates/secrets/Cargo.toml              crates/secrets/
 COPY crates/threshold-encryption/Cargo.toml crates/threshold-encryption/
 COPY crates/unpack/Cargo.toml               crates/unpack/
@@ -239,6 +288,8 @@ RUN mkdir -p crates/cli/src                  && echo "fn main() {}"      > crate
     echo "fn main() {}" > crates/node/src/bin/creg_recovery_inspect.rs && \
     mkdir -p crates/relayer/src              && echo "fn main() {}"      > crates/relayer/src/main.rs && \
     mkdir -p crates/resolver/src             && echo "pub fn _stub() {}" > crates/resolver/src/lib.rs && \
+    mkdir -p crates/sandbox-bench/src        && echo "fn main() {}" > crates/sandbox-bench/src/main.rs && \
+    mkdir -p crates/sandbox-corpus/src       && echo "pub fn _stub() {}" > crates/sandbox-corpus/src/lib.rs && \
     mkdir -p crates/secrets/src              && echo "pub fn _stub() {}" > crates/secrets/src/lib.rs && \
     mkdir -p crates/threshold-encryption/src && echo "pub fn _stub() {}" > crates/threshold-encryption/src/lib.rs && \
     mkdir -p crates/unpack/src               && echo "pub fn _stub() {}" > crates/unpack/src/lib.rs && \
@@ -264,6 +315,7 @@ COPY BUILD-SOURCE-MANIFEST.json* BUILD-SOURCE-FILES.sha256* ./
 # The checksum list covers every archived file, including this recipe, so the
 # recipe must be present in /build for `sha256sum -c` to pass.
 COPY Dockerfile ./
+COPY --from=rootfs-bundle /rootfs-out/rootfs-digests.json /build/rootfs-digests.json
 RUN if [ -n "${SOURCE_MANIFEST_SHA256}" ]; then \
         test -n "${SOURCE_REVISION}" && \
         printf '%s  BUILD-SOURCE-MANIFEST.json\n' "${SOURCE_MANIFEST_SHA256}" | sha256sum -c - && \
@@ -274,11 +326,13 @@ RUN if [ -n "${SOURCE_MANIFEST_SHA256}" ]; then \
 
 # Build Zone 1 (`creg-gateway`), Zone 2/Supervisor/Node (`chain-registry-node`),
 # Zone 3/4 (`validator`), CLI (`creg`), Faucet, and Relayer binaries.
-RUN env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+RUN export CREG_ROOTFS_DIGESTS_JSON="$(cat /build/rootfs-digests.json)" && \
+    env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
     LIBCLANG_PATH=/usr/lib/llvm-17/lib \
     LLVM_CONFIG_PATH=/usr/bin/llvm-config-17 \
     CLANG_PATH=/usr/bin/clang-17 \
     RUST_BACKTRACE=1 \
+    CREG_ROOTFS_DIGESTS_JSON="$CREG_ROOTFS_DIGESTS_JSON" \
     cargo build --release --locked \
         --package chain-registry-node \
         --bin creg-node \
@@ -375,8 +429,8 @@ COPY --from=builder --chown=10003:10003 /build/target/release/creg-sandboxd /app
 COPY --from=builder --chown=10003:10003 /build/config/sandbox /app/config/sandbox
 COPY --from=builder --chown=10003:10003 /build/rules /app/rules
 COPY --from=builder --chown=10003:10003 /build/validators /app/validators
-COPY --from=rootfs-bundle --chown=10003:10003 /rootfs-out /var/lib/creg-rootfs
-COPY --from=rootfs-bundle --chown=10003:10003 /rootfs-out /app/config/sandbox/rootfs
+COPY --from=rootfs-bundle --chown=0:0 /rootfs-out /var/lib/creg-rootfs
+COPY --from=rootfs-bundle --chown=0:0 /rootfs-out /app/config/sandbox/rootfs
 ENV CREG_SANDBOX_ROOTFS=/var/lib/creg-rootfs
 USER 10003:10003
 ENTRYPOINT ["/app/creg-sandboxd"]
@@ -425,7 +479,7 @@ COPY --from=builder --chown=10002:10002 /build/target/release/creg-node /app/cre
 COPY --from=builder --chown=10002:10002 /build/config /app/config
 COPY --from=builder --chown=10002:10002 /build/rules /app/rules
 COPY --from=builder --chown=10002:10002 /build/validators /app/validators
-COPY --from=rootfs-bundle --chown=10002:10002 /rootfs-out /app/config/sandbox/rootfs
+COPY --from=rootfs-bundle --chown=0:0 /rootfs-out /app/config/sandbox/rootfs
 ENV CREG_DATA_DIR=/data \
     CREG_PBFT_VIEW_CHANGE_READY=true
 USER 10002:10002
