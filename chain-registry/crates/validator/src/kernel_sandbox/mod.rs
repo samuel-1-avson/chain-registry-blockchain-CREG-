@@ -10,6 +10,7 @@ pub mod firecracker;
 pub mod nsjail;
 pub mod phase_plan;
 pub mod schema;
+pub mod sinkhole;
 pub mod tracer;
 
 pub use canary::{CanaryProfile, CanarySecret};
@@ -39,6 +40,7 @@ pub use schema::{
     KernelViolationCode, MemoryAnomaly, PhaseCoverageV1, RawKernelEvent, TriggerSpecV1,
     KERNEL_GRAPH_SCHEMA_VERSION, TRIGGER_SPEC_SCHEMA_VERSION,
 };
+pub use sinkhole::{sinkhole_available, SinkholeHandle, SinkholeObservation, SINKHOLE_TCP_PORTS};
 pub use tracer::{
     parse_strace_trace, strace_available, strace_binary, strace_command_prefix, BehaviourTracer,
     NsjailLogTracer, StraceTracer, TracerOutput, MAX_STRACE_BYTES, STRACE_TRACE_SET,

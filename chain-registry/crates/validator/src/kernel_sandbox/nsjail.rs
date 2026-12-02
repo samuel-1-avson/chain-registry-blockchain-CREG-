@@ -32,6 +32,7 @@ use super::schema::{
     ExecutionTier, KernelBehaviorGraphV1, KernelViolationCode, PhaseCoverageV1, RawKernelEvent,
     TriggerSpecV1, MAX_KERNEL_EVENTS,
 };
+use super::sinkhole::{sinkhole_available, SinkholeHandle};
 use super::tracer::{
     strace_available, strace_binary, strace_command_prefix, BehaviourTracer, NsjailLogTracer,
     StraceTracer, TracerOutput,
@@ -190,6 +191,12 @@ pub struct NsjailInvocation {
     /// P3-02: host-only strace output for this phase, when the tracer is
     /// available. `None` falls back to nsjail's own log.
     pub trace_path: Option<PathBuf>,
+    /// P3-03: share the caller's loopback-only network namespace so the sinkhole
+    /// can observe DNS/TLS/HTTP attempts.
+    pub disable_newnet: bool,
+    /// P3-03: writable copy of the rootfs `/etc` with a sinkhole
+    /// `resolv.conf`, bind-mounted over `/etc` before the identity files.
+    pub etc_overlay: Option<PathBuf>,
 }
 
 pub fn normalize_sandbox_ecosystem(ecosystem: &str) -> Result<&'static str> {
@@ -924,6 +931,8 @@ fn build_nsjail_args_with_options(
         rootfs_sha256: verified.sha256,
         cgroup_procs: None,
         trace_path: None,
+        disable_newnet: false,
+        etc_overlay: None,
     })
 }
 
@@ -1392,6 +1401,57 @@ fn ensure_scratch_capacity(path: &Path, tarball_bytes: usize) -> Result<()> {
     Ok(())
 }
 
+/// P3-03: nsjail's rootfs is read-only and has no `/etc/resolv.conf`, so bind a
+/// writable copy of `/etc` with the sinkhole nameserver over it. The identity
+/// files are mounted afterwards and therefore remain authoritative.
+fn prepare_etc_overlay(
+    rootfs_base_dir: Option<&Path>,
+    ecosystem: &str,
+    run_dir: &Path,
+) -> Result<PathBuf> {
+    let base = rootfs_base_dir.ok_or_else(|| anyhow::anyhow!("rootfs base is not configured"))?;
+    let verified = resolve_rootfs_strict(base, ecosystem)?;
+    let source = verified.rootfs_dir.join("etc");
+    let destination = run_dir.join("etc-overlay");
+    copy_directory_tree(&source, &destination)?;
+    std::fs::write(
+        destination.join("resolv.conf"),
+        "nameserver 127.0.0.1\noptions edns0\n",
+    )
+    .context("write sinkhole /etc/resolv.conf")?;
+    Ok(destination)
+}
+
+fn copy_directory_tree(source: &Path, destination: &Path) -> Result<()> {
+    std::fs::create_dir_all(destination)
+        .with_context(|| format!("create overlay dir {}", destination.display()))?;
+    for entry in std::fs::read_dir(source)
+        .with_context(|| format!("read rootfs /etc {}", source.display()))?
+    {
+        let entry = entry?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_directory_tree(&from, &to)?;
+        } else if file_type.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = std::fs::read_link(&from)?;
+                std::os::unix::fs::symlink(target, &to)?;
+            }
+            #[cfg(not(unix))]
+            {
+                anyhow::bail!("rootfs /etc symlink overlay is unsupported on this platform");
+            }
+        } else {
+            std::fs::copy(&from, &to)
+                .with_context(|| format!("copy {} to {}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Per-run scratch directory (removed on drop). The `creg-decoy-` prefix is
 /// stripped by `normalize_volatile_text`, keeping graph digests stable.
 fn sandbox_run_dir() -> Result<tempfile::TempDir> {
@@ -1444,6 +1504,32 @@ pub async fn run_nsjail_sandbox_strict(
     std::fs::create_dir_all(&decoy_home).context("create ephemeral nsjail decoy home")?;
     let canary = CanaryProfile::from_env_run();
     canary.stage_decoy_home(&decoy_home)?;
+
+    // P3-03: only share the caller netns when it has no non-loopback interface.
+    // The sinkhole then answers DNS/TLS/HTTP on loopback and never forwards.
+    let mut sinkhole = if sinkhole_available() {
+        match SinkholeHandle::start().await {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                tracing::warn!("Network sinkhole unavailable; keeping isolated netns: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut etc_overlay = None;
+    if sinkhole.is_some() {
+        match prepare_etc_overlay(rootfs_base_dir, &pkg_id.ecosystem, run_dir.path()) {
+            Ok(path) => etc_overlay = Some(path),
+            Err(error) => {
+                tracing::warn!(
+                    "Cannot prepare sinkhole /etc overlay; keeping isolated netns: {error:#}"
+                );
+                sinkhole = None;
+            }
+        }
+    }
 
     // P2-02: detect the artifact from its bytes, unpack it on the host, and run
     // one nsjail invocation per phase. Unknown formats keep the legacy single
@@ -1516,6 +1602,30 @@ pub async fn run_nsjail_sandbox_strict(
             None
         };
         invocation.trace_path = trace_path.clone();
+        invocation.disable_newnet = sinkhole.is_some();
+        invocation.etc_overlay = etc_overlay.clone();
+        if let Some(etc) = etc_overlay.as_ref() {
+            let passwd_bind = invocation
+                .args
+                .windows(2)
+                .position(|pair| pair[0] == "--bindmount_ro" && pair[1].ends_with(":/etc/passwd"))
+                .context("nsjail argument vector has no /etc/passwd bind")?;
+            // Mount the overlay before /etc/passwd and /etc/group, otherwise it
+            // would hide the per-run identity files.
+            invocation.args.insert(passwd_bind, "--bindmount_ro".into());
+            invocation
+                .args
+                .insert(passwd_bind + 1, format!("{}:/etc", etc.display()));
+            let separator = invocation
+                .args
+                .iter()
+                .position(|arg| arg == "--")
+                .context("nsjail argument vector has no command separator")?;
+            // CLI flags override clone_newnet from the protobuf config.
+            invocation
+                .args
+                .insert(separator, "--disable_clone_newnet".into());
+        }
 
         let phase_started = Instant::now();
         let run = match spawn_bounded(
@@ -1617,6 +1727,12 @@ pub async fn run_nsjail_sandbox_strict(
         if overall_exit == 0 && run.exit_code != 0 {
             overall_exit = run.exit_code;
         }
+    }
+
+    if let Some(sinkhole) = sinkhole.as_ref() {
+        let (events, leaks) = sinkhole.graph_events(&canary);
+        all_events.extend(events);
+        all_leaks.extend(leaks);
     }
 
     let coverage = ExecutionCoverageV1 {

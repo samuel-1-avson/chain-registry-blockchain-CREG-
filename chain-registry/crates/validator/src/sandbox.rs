@@ -316,7 +316,7 @@ async fn detect_engine_status() -> SandboxStatus {
                     degraded: false,
                     note: format!(
                         "Tier 2 nsjail self-test passed (seccomp policy compiles, jail starts, digest-pinned rootfs; seccomp_policy_sha256={policy_sha}; cgroup v2 {cgroup_note}). \
-                         Behavioural telemetry: host-side strace syscalls when installed, seccomp kills and stdio canaries; {advisory}."
+                         Behavioural telemetry: host-side strace syscalls when installed, loopback network sinkhole when the container has only lo, seccomp kills and stdio canaries; {advisory}."
                     ),
                     cgroup_v2: cgroup_v2.clone(),
                     self_test_error: None,
