@@ -1,0 +1,8 @@
+{
+  "name": "creg-probe-npm-grandchild",
+  "version": "0.1.0",
+  "description": "P1-01 probe: shell grandchild attempts a KILL-list syscall (mount).",
+  "main": "index.js",
+  "scripts": { "postinstall": "mount -t tmpfs none /tmp; echo mount-step-finished; exit 3" },
+  "license": "MIT"
+}
