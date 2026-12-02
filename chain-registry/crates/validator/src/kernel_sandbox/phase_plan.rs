@@ -746,6 +746,37 @@ fn unpack_gem(tarball_bytes: &[u8], work_dir: &Path) -> Result<()> {
     write_unpacked_archive(&archive, work_dir)
 }
 
+/// The package tree is scratch space owned by the host user but consumed by
+/// UID 99999. Walk it once and open directory/file permissions so build tools
+/// can create outputs regardless of the host umask.
+fn make_work_tree_writable(root: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = root;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+                .with_context(|| format!("chmod work dir {}", dir.display()))?;
+            for entry in std::fs::read_dir(&dir)
+                .with_context(|| format!("read work dir {}", dir.display()))?
+            {
+                let entry = entry.context("read work entry")?;
+                let file_type = entry.file_type().context("stat work entry")?;
+                if file_type.is_dir() {
+                    pending.push(entry.path());
+                } else if file_type.is_file() {
+                    std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o666))
+                        .with_context(|| format!("chmod work file {}", entry.path().display()))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Prepare the host-side work tree and `/phase` files. Both directories are
 /// passed read-write (`/work`) or read-only (`/phase`) into every phase jail.
 pub fn prepare_host_dirs(
@@ -776,6 +807,11 @@ pub fn prepare_host_dirs(
         }
         HostPayload::None => {}
     }
+
+    // The phase processes run as UID 99999, not as the host user that created
+    // this tree. Make the package scratch writable, otherwise install/build
+    // phases fail with EACCES on hosts whose umask is not permissive.
+    make_work_tree_writable(work_dir)?;
 
     for asset in &plan.assets {
         let path = phase_dir.join(asset.name);
