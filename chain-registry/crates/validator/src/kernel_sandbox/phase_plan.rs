@@ -18,6 +18,9 @@ pub const GUEST_PKG_DIR: &str = "/work/pkg";
 pub const GUEST_CARGO_OUT_DIR: &str = "/work/out";
 pub const GUEST_PY_SITE_DIR: &str = "/work/site";
 pub const GUEST_CARGO_BUILD_SCRIPT: &str = "/tmp/creg-build-script";
+/// Upper bound on metadata members read while planning (WHEEL, gem metadata).
+/// Archives are untrusted; do not let a compressed member grow host memory.
+const MAX_METADATA_BYTES: usize = 1024 * 1024;
 
 /// Artifact kinds whose execution path is implemented by P2-02.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,8 +397,21 @@ fn zip_entry_text(tarball_bytes: &[u8], suffix: &str) -> Option<String> {
         .to_string();
     let mut file = archive.by_name(&name).ok()?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
+    (&mut file)
+        .take(MAX_METADATA_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// PEP 427 wheel name/tag components are restricted; reject anything that could
+/// escape the work directory or turn into shell syntax in a phase command.
+fn safe_wheel_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains("..")
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Derive a valid wheel filename (`{name}-{version}-{tag}.whl`) because pip
@@ -407,11 +423,17 @@ fn wheel_filename(tarball_bytes: &[u8]) -> Option<String> {
         .find(|path| path.ends_with(".dist-info/WHEEL"))?
         .trim_end_matches("/WHEEL")
         .trim_end_matches(".dist-info");
+    if !safe_wheel_component(dist_info) {
+        return None;
+    }
     let wheel_text = zip_entry_text(tarball_bytes, ".dist-info/WHEEL")?;
     let tag = wheel_text
         .lines()
         .find_map(|line| line.strip_prefix("Tag: ").map(str::trim))
         .unwrap_or("py3-none-any");
+    if !safe_wheel_component(tag) {
+        return None;
+    }
     Some(format!("{dist_info}-{tag}.whl"))
 }
 
@@ -496,6 +518,16 @@ fn cargo_manifest_version(toml_text: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// Values exported into the Cargo phase are package-manifest data. Keep them
+/// to Cargo's token alphabet so a crafted manifest cannot add shell syntax to
+/// the host-authored phase command.
+fn safe_cargo_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
 /// Read the gem name from the outer `.gem` `metadata.gz` member.
 fn gem_metadata_name(tarball_bytes: &[u8]) -> Option<String> {
     let mut archive = tar::Archive::new(Cursor::new(tarball_bytes));
@@ -504,7 +536,7 @@ fn gem_metadata_name(tarball_bytes: &[u8]) -> Option<String> {
         if entry.path().ok()?.to_string_lossy() != "metadata.gz" {
             continue;
         }
-        let mut decoder = flate2::read::GzDecoder::new(&mut entry);
+        let mut decoder = flate2::read::GzDecoder::new(&mut entry).take(MAX_METADATA_BYTES as u64);
         let mut text = String::new();
         decoder.read_to_string(&mut text).ok()?;
         return text.lines().find_map(|line| {
@@ -576,7 +608,21 @@ pub fn build_phase_plan(pkg_id: &PackageId, tarball_bytes: &[u8]) -> Result<Phas
                 );
             } else {
                 let name = cargo_manifest_package_name(&manifest_text, &pkg_id.name);
+                let name = if safe_cargo_value(&name) {
+                    name
+                } else {
+                    pkg_id
+                        .name
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        .collect::<String>()
+                };
                 let version = cargo_manifest_version(&manifest_text, &pkg_id.version);
+                let version = if safe_cargo_value(&version) {
+                    version
+                } else {
+                    "0.0.0".into()
+                };
                 phases = vec![cargo_build_script_phase(&name, &version)];
             }
         }
@@ -650,9 +696,12 @@ fn write_unpacked_archive(archive: &creg_unpack::UnpackedArchive, work_dir: &Pat
         }
         let rel_path = Path::new(rel);
         if rel_path.is_absolute()
-            || rel_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                )
+            })
         {
             anyhow::bail!("unsafe unpacked path '{rel}'");
         }
@@ -715,6 +764,12 @@ pub fn prepare_host_dirs(
         HostPayload::TarToPkg => write_unpacked_pkg(tarball_bytes, work_dir)?,
         HostPayload::GemToPkg => unpack_gem(tarball_bytes, work_dir)?,
         HostPayload::CopyArchive(name) => {
+            let mut components = Path::new(name).components();
+            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                || components.next().is_some()
+            {
+                anyhow::bail!("unsafe copy destination '{name}'");
+            }
             let destination = work_dir.join(name);
             std::fs::write(&destination, tarball_bytes)
                 .with_context(|| format!("write {}", destination.display()))?;
@@ -840,6 +895,27 @@ mod tests {
         let gem_plan = build_phase_plan(&gem_pkg, &gem).unwrap();
         assert_eq!(gem_plan.phase_names(), vec!["extconf", "import"]);
         assert_eq!(gem_plan.payload, HostPayload::GemToPkg);
+    }
+
+    #[test]
+    fn wheel_filename_rejects_path_traversal() {
+        use std::io::Write;
+
+        let mut bytes = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut bytes));
+            writer
+                .start_file(
+                    "../evil-1.0.dist-info/WHEEL",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"Tag: py3-none-any\n").unwrap();
+            writer.finish().unwrap();
+        }
+        assert_eq!(wheel_filename(&bytes), None);
+        assert!(safe_wheel_component("m13b-1.0"));
+        assert!(!safe_wheel_component("../evil"));
     }
 
     #[test]
