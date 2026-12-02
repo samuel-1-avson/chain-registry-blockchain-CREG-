@@ -249,11 +249,29 @@ PBKDF2, Shamir — while each run's internal CV stayed under 10%. That is CPU
 clock/power-state drift, not measurement noise and not a code change, and adding
 samples does not remove it.
 
+The shift is not capped at 35%. Repeating `--profile full --suite consensus`
+three times put the 100-validator round in two clearly separate states:
+
+| Run | n100 Ed25519 | n100 hybrid |
+| --- | ---: | ---: |
+| earlier session | 10.77 ms | 172.25 ms |
+| rep 1, same session | 20.19 ms | 370.37 ms |
+| rep 2, same session | 20.59 ms | 372.12 ms |
+
+Within a session the repeats agree to 0.5–2%; across sessions the same binary
+measured **1.9–2.2× slower** on work that is dominated by ML-DSA-44 signing. The
+machine behaves as if it has two clock states (boosted and throttled), and the
+harness cannot tell which one you are in.
+
 What follows from that:
 
 - On laptop hardware, gate at 20–30%, not 10%.
-- For a release gate, record and compare on one machine with a fixed power
-  plan, and name the baseline for that machine class.
+- A **committed `full` baseline is not usable on this machine**: it would be
+  either 2× optimistic or 2× pessimistic depending on the day. Record one only
+  on hardware with a pinned clock (CI runner, fixed power plan), which is why
+  only `reference-quick.json` is committed here and only as a shape reference.
+- Cross-session deltas larger than ~1.5× on signing-heavy work should be treated
+  as machine state until a same-session repeat shows otherwise.
 - A delta is only evidence when the same run's CV is clearly below it **and**
   the movement is not shared by every unrelated primitive.
 
