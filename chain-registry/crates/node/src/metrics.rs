@@ -558,6 +558,17 @@ pub async fn render(state: Arc<RwLock<NodeState>>) -> String {
         "gauge",
         if sandbox.isolated { 1.0 } else { 0.0 },
     );
+    metric(
+        &mut out,
+        "creg_sandbox_self_test_ok",
+        "1 when the startup benign/canary sandbox self-test passed",
+        "gauge",
+        if sandbox.isolated && sandbox.self_test_error.is_none() {
+            1.0
+        } else {
+            0.0
+        },
+    );
     labeled_metric(
         &mut out,
         "creg_sandbox_info",

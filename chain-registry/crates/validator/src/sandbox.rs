@@ -19,7 +19,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// SHA-256 of the seccomp policy file, reported in the sandbox health note so
 /// an operator can pin the exact policy version a validator loaded (D5).
@@ -80,6 +81,31 @@ pub struct SandboxStatus {
 }
 
 static SANDBOX_STATUS: tokio::sync::OnceCell<SandboxStatus> = tokio::sync::OnceCell::const_new();
+static NSJAIL_SELF_TEST_LOOP: OnceLock<()> = OnceLock::new();
+
+/// P2-08: keep the embedded benign/canary self-test fresh while the validator
+/// is running. The startup probe already ran it once; this repeats every six
+/// hours and only logs failures, because health/metrics already reflect the
+/// startup result and a later failure must not silently change the vote.
+fn spawn_nsjail_self_test_loop(
+    seccomp_cfg_path: Option<PathBuf>,
+    rootfs_base_dir: Option<PathBuf>,
+) {
+    if NSJAIL_SELF_TEST_LOOP.set(()).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let interval = Duration::from_secs(6 * 60 * 60);
+        loop {
+            tokio::time::sleep(interval).await;
+            if let Err(reason) =
+                nsjail_self_test(seccomp_cfg_path.as_deref(), rootfs_base_dir.as_deref()).await
+            {
+                tracing::error!("periodic sandbox self-test failed: {reason}");
+            }
+        }
+    });
+}
 
 /// Policy bundles under which sandbox findings count toward the vote. Empty
 /// until a sandbox build has passed the corpus gates and the coordinated
@@ -222,18 +248,24 @@ async fn detect_engine_status() -> SandboxStatus {
         )
         .await
         {
-            Ok(()) => SandboxStatus {
-                engine: "nsjail".into(),
-                dev_bypass,
-                isolated: true,
-                degraded: false,
-                note: format!(
-                    "Tier 2 nsjail self-test passed (seccomp policy compiles, jail starts, digest-pinned rootfs; seccomp_policy_sha256={policy_sha}; cgroup v2 {cgroup_note}). \
-                     Behavioural telemetry is limited to seccomp kills and stdio canaries; {advisory}."
-                ),
-                cgroup_v2: cgroup_v2.clone(),
-                self_test_error: None,
-            },
+            Ok(()) => {
+                spawn_nsjail_self_test_loop(
+                    cfg.nsjail_config_path.clone(),
+                    cfg.rootfs_base_dir.clone(),
+                );
+                SandboxStatus {
+                    engine: "nsjail".into(),
+                    dev_bypass,
+                    isolated: true,
+                    degraded: false,
+                    note: format!(
+                        "Tier 2 nsjail self-test passed (seccomp policy compiles, jail starts, digest-pinned rootfs; seccomp_policy_sha256={policy_sha}; cgroup v2 {cgroup_note}). \
+                         Behavioural telemetry is limited to seccomp kills and stdio canaries; {advisory}."
+                    ),
+                    cgroup_v2: cgroup_v2.clone(),
+                    self_test_error: None,
+                }
+            }
             Err(reason) => {
                 tracing::error!(
                     "Tier 2 nsjail is installed but its self-test failed; packages will not execute: {}",

@@ -29,8 +29,8 @@ use super::phase_plan::{
 };
 use super::schema::{
     coverage_findings, normalize_telemetry_with_coverage, CanaryChannel, ExecutionCoverageV1,
-    ExecutionTier, KernelBehaviorGraphV1, PhaseCoverageV1, RawKernelEvent, TriggerSpecV1,
-    MAX_KERNEL_EVENTS,
+    ExecutionTier, KernelBehaviorGraphV1, KernelViolationCode, PhaseCoverageV1, RawKernelEvent,
+    TriggerSpecV1, MAX_KERNEL_EVENTS,
 };
 use anyhow::{Context, Result};
 use common::{Finding, FindingSeverity, PackageId, PackageManifest};
@@ -1561,10 +1561,78 @@ pub async fn run_nsjail_sandbox_strict(
     })
 }
 
+/// Embedded P2-08 self-test packages. `benign.tgz` is a no-script npm tarball
+/// whose import phase must reach package code with no findings; `canary.tgz`
+/// prints its environment in `postinstall`, so the canary scanner must emit
+/// `KB-CANARY-EXFIL`.
+const SELF_TEST_BENIGN_NPM: &[u8] = include_bytes!("../../tests/fixtures/self-test/benign.tgz");
+const SELF_TEST_CANARY_NPM: &[u8] = include_bytes!("../../tests/fixtures/self-test/canary.tgz");
+
+async fn run_embedded_npm_self_test(
+    bytes: &[u8],
+    package: &str,
+    seccomp_cfg_path: Option<&Path>,
+    rootfs_base_dir: &Path,
+    expect_canary: bool,
+) -> std::result::Result<(), String> {
+    let run_dir = tempfile::tempdir().map_err(|e| format!("self-test tempdir: {e}"))?;
+    let tarball = run_dir.path().join("package.tar.gz");
+    std::fs::write(&tarball, bytes).map_err(|e| format!("self-test tarball: {e}"))?;
+    let outcome = run_nsjail_sandbox_strict(
+        &tarball,
+        &PackageId::new("npm", package, "0.0.0"),
+        seccomp_cfg_path,
+        Some(rootfs_base_dir),
+        512,
+        20,
+        &PackageManifest::default(),
+        &HashSet::new(),
+        &TriggerSpecV1::default(),
+    )
+    .await
+    .map_err(|e| format!("{package} self-test could not run: {e:#}"))?;
+
+    if !outcome
+        .phases
+        .iter()
+        .any(|phase| phase.reached_package_code)
+    {
+        return Err(format!(
+            "{package} self-test never reached package code (exit {})",
+            outcome.exit_code
+        ));
+    }
+    let canary_found = outcome
+        .graph
+        .violations
+        .iter()
+        .any(|violation| violation.code == KernelViolationCode::KbCanaryExfil);
+    if expect_canary {
+        if !canary_found {
+            return Err(format!(
+                "{package} self-test reached code but the canary exfiltration was not reported"
+            ));
+        }
+    } else if !outcome.graph.violations.is_empty() || outcome.exit_code != 0 {
+        return Err(format!(
+            "{package} self-test is not clean: exit={} violations={:?}",
+            outcome.exit_code,
+            outcome
+                .graph
+                .violations
+                .iter()
+                .map(|violation| violation.code.as_str())
+                .collect::<Vec<_>>()
+        ));
+    }
+    Ok(())
+}
+
 /// Runs `/bin/true` through the exact production argument vector (real config,
 /// verified rootfs, same limits) and reports why the jail cannot start, if it
 /// cannot. Used once at startup so health reports what actually works
-/// (SBX-38, plan P0-09).
+/// (SBX-38, plan P0-09). P2-08 adds an embedded benign package and a
+/// canary-exfil package: readiness requires both outcomes, not just `/bin/true`.
 pub async fn nsjail_self_test(
     seccomp_cfg_path: Option<&Path>,
     rootfs_base_dir: Option<&Path>,
@@ -1632,6 +1700,24 @@ pub async fn nsjail_self_test(
             run.exit_code
         ));
     }
+    // P2-08: readiness also requires a benign package to reach code with no
+    // findings and the canary package to be detected.
+    run_embedded_npm_self_test(
+        SELF_TEST_BENIGN_NPM,
+        "creg-self-test-benign",
+        seccomp_cfg_path,
+        base,
+        false,
+    )
+    .await?;
+    run_embedded_npm_self_test(
+        SELF_TEST_CANARY_NPM,
+        "creg-self-test-canary",
+        seccomp_cfg_path,
+        base,
+        true,
+    )
+    .await?;
     // Every run re-verifies the rootfs first, so a run that leaves it
     // unverifiable breaks all later runs. Check that here, where it shows in
     // health, instead of on the next package (found 2026-12-01).
@@ -1669,6 +1755,30 @@ mod tests {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/sandbox/nsjail-seccomp.cfg");
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    #[test]
+    fn embedded_self_test_packages_are_planned_as_npm() {
+        let benign = build_phase_plan(
+            &PackageId::new("npm", "creg-self-test-benign", "0.0.0"),
+            SELF_TEST_BENIGN_NPM,
+        )
+        .expect("benign self-test tarball");
+        assert_eq!(benign.artifact_type, ArtifactType::NpmTarball);
+        assert!(benign
+            .phases
+            .iter()
+            .any(|phase| phase.name == "import" && phase.executes_package_code));
+
+        let canary = build_phase_plan(
+            &PackageId::new("npm", "creg-self-test-canary", "0.0.0"),
+            SELF_TEST_CANARY_NPM,
+        )
+        .expect("canary self-test tarball");
+        assert!(canary
+            .phases
+            .iter()
+            .any(|phase| phase.name == "postinstall" && phase.executes_package_code));
     }
 
     /// SBX-38 regression guard. Names the bundled Kafel (nsjail 3.4) rejects
