@@ -191,6 +191,53 @@ pub fn run(ctx: &mut Ctx) {
         },
     );
 
+    // Hybrid: Ed25519 + ML-DSA-44 over the same message. This is what votes
+    // and publisher authorizations must carry once a HybridOnly height is
+    // active, so its cost and size belong next to the classical path.
+    let hybrid = common::crypto::SigningKey::hybrid_from_seeds(&[7u8; 32], &[9u8; 32]);
+    let hybrid_public = hybrid.public_key();
+    let hybrid_signature = hybrid.sign(message.as_bytes());
+    ctx.scalar(
+        "package",
+        "hybrid_public_key_bytes",
+        "bytes",
+        common::crypto::HYBRID_PUBLIC_KEY_LEN as f64,
+        json!({ "scheme": "hybrid-ed25519-mldsa44-v1" }),
+    );
+    ctx.scalar(
+        "package",
+        "hybrid_signature_bytes",
+        "bytes",
+        common::crypto::HYBRID_SIGNATURE_LEN as f64,
+        json!({ "note": "added to every authorization and vote under HybridOnly" }),
+    );
+    ctx.time(
+        "package",
+        "publish_sign_hybrid",
+        profile.iters(3, 10),
+        profile.samples(5, 5),
+        || {
+            std::hint::black_box(hybrid.sign(std::hint::black_box(message.as_bytes())));
+        },
+    );
+    ctx.time(
+        "package",
+        "publish_verify_hybrid",
+        profile.iters(3, 10),
+        profile.samples(5, 5),
+        || {
+            std::hint::black_box(
+                hybrid_public
+                    .verify(
+                        std::hint::black_box(message.as_bytes()),
+                        std::hint::black_box(&hybrid_signature),
+                        common::crypto::VerifyMode::Strict,
+                    )
+                    .is_ok(),
+            );
+        },
+    );
+
     // Encode of the record is the last publisher-side step before the request
     // leaves; summing the three gives a per-publish preparation rate.
     let encode = ctx.time(
@@ -239,6 +286,18 @@ pub fn run(ctx: &mut Ctx) {
             .verify(message.as_bytes(), &signature)
             .is_ok(),
         "the authorization signature verifies against the publisher key",
+    );
+    ctx.check(
+        "package",
+        "hybrid_signature_verifies",
+        hybrid_public
+            .verify(
+                message.as_bytes(),
+                &hybrid_signature,
+                common::crypto::VerifyMode::Strict,
+            )
+            .is_ok(),
+        "Ed25519 + ML-DSA-44 signature verifies under strict mode",
     );
     ctx.check(
         "package",
