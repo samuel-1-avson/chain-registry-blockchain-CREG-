@@ -168,12 +168,14 @@ directory — no installer, no elevation, ~26 MB of download.
 Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
 `creg-bench run --profile full --suite consensus`:
 
-- **Hybrid PQ activation costs ~18× per PBFT round.** 4 validators: 394 µs
+- **Hybrid PQ activation costs ~16–19× per PBFT round.** 4 validators: 394 µs
   (Ed25519) → 7.4 ms (Ed25519+ML-DSA-44). 50 validators: 5.9 ms → 84 ms.
-  100 validators: 10.8 ms → 172 ms. Per-validator cost goes from ~0.1 ms to
-  ~1.7 ms; ML-DSA-44 signing (~1.1 ms) dominates.
+  100 validators: 10.8–20.2 ms → 172–338 ms. Per-validator cost goes from
+  ~0.1 ms to ~1.7–3.4 ms; ML-DSA-44 signing dominates. The **ratio** is stable
+  across runs (16.0× and 16.7× at 100 validators); the absolute figure doubles
+  with machine state, so quote the ratio and a range, not a single number.
 - **What that means against a block budget**: at 100 validators a hybrid round
-  is 8.6% of a 2 s block, 17% of a 1 s block, 4.3% of a 4 s block. At 4
+  is 9–17% of a 2 s block, 17–34% of a 1 s block, 4–9% of a 4 s block. At 4
   validators it is 0.4% of a 2 s block. That is the trade the activation height
   buys.
 - **Block decode is 7–10× slower than encode** (1.8–2.2 ms vs 170–290 µs for

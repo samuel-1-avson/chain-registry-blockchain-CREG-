@@ -85,6 +85,7 @@ pub fn run_selected(ctx: &mut Ctx, names: &[String]) -> anyhow::Result<()> {
 
     for name in selected {
         eprintln!("[creg-bench] running suite: {}", name);
+        let suite_started = std::time::Instant::now();
         match name.as_str() {
             "system" => system::run(ctx),
             "crypto" => crypto::run(ctx),
@@ -103,6 +104,11 @@ pub fn run_selected(ctx: &mut Ctx, names: &[String]) -> anyhow::Result<()> {
             ),
             other => anyhow::bail!("suite '{}' is listed but not dispatched", other),
         }
+        eprintln!(
+            "[creg-bench] suite {} finished in {:.1}s",
+            name,
+            suite_started.elapsed().as_secs_f64()
+        );
     }
 
     Ok(())
