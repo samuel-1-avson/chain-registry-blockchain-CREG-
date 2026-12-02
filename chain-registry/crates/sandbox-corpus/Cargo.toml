@@ -1,0 +1,15 @@
+[package]
+name = "sandbox-corpus"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic builders for the P1-02 synthetic sandbox corpus (shared by the corpus gates and creg-sandbox-bench)"
+
+[dependencies]
+flate2 = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = "0.4"
+
+[lints]
+workspace = true

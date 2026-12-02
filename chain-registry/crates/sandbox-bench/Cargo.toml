@@ -1,0 +1,30 @@
+[package]
+name = "creg-sandbox-bench"
+version = "0.1.0"
+edition = "2021"
+description = "Live corpus harness for the CREG validator sandbox (P1-04)"
+
+[[bin]]
+name = "creg-sandbox-bench"
+path = "src/main.rs"
+
+[dependencies]
+common = { path = "../common" }
+validator = { path = "../validator" }
+sandbox-corpus = { path = "../sandbox-corpus" }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true }
+wat = "1.201"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true
