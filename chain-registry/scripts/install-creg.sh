@@ -130,7 +130,9 @@ if [[ "$BUILD" -eq 1 ]]; then
   export CREG_SPEC_SIGNING_PUBKEY="${CREG_SPEC_SIGNING_PUBKEY:-3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01}"
   export CREG_RELEASE_VERSION="$VERSION"
   cargo build --locked --release --package chain-registry-cli --bin creg --features common/phase-c-canonical-transactions
+  cargo build --locked --release --package creg-bench --bin creg-bench
   install -m 755 target/release/creg "$INSTALL_DIR/"
+  install -m 755 target/release/creg-bench "$INSTALL_DIR/"
   echo -e "${GREEN}✓ Successfully built and installed to $INSTALL_DIR${NC}"
   exit 0
 fi
@@ -278,6 +280,11 @@ echo -e "${GREEN}✓ SHA-256 integrity verified: ${ACTUAL}${NC}"
 mkdir "$TMP/bin"
 tar -xzf "$TMP/$TARBALL" -C "$TMP/bin"
 chmod 755 "$TMP/bin/creg"
+# The benchmark harness ships alongside creg; older tarballs predate it, so its
+# absence is not an installation failure.
+if [[ -f "$TMP/bin/creg-bench" ]]; then
+  chmod 755 "$TMP/bin/creg-bench"
+fi
 ACTUAL_VERSION="$("$TMP/bin/creg" --version)"
 if [[ "$ACTUAL_VERSION" != "creg ${VERSION#v}" ]]; then
   echo -e "${RED}Release version mismatch: expected ${VERSION#v}, got $ACTUAL_VERSION.${NC}" >&2
@@ -292,6 +299,9 @@ curl -fsSL "${SPEC_HOST}/phase-c/r7/chain-spec.json.sig" -o "$TMP/chain-spec.sep
   --signature "$TMP/chain-spec.sepolia.json.sig" --require-signature \
   --pubkey 3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01
 install -m 755 "$TMP/bin/creg" "$INSTALL_DIR/creg"
+if [[ -f "$TMP/bin/creg-bench" ]]; then
+  install -m 755 "$TMP/bin/creg-bench" "$INSTALL_DIR/creg-bench"
+fi
 install -m 644 "$TMP/chain-spec.sepolia.json" "$CONFIG_DIR/chain-spec.sepolia.json"
 install -m 644 "$TMP/chain-spec.sepolia.json.sig" "$CONFIG_DIR/chain-spec.sepolia.json.sig"
 mkdir -p "$INSTALL_DIR/testnet"

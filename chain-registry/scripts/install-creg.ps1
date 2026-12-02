@@ -85,7 +85,10 @@ if ($BuildFromSource) {
     $env:CREG_RELEASE_VERSION = $Version
     cargo build --locked --release --package chain-registry-cli --bin creg --features common/phase-c-canonical-transactions
     if ($LASTEXITCODE -ne 0) { throw 'CLI compilation failed; installation was not changed.' }
+    cargo build --locked --release --package creg-bench --bin creg-bench
+    if ($LASTEXITCODE -ne 0) { throw 'Benchmark harness compilation failed; installation was not changed.' }
     Copy-Item "target\release\creg.exe" (Join-Path $InstallDir "creg.exe") -Force
+    Copy-Item "target\release\creg-bench.exe" (Join-Path $InstallDir "creg-bench.exe") -Force
     Write-Host "Installed to $InstallDir" -ForegroundColor Green
     exit 0
 }
@@ -186,6 +189,12 @@ $installedCli = Join-Path $InstallDir 'creg.exe'
 $installedSpec = Join-Path $ConfigDir 'chain-spec.sepolia.json'
 $installedSignature = Join-Path $ConfigDir 'chain-spec.sepolia.json.sig'
 Copy-Item -LiteralPath $stagedCli -Destination $installedCli -Force
+# The benchmark harness ships alongside creg; older archives predate it, so its
+# absence is not an installation failure.
+$stagedBench = Join-Path $stageDir 'creg-bench.exe'
+if (Test-Path $stagedBench) {
+    Copy-Item -LiteralPath $stagedBench -Destination (Join-Path $InstallDir 'creg-bench.exe') -Force
+}
 Copy-Item -LiteralPath $stagedSpec -Destination $installedSpec -Force
 Copy-Item -LiteralPath $stagedSignature -Destination $installedSignature -Force
 $installedTestnetDir = Join-Path $InstallDir 'testnet'

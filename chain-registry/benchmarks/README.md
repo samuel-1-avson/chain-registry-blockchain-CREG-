@@ -37,6 +37,13 @@ Results land in `benchmarks/results/<timestamp>-<profile>.json` plus a
 `latest.json` pointer, and the markdown report is printed to stdout (or written
 with `--markdown`).
 
+Release builds ship `creg-bench` beside `creg`, so `creg bench <args>` forwards
+to it verbatim (`creg bench list` == `creg-bench list`). The two binaries must
+live in the same directory; the forwarder refuses to guess. The block-import
+suite is **not** in shipped builds — it needs `--features import-suite`, which
+links the node crate and builds RocksDB from source. Everything else runs
+anywhere.
+
 **Always use `--release`.** The harness refuses to record numbers from a debug
 build unless you pass `--allow-debug`, which is only useful for checking that a
 suite runs.

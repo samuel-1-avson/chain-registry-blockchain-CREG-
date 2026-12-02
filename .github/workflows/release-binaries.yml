@@ -117,6 +117,13 @@ jobs:
             --package chain-registry-cli --bin creg \
             --features common/phase-c-canonical-transactions
 
+      - name: Build benchmark harness (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          cargo build --locked --release \
+            --package creg-bench --bin creg-bench
+
       - name: Build CLI (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
@@ -125,6 +132,13 @@ jobs:
             --package chain-registry-cli --bin creg `
             --features common/phase-c-canonical-transactions
 
+      - name: Build benchmark harness (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          cargo build --locked --release `
+            --package creg-bench --bin creg-bench
+
       - name: Smoke-test binaries and signed chain spec (Unix)
         if: matrix.os != 'windows-latest'
         shell: bash
@@ -132,6 +146,7 @@ jobs:
           set -euo pipefail
           expected="${RELEASE_VERSION#v}"
           test "$(./target/release/creg --version)" = "creg ${expected}"
+          ./target/release/creg bench list > /dev/null
           ./target/release/creg chain-spec validate testnet/phase-c/r7/chain-spec.json \
             --signature testnet/phase-c/r7/chain-spec.json.sig \
             --pubkey "$CREG_SPEC_SIGNING_PUBKEY" --require-signature
@@ -142,6 +157,8 @@ jobs:
         run: |
           $expected = $env:RELEASE_VERSION.TrimStart('v')
           if ((& .\target\release\creg.exe --version) -ne "creg $expected") { throw "creg version does not match $env:RELEASE_VERSION" }
+          & .\target\release\creg.exe bench list | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "creg bench is not wired to creg-bench" }
           .\target\release\creg.exe chain-spec validate testnet\phase-c\r7\chain-spec.json `
             --signature testnet\phase-c\r7\chain-spec.json.sig `
             --pubkey $env:CREG_SPEC_SIGNING_PUBKEY --require-signature
@@ -154,9 +171,10 @@ jobs:
           rm -rf bundle release
           mkdir -p bundle/testnet release
           install -m 0755 target/release/creg bundle/creg
+          install -m 0755 target/release/creg-bench bundle/creg-bench
           install -m 0644 testnet/phase-c/r7/chain-spec.json bundle/testnet/chain-spec.sepolia.json
           install -m 0644 testnet/phase-c/r7/chain-spec.json.sig bundle/testnet/chain-spec.sepolia.json.sig
-          tar -czf "release/chain-registry-${RELEASE_VERSION}-${{ matrix.platform }}.tar.gz" -C bundle creg testnet
+          tar -czf "release/chain-registry-${RELEASE_VERSION}-${{ matrix.platform }}.tar.gz" -C bundle creg creg-bench testnet
 
       - name: Package Windows release
         if: matrix.os == 'windows-latest'
@@ -167,6 +185,7 @@ jobs:
           Remove-Item $bundle,$release -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $bundle,$release,"$bundle\testnet" | Out-Null
           Copy-Item target\release\creg.exe "$bundle\creg.exe"
+          Copy-Item target\release\creg-bench.exe "$bundle\creg-bench.exe"
           Copy-Item testnet\phase-c\r7\chain-spec.json "$bundle\testnet\chain-spec.sepolia.json"
           Copy-Item testnet\phase-c\r7\chain-spec.json.sig "$bundle\testnet\chain-spec.sepolia.json.sig"
           Compress-Archive -Path "$bundle\*" -DestinationPath "$release\chain-registry-$env:RELEASE_VERSION-${{ matrix.platform }}.zip" -CompressionLevel Optimal
@@ -224,6 +243,7 @@ jobs:
               "schema_version": 1,
               "kind": "creg-release-manifest",
               "version": os.environ["RELEASE_VERSION"],
+              "binaries": ["creg", "creg-bench"],
               "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
               "spec_signing_public_key": os.environ["CREG_SPEC_SIGNING_PUBKEY"],
               "chain_spec_sha256": os.environ["SPEC_SHA256"],
@@ -295,6 +315,7 @@ jobs:
           bash scripts/install-creg.sh --version "$RELEASE_VERSION"
           export PATH="$INSTALL_DIR:$PATH"
           creg --version
+          creg bench list | grep -q '^suites:'
           creg chain-spec validate "$INSTALL_DIR/testnet/chain-spec.sepolia.json" \
             --signature "$INSTALL_DIR/testnet/chain-spec.sepolia.json.sig" \
             --pubkey "$CREG_SPEC_SIGNING_PUBKEY" --require-signature
@@ -309,6 +330,8 @@ jobs:
           $installDir = Join-Path $env:RUNNER_TEMP "creg-bin"
           .\scripts\install-creg.ps1 -Version $env:RELEASE_VERSION -InstallDir $installDir
           & (Join-Path $installDir "creg.exe") --version
+          & (Join-Path $installDir "creg.exe") bench list | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "installed creg bench is not wired to creg-bench" }
           & (Join-Path $installDir "creg.exe") chain-spec validate `
             (Join-Path $installDir "testnet\chain-spec.sepolia.json") `
             --signature (Join-Path $installDir "testnet\chain-spec.sepolia.json.sig") `
