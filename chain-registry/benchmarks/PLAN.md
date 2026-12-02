@@ -62,7 +62,7 @@ also the only task that changes consensus-path code, so it lands alone.
 
 | Task | Deliverable | Acceptance | Effort |
 | --- | --- | --- | --- |
-| D1 | Publish-mode preflight | Clear failure when the key is unstaked; classified rejection reasons; docs for producing a staked key | 1 d |
+| D1 ✅ | Publish-mode preflight | One signed request before load: unstaked key exits 1 naming the address and contract; accepted key runs with nonce 0 consumed. Verified against 403-stake and 200 stubs | done |
 | D2 | Disposable lab launcher | `creg-soak lab --nodes 3` spawns `creg-node` processes, waits ready, runs load, tears down, keeps logs | 2 d |
 
 D2 is blocked on nothing except disk space (currently ~48 GB free). It unblocks

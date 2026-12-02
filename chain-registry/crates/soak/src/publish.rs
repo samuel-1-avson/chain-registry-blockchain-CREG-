@@ -157,6 +157,7 @@ pub async fn run(options: PublishOptions) -> Result<()> {
         "duration must be at least one second"
     );
     anyhow::ensure!(options.rate > 0.0, "rate must be positive");
+    anyhow::ensure!(!options.nodes.is_empty(), "at least one --node is required");
     let seed: [u8; 32] = hex::decode(options.publisher_seed.trim())
         .context("--publisher-seed must be 64 hex characters")?
         .as_slice()
@@ -200,6 +201,57 @@ pub async fn run(options: PublishOptions) -> Result<()> {
     let rejected = Arc::new(AtomicU64::new(0));
     let failures = Arc::new(AtomicU64::new(0));
     let first_rejections: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Preflight: one signed request tells us whether this publisher can be
+    // admitted at all. Without it, an unstaked key spends the whole soak
+    // collecting 403s and reports a rejection rate instead of an admission
+    // latency - a measurement of the wrong thing.
+    {
+        let request = signed_request(
+            0,
+            &ed25519,
+            &evm,
+            &options.chain_id,
+            &options.staking_contract,
+            &options.genesis_hash,
+        );
+        let endpoint = format!(
+            "{}/v1/publisher/packages",
+            options.nodes[0].trim_end_matches('/')
+        );
+        let response = client
+            .post(&endpoint)
+            .json(&request)
+            .send()
+            .await
+            .with_context(|| format!("preflight request to {endpoint} failed"))?;
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        if status.is_success() {
+            println!("preflight accepted: the key is admitted (one publish consumed)");
+            sent.fetch_add(1, Ordering::Relaxed);
+            accepted.fetch_add(1, Ordering::Relaxed);
+        } else if status == reqwest::StatusCode::FORBIDDEN
+            && body.to_ascii_lowercase().contains("stake")
+        {
+            anyhow::bail!(
+                "preflight rejected: publisher {} has no on-chain stake.\n\
+                 Fund and stake that address on the network's staking contract ({}),\n\
+                 or pass --evm-key-file with the key of an already-staked EOA.\n\
+                 node said: {}",
+                publisher_address,
+                options.staking_contract,
+                body.chars().take(400).collect::<String>()
+            );
+        } else {
+            anyhow::bail!(
+                "preflight rejected with HTTP {status}; a soak would measure rejections, not admission.\n\
+                 node said: {}",
+                body.chars().take(400).collect::<String>()
+            );
+        }
+    }
+
 
     let deadline = Instant::now() + Duration::from_secs(options.duration_secs);
     let period = Duration::from_secs_f64(1.0 / (options.rate / options.concurrency.max(1) as f64));
