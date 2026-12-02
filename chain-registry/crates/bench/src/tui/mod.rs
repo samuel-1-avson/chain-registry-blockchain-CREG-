@@ -1,22 +1,28 @@
-//! Live terminal dashboard for a benchmark run.
+//! Live terminal dashboard for a benchmark run, and a viewer for recorded ones.
 //!
 //! The harness stays authoritative: this module only consumes [`BenchEvent`]s
 //! that were emitted after each metric or check was already recorded, and draws
 //! them. It never touches a timing path, so a run watched here produces the
 //! same JSON as a headless run.
 //!
-//! Layout:
+//! Two modes share one layout:
+//!
+//! - **live**: `creg-bench tui` runs the suites and paints them as they land.
+//! - **replay**: `creg-bench tui --replay run.json [--baseline base.json]`
+//!   loads a recorded run and, with a baseline, the comparison verdicts.
 //!
 //! ```text
 //!  CREG benchmark · quick · 8f9c3a1          elapsed 02:41   3/8 suites
 //!  [=========================================-----------------------------]
 //!  suites            | metrics
 //!  ------------------|------------------------------------------------------
-//!  checks            | PASS / FAIL lines
-//!  q quit · space pause · ↑↓ scroll
+//!  checks / compare  | PASS lines, or baseline vs current with verdicts
+//!  q quit · space pause · tab switch · ↑↓ scroll
 //! ```
 
 use crate::events::BenchEvent;
+use crate::report;
+use crate::Verdict;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -38,6 +44,8 @@ pub struct Header {
     pub label: Option<String>,
     pub commit: String,
     pub suites: Vec<String>,
+    /// Set in replay mode: replaces "profile · commit" with the run identity.
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,10 +55,18 @@ enum SuiteState {
     Done,
 }
 
+/// Which pane occupies the bottom region.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BottomView {
+    Checks,
+    Compare,
+}
+
 struct SuiteRow {
     name: String,
     state: SuiteState,
     elapsed_ms: Option<f64>,
+    metrics: usize,
 }
 
 struct MetricRow {
@@ -65,15 +81,29 @@ struct CheckRow {
     passed: bool,
 }
 
+/// One row of the baseline comparison, already formatted for display.
+struct CompareView {
+    key: String,
+    baseline: String,
+    current: String,
+    change: String,
+    verdict: Verdict,
+}
+
 struct App {
     header: Header,
     suites: Vec<SuiteRow>,
     metrics: Vec<MetricRow>,
     checks: Vec<CheckRow>,
+    compare: Vec<CompareView>,
     notes: Vec<String>,
     started: Instant,
+    /// In replay the run's own duration replaces the wall clock.
+    fixed_elapsed: Option<Duration>,
     /// Rows scrolled back from the newest metric.
     scroll_back: usize,
+    scroll_compare: usize,
+    bottom: BottomView,
     paused: bool,
     finished: Option<String>,
     failure: Option<String>,
@@ -88,6 +118,7 @@ impl App {
                 name: name.clone(),
                 state: SuiteState::Pending,
                 elapsed_ms: None,
+                metrics: 0,
             })
             .collect();
         Self {
@@ -95,12 +126,122 @@ impl App {
             suites,
             metrics: Vec::new(),
             checks: Vec::new(),
+            compare: Vec::new(),
             notes: Vec::new(),
             started: Instant::now(),
+            fixed_elapsed: None,
             scroll_back: 0,
+            scroll_compare: 0,
+            bottom: BottomView::Checks,
             paused: false,
             finished: None,
             failure: None,
+        }
+    }
+
+    /// Build the dashboard from a recorded run, optionally compared against a
+    /// baseline. Nothing is measured here: the JSON is the source of truth.
+    fn replay(
+        run: &crate::RunResult,
+        baseline: Option<&crate::RunResult>,
+        threshold_pct: f64,
+    ) -> Self {
+        let mut app = Self::new(Header {
+            profile: run.run.profile.clone(),
+            label: run.run.label.clone(),
+            commit: run
+                .run
+                .git
+                .commit
+                .as_deref()
+                .map(|commit| commit[..commit.len().min(7)].to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+            suites: Vec::new(),
+            title: Some(format!(
+                "{} · {} · {}",
+                run.run.id, run.run.profile, run.run.started_at
+            )),
+        });
+        app.fixed_elapsed = Some(Duration::from_millis(run.run.duration_ms));
+        app.finished = Some(format!(
+            "{} metrics · {} checks ({} failed)",
+            run.metrics.len(),
+            run.checks.len(),
+            run.checks.iter().filter(|check| !check.passed).count()
+        ));
+
+        for metric in &run.metrics {
+            match app.suites.iter_mut().find(|row| row.name == metric.suite) {
+                Some(row) => {
+                    row.metrics += 1;
+                    row.state = SuiteState::Done;
+                }
+                None => app.suites.push(SuiteRow {
+                    name: metric.suite.clone(),
+                    state: SuiteState::Done,
+                    elapsed_ms: None,
+                    metrics: 1,
+                }),
+            }
+
+            app.metrics.push(MetricRow {
+                key: format!("{}.{}", metric.suite, metric.name),
+                value: human_value(&metric.unit, metric.value),
+                cv: metric.stats.cv_pct,
+                rate: human_rate(metric.ops_per_sec),
+            });
+        }
+
+        for check in &run.checks {
+            app.checks.push(CheckRow {
+                key: format!("{}.{}", check.suite, check.name),
+                passed: check.passed,
+            });
+        }
+
+        if let Some(baseline) = baseline {
+            app.compare = report::compare(baseline, run, threshold_pct)
+                .into_iter()
+                .map(|row| CompareView {
+                    key: row.key,
+                    baseline: report::format_value(&row.unit, row.baseline),
+                    current: report::format_value(&row.unit, row.current),
+                    change: if row.ratio.is_finite() {
+                        format!("{:+.1}%", (row.ratio - 1.0) * 100.0)
+                    } else {
+                        "-".to_string()
+                    },
+                    verdict: row.verdict,
+                })
+                .collect();
+            app.bottom = BottomView::Compare;
+        }
+
+        app
+    }
+
+    fn toggle_bottom(&mut self) {
+        if self.compare.is_empty() {
+            return;
+        }
+        self.bottom = match self.bottom {
+            BottomView::Checks => BottomView::Compare,
+            BottomView::Compare => BottomView::Checks,
+        };
+    }
+
+    fn scroll_up(&mut self) {
+        match self.bottom {
+            BottomView::Checks => self.scroll_back = self.scroll_back.saturating_add(1),
+            // Compare rows scroll from the top, so "up" means a smaller offset.
+            BottomView::Compare => self.scroll_compare = self.scroll_compare.saturating_sub(1),
+        }
+    }
+
+    fn scroll_down(&mut self) {
+        match self.bottom {
+            BottomView::Checks => self.scroll_back = self.scroll_back.saturating_sub(1),
+            BottomView::Compare => self.scroll_compare = self.scroll_compare.saturating_add(1),
         }
     }
 
@@ -115,6 +256,7 @@ impl App {
                         name,
                         state: SuiteState::Running,
                         elapsed_ms: None,
+                        metrics: 0,
                     });
                 }
             }
@@ -127,6 +269,9 @@ impl App {
                 cv_pct,
                 ..
             } => {
+                if let Some(row) = self.suites.iter_mut().find(|row| row.name == suite) {
+                    row.metrics += 1;
+                }
                 self.metrics.push(MetricRow {
                     key: format!("{suite}.{name}"),
                     value: human_value(&unit, value),
@@ -217,21 +362,78 @@ pub fn run(receiver: Receiver<BenchEvent>, header: Header) -> anyhow::Result<()>
     terminal.hide_cursor()?;
 
     let mut app = App::new(header);
+    event_loop(&mut terminal, &mut app, Some(&receiver))?;
+
+    drop(terminal);
+    drop(guard);
+    Ok(())
+}
+
+/// Browse a recorded run, optionally compared against a baseline.
+pub fn replay(
+    run: &crate::RunResult,
+    baseline: Option<&crate::RunResult>,
+    threshold_pct: f64,
+) -> anyhow::Result<()> {
+    if !std::io::stdout().is_tty() {
+        anyhow::bail!(
+            "the dashboard needs an interactive terminal; stdout is not a TTY. \
+             Use `creg-bench compare` for line output."
+        );
+    }
+
+    let mut app = App::replay(run, baseline, threshold_pct);
+
+    enable_raw_mode()?;
+    let mut stdout = std::io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let guard = TerminalGuard;
+
+    let backend = CrosstermBackend::new(std::io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+    terminal.hide_cursor()?;
+
+    event_loop(&mut terminal, &mut app, None)?;
+
+    drop(terminal);
+    drop(guard);
+    Ok(())
+}
+
+/// Render a replayed run to plain text: no TTY, no ANSI, exact layout.
+pub fn replay_text(
+    run: &crate::RunResult,
+    baseline: Option<&crate::RunResult>,
+    threshold_pct: f64,
+    width: u16,
+    height: u16,
+) -> String {
+    let app = App::replay(run, baseline, threshold_pct);
+    render_text(&app, width, height)
+}
+
+fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut App,
+    receiver: Option<&Receiver<BenchEvent>>,
+) -> anyhow::Result<()> {
     let mut last_draw = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
 
     loop {
         let mut dirty = false;
-        while let Ok(event) = receiver.try_recv() {
-            app.apply(event);
-            dirty = true;
+        if let Some(receiver) = receiver {
+            while let Ok(event) = receiver.try_recv() {
+                app.apply(event);
+                dirty = true;
+            }
         }
 
         // Ten frames a second is plenty for a benchmark and keeps the UI thread
         // from competing with the measurement thread.
         if dirty || last_draw.elapsed() >= Duration::from_millis(100) {
-            terminal.draw(|frame| ui(frame, &app))?;
+            terminal.draw(|frame| ui(frame, app))?;
             last_draw = Instant::now();
         }
 
@@ -241,8 +443,9 @@ pub fn run(receiver: Receiver<BenchEvent>, header: Header) -> anyhow::Result<()>
                     match key.code {
                         KeyCode::Char('q') | KeyCode::Esc => break,
                         KeyCode::Char(' ') => app.paused = !app.paused,
-                        KeyCode::Up => app.scroll_back = app.scroll_back.saturating_add(1),
-                        KeyCode::Down => app.scroll_back = app.scroll_back.saturating_sub(1),
+                        KeyCode::Tab => app.toggle_bottom(),
+                        KeyCode::Up | KeyCode::Char('k') => app.scroll_up(),
+                        KeyCode::Down | KeyCode::Char('j') => app.scroll_down(),
                         _ => {}
                     }
                 }
@@ -250,8 +453,6 @@ pub fn run(receiver: Receiver<BenchEvent>, header: Header) -> anyhow::Result<()>
         }
     }
 
-    drop(terminal);
-    drop(guard);
     Ok(())
 }
 
@@ -339,7 +540,10 @@ fn ui(frame: &mut Frame, app: &App) {
         .split(chunks[1]);
     suites_pane(frame, app, body[0]);
     metrics_pane(frame, app, body[1]);
-    checks_pane(frame, app, chunks[2]);
+    match app.bottom {
+        BottomView::Checks => checks_pane(frame, app, chunks[2]),
+        BottomView::Compare => compare_pane(frame, app, chunks[2]),
+    }
     footer(frame, app, chunks[3]);
 }
 
@@ -356,7 +560,10 @@ fn header(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(inner);
 
-    let elapsed = app.started.elapsed().as_secs();
+    let elapsed = app
+        .fixed_elapsed
+        .unwrap_or_else(|| app.started.elapsed())
+        .as_secs();
     let elapsed = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
     let running = app.running_suite().unwrap_or("-");
     let label = app
@@ -379,11 +586,13 @@ fn header(frame: &mut Frame, app: &App, area: Rect) {
         )
     };
 
+    let identity = app
+        .header
+        .title
+        .clone()
+        .unwrap_or_else(|| format!("{} · {}", app.header.profile, app.header.commit));
     let line = Line::from(vec![
-        Span::styled(
-            format!("{} · {}", app.header.profile, app.header.commit),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled(identity, Style::default().fg(Color::DarkGray)),
         Span::raw(label),
         Span::styled(
             format!("   elapsed {elapsed}   "),
@@ -394,7 +603,11 @@ fn header(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(line), rows[0]);
 
     let total = app.suites.len().max(1);
-    let ratio = app.done_suites() as f64 / total as f64;
+    let ratio = if app.fixed_elapsed.is_some() {
+        1.0
+    } else {
+        app.done_suites() as f64 / total as f64
+    };
     let gauge = Gauge::default()
         .gauge_style(Style::default().fg(Color::Cyan))
         .ratio(ratio.clamp(0.0, 1.0))
@@ -412,10 +625,10 @@ fn suites_pane(frame: &mut Frame, app: &App, area: Rect) {
                 SuiteState::Running => ("▶", Color::Yellow),
                 SuiteState::Done => ("✓", Color::Green),
             };
-            let elapsed = row
-                .elapsed_ms
-                .map(|ms| format!("{:>7.1}s", ms / 1000.0))
-                .unwrap_or_else(|| "       -".to_string());
+            let elapsed = match row.elapsed_ms {
+                Some(ms) => format!("{:>7.1}s", ms / 1000.0),
+                None => format!("{:>5} m", row.metrics),
+            };
             let name_style = if row.state == SuiteState::Pending {
                 Style::default().fg(Color::DarkGray)
             } else {
@@ -540,11 +753,90 @@ fn checks_pane(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(visible), inner);
 }
 
+/// Baseline comparison pane: what changed, by how much, and whether the change
+/// is larger than the two runs' own noise.
+fn compare_pane(frame: &mut Frame, app: &App, area: Rect) {
+    let count = |verdict: Verdict| {
+        app.compare
+            .iter()
+            .filter(|row| row.verdict == verdict)
+            .count()
+    };
+    let block = Block::default().borders(Borders::ALL).title(format!(
+        " compare vs baseline · {} improved · {} regressed · {} unstable ",
+        count(Verdict::Improved),
+        count(Verdict::Regressed),
+        count(Verdict::Unstable)
+    ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if app.compare.is_empty() {
+        frame.render_widget(
+            Paragraph::new("no baseline loaded: pass --baseline <run.json>"),
+            inner,
+        );
+        return;
+    }
+
+    let visible = inner.height.saturating_sub(1) as usize;
+    let max_offset = app.compare.len().saturating_sub(visible);
+    let offset = app.scroll_compare.min(max_offset);
+
+    let rows: Vec<Row> = app
+        .compare
+        .iter()
+        .skip(offset)
+        .take(visible)
+        .map(|row| {
+            Row::new(vec![
+                Cell::from(row.key.clone()),
+                Cell::from(row.baseline.clone()),
+                Cell::from(row.current.clone()),
+                Cell::from(row.change.clone()),
+                Cell::from(row.verdict.as_str())
+                    .style(Style::default().fg(verdict_color(row.verdict))),
+            ])
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(24),
+            Constraint::Length(14),
+            Constraint::Length(14),
+            Constraint::Length(9),
+            Constraint::Length(9),
+        ],
+    )
+    .column_spacing(1)
+    .header(
+        Row::new(vec!["metric", "baseline", "current", "change", "verdict"]).style(
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        ),
+    );
+    frame.render_widget(table, inner);
+}
+
+fn verdict_color(verdict: Verdict) -> Color {
+    match verdict {
+        Verdict::Improved => Color::Green,
+        Verdict::Regressed => Color::Red,
+        Verdict::Unstable => Color::Yellow,
+        Verdict::New => Color::Cyan,
+        Verdict::Removed => Color::Magenta,
+        Verdict::Stable => Color::DarkGray,
+    }
+}
+
 fn footer(frame: &mut Frame, app: &App, area: Rect) {
-    let hint = if app.finished.is_some() {
-        " q quit "
-    } else {
+    let hint = if app.compare.is_empty() {
         " q quit · space pause · ↑↓ scroll "
+    } else {
+        " q quit · space pause · tab checks/compare · ↑↓ scroll "
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(

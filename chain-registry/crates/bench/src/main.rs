@@ -98,6 +98,15 @@ struct TuiOptions {
     /// Render the final dashboard frame as text here and exit (no TTY needed).
     #[arg(long, value_name = "PATH")]
     snapshot: Option<PathBuf>,
+    /// Replay a recorded run instead of measuring one.
+    #[arg(long, value_name = "PATH")]
+    replay: Option<PathBuf>,
+    /// Baseline to compare against when replaying.
+    #[arg(long, value_name = "PATH", requires = "replay")]
+    baseline: Option<PathBuf>,
+    /// Smallest change treated as real when comparing, in percent.
+    #[arg(long, default_value_t = 10.0, requires = "replay")]
+    threshold_pct: f64,
 }
 
 #[derive(Args)]
@@ -297,6 +306,37 @@ fn perform_run(
 }
 
 fn tui(options: TuiOptions) -> anyhow::Result<i32> {
+    if let Some(path) = &options.replay {
+        let run = report::read_json(path).with_context(|| format!("read {}", path.display()))?;
+        let baseline = match &options.baseline {
+            Some(path) => Some(
+                report::read_json(path)
+                    .with_context(|| format!("read baseline {}", path.display()))?,
+            ),
+            None => None,
+        };
+
+        if let Some(snapshot) = &options.snapshot {
+            let text = creg_bench::tui::replay_text(
+                &run,
+                baseline.as_ref(),
+                options.threshold_pct,
+                120,
+                40,
+            );
+            if let Some(parent) = snapshot.parent() {
+                std::fs::create_dir_all(parent).ok();
+            }
+            std::fs::write(snapshot, text)
+                .with_context(|| format!("write snapshot to {}", snapshot.display()))?;
+            println!("snapshot written to {}", snapshot.display());
+            return Ok(0);
+        }
+
+        creg_bench::tui::replay(&run, baseline.as_ref(), options.threshold_pct)?;
+        return Ok(0);
+    }
+
     let profile = Profile::parse(&options.profile).ok_or_else(|| {
         anyhow!(
             "unknown profile '{}' (expected quick or full)",
@@ -329,6 +369,7 @@ fn tui(options: TuiOptions) -> anyhow::Result<i32> {
         label: options.label.clone(),
         commit,
         suites: suite_names,
+        title: None,
     };
 
     let run_options = RunOptions {

@@ -79,6 +79,27 @@ block the measurement thread.
 TTY, no ANSI. That is how the layout is verified in CI and how frames are
 captured for docs.
 
+### Replaying a recorded run
+
+`tui --replay <run.json>` opens a recorded run instead of measuring one, and
+`--baseline <base.json>` adds the comparison pane:
+
+```bash
+creg-bench tui --replay benchmarks/results/latest.json \
+               --baseline benchmarks/baselines/reference-quick.json \
+               --threshold-pct 20
+```
+
+The compare pane lists baseline, current, change and verdict per metric, coloured
+by verdict (green improved, red regressed, yellow unstable, cyan new, magenta
+removed). `tab` switches between it and the checks pane, `↑↓`/`j k` scroll.
+`unstable` rows are the honest ones: the change is inside the two runs' own
+noise, so it is shown and not judged. `--snapshot` works in replay too, which is
+how the comparison layout is tested without a terminal.
+
+The replay view reads the same JSON `report::compare` reads, so the numbers in
+the pane and in `creg-bench compare` cannot drift apart.
+
 ## Comparing against a baseline
 
 ```bash
