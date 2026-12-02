@@ -1,0 +1,8 @@
+{
+  "name": "creg-probe-npm-marker",
+  "version": "0.1.0",
+  "description": "P1-01 benign probe: postinstall writes markers.",
+  "main": "index.js",
+  "scripts": { "postinstall": "node postinstall.js" },
+  "license": "MIT"
+}
