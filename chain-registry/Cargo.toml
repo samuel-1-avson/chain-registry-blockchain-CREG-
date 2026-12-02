@@ -19,6 +19,8 @@ members = [
     "crates/zone-ipc",
     "crates/ai-config",
     "crates/dev-cli",
+    "crates/sandbox-corpus",
+    "crates/sandbox-bench",
     "crates/gateway",
     "crates/l1-tx",
     "crates/registry-view",

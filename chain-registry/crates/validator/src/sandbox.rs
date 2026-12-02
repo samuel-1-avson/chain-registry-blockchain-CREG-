@@ -279,6 +279,7 @@ pub struct SandboxMetrics {
 }
 
 /// Sandbox configuration limits & deterministic cache inputs.
+#[derive(Debug, Clone)]
 pub struct SandboxConfig {
     /// Wall-clock timeout for install + hooks (seconds).
     pub timeout_secs: u64,
@@ -296,6 +297,9 @@ pub struct SandboxConfig {
     pub policy_bundle_id: String,
     /// Deterministic trigger input vector (`VNA-17`).
     pub trigger_spec: TriggerSpecV1,
+    /// Skip the in-process result cache. Corpus/benchmark runs need to observe
+    /// every execution; production callers keep this `false`.
+    pub bypass_cache: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +355,7 @@ impl Default for SandboxConfig {
             tarball_hash: None,
             policy_bundle_id: AnalysisBundleSet::current().policy_bundle_id,
             trigger_spec: TriggerSpecV1::default(),
+            bypass_cache: false,
         }
     }
 }
@@ -597,10 +602,25 @@ pub async fn run_with_trigger(
 ) -> Result<SandboxResult> {
     trigger_spec.validate()?;
 
-    let mut config = SandboxConfig {
+    let config = SandboxConfig {
         trigger_spec: trigger_spec.clone(),
         ..SandboxConfig::default()
     };
+    run_with_config(pkg_id, tarball_bytes, manifest, config).await
+}
+
+/// Run Stage 2 with an explicit configuration.
+///
+/// `SandboxConfig::bypass_cache` is intended for corpus/benchmark runs that
+/// must observe every execution instead of replaying an in-process cached
+/// result; production callers keep the default (`false`).
+pub async fn run_with_config(
+    pkg_id: &common::PackageId,
+    tarball_bytes: &[u8],
+    manifest: &PackageManifest,
+    mut config: SandboxConfig,
+) -> Result<SandboxResult> {
+    config.trigger_spec.validate()?;
     let start_time = Instant::now();
 
     let cache_key = compute_sandbox_cache_key(
@@ -615,10 +635,12 @@ pub async fn run_with_trigger(
     );
     config.tarball_hash = Some(cache_key.clone());
 
-    if let Ok(cache) = RESULT_CACHE.lock() {
-        if let Some(cached) = cache.get(&cache_key) {
-            tracing::info!("Sandbox result cache HIT for {}", pkg_id);
-            return Ok(cached.clone());
+    if !config.bypass_cache {
+        if let Ok(cache) = RESULT_CACHE.lock() {
+            if let Some(cached) = cache.get(&cache_key) {
+                tracing::info!("Sandbox result cache HIT for {}", pkg_id);
+                return Ok(cached.clone());
+            }
         }
     }
 
@@ -640,7 +662,7 @@ pub async fn run_with_trigger(
             &tarball_path,
             manifest,
             &resolved_ips,
-            trigger_spec,
+            &config.trigger_spec,
             config.timeout_secs,
         )
         .await;
@@ -652,7 +674,9 @@ pub async fn run_with_trigger(
             outcome.wall_time_ms,
             Vec::new(),
         );
-        cache_result(&cache_key, &result);
+        if !config.bypass_cache {
+            cache_result(&cache_key, &result);
+        }
         return Ok(result);
     }
 
@@ -671,7 +695,7 @@ pub async fn run_with_trigger(
             config.timeout_secs,
             manifest,
             &resolved_ips,
-            trigger_spec,
+            &config.trigger_spec,
         )
         .await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -682,7 +706,9 @@ pub async fn run_with_trigger(
             outcome.wall_time_ms,
             outcome.extra_findings,
         );
-        cache_result(&cache_key, &result);
+        if !config.bypass_cache {
+            cache_result(&cache_key, &result);
+        }
         return Ok(result);
     }
 
@@ -708,7 +734,9 @@ pub async fn run_with_trigger(
             },
             ..wasm_result
         };
-        cache_result(&cache_key, &result);
+        if !config.bypass_cache {
+            cache_result(&cache_key, &result);
+        }
         return Ok(result);
     }
 

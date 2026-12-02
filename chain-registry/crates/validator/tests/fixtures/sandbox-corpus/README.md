@@ -10,9 +10,13 @@ the behaviour being measured.
 
 Layout: one directory per case (`m01`…`m15` from audit §10.2, plus benign
 controls `c1`…`c3`), each with `case.json` (ecosystem, artifact, phase,
-expected finding codes, which of them today's tier is expected to cover) and a
-`package/` source tree. Artifacts are built deterministically at test time by
-`tests/sandbox_corpus.rs` (same bytes on every host); nothing prebuilt is
-committed. Execution of the corpus against a live sandbox is the P1-04
-harness's job and only ever runs on the dedicated test box (P1-00) inside the
-jail.
+expected finding codes, which of them today's tier is expected to cover, and
+an optional truthful `manifest` for controls) and a `pkg/` source tree.
+M10 is split into `m10-output-flood` (stdout, expected miss because npm
+swallows successful postinstall stdout) and `m10b-output-flood-stderr` (the
+stderr channel forwarded on failure; covered by the bounded capture). M13 is
+split into sdist/wheel. Artifacts are built deterministically at test time by
+`crates/sandbox-corpus` (shared with the P1-04 harness; same bytes on every
+host); nothing prebuilt is committed. Execution of the corpus against a live
+sandbox is the P1-04 harness's job and only ever runs on the dedicated test box
+(P1-00) inside the jail.

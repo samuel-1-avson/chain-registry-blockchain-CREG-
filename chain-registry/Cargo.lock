@@ -2638,6 +2638,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "creg-sandbox-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "common",
+ "futures",
+ "libc",
+ "sandbox-corpus",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "validator",
+ "wat",
+]
+
+[[package]]
 name = "creg-unpack"
 version = "0.1.0"
 dependencies = [
@@ -7956,6 +7976,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox-corpus"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9801,6 +9832,7 @@ dependencies = [
  "once_cell",
  "pgp",
  "reqwest",
+ "sandbox-corpus",
  "serde",
  "serde_json",
  "sha2 0.10.9",
