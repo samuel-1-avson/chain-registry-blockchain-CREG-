@@ -1,6 +1,8 @@
 // validator_api handlers, moved verbatim from api.rs (WP-5.1).
 
 use super::*;
+#[cfg(test)]
+use alloy::primitives::keccak256;
 
 pub(crate) async fn receive_admission_attestation(
     State(state): State<SharedState>,
@@ -105,31 +107,7 @@ pub(crate) fn node_chain_id(config: &crate::config::NodeConfig) -> String {
     }
 }
 
-pub(crate) fn parse_ecdsa_signature_bytes(signature_hex: &str) -> Result<[u8; 65], String> {
-    let normalized = signature_hex.trim().trim_start_matches("0x");
-    let decoded =
-        hex::decode(normalized).map_err(|_| "EVM signature must be valid hex".to_string())?;
-    if decoded.len() != 65 {
-        return Err(format!(
-            "EVM signature must be 65 bytes (130 hex chars), got {} bytes",
-            decoded.len()
-        ));
-    }
-    let mut bytes = [0u8; 65];
-    bytes.copy_from_slice(&decoded);
-    Ok(bytes)
-}
-
-pub(crate) fn normalize_recovery_id(v: u8) -> Result<RecoveryId, String> {
-    let normalized = match v {
-        0 | 1 => v,
-        27 | 28 => v - 27,
-        _ => return Err(format!("Unsupported EVM signature recovery id: {v}")),
-    };
-    RecoveryId::from_byte(normalized)
-        .ok_or_else(|| format!("Invalid EVM signature recovery id: {normalized}"))
-}
-
+#[cfg(test)]
 pub(crate) fn ethereum_personal_message_digest(message: &str) -> alloy::primitives::B256 {
     let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
     let mut bytes = Vec::with_capacity(prefix.len() + message.len());
@@ -138,24 +116,15 @@ pub(crate) fn ethereum_personal_message_digest(message: &str) -> alloy::primitiv
     keccak256(bytes)
 }
 
+/// The recovery itself lives in `package_admission`, which owns the copy on the
+/// per-transaction path. A second implementation here meant two places to fix
+/// and two curve libraries to keep in step.
 pub(crate) fn recover_evm_personal_signer(
     message: &str,
     signature_hex: &str,
 ) -> Result<String, String> {
-    let digest = ethereum_personal_message_digest(message);
-    let bytes = parse_ecdsa_signature_bytes(signature_hex)?;
-    let recovery_id = normalize_recovery_id(bytes[64])?;
-    let signature = K256Signature::try_from(&bytes[..64])
-        .map_err(|error| format!("Invalid EVM signature: {error}"))?;
-    let verifying_key =
-        K256VerifyingKey::recover_from_prehash(digest.as_slice(), &signature, recovery_id)
-            .map_err(|error| format!("Failed to recover EVM signer: {error}"))?;
-    let uncompressed = verifying_key.to_encoded_point(false);
-    let pubkey = uncompressed.as_bytes();
-    let hashed = keccak256(&pubkey[1..]);
-    Ok(Address::from_slice(&hashed.as_slice()[12..])
-        .to_string()
-        .to_ascii_lowercase())
+    crate::package_admission::recover_evm_personal_signer(message, signature_hex)
+        .map_err(|error| format!("Failed to recover EVM signer: {error:#}"))
 }
 
 pub(crate) fn verify_ed25519_identity_signature(

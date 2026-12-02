@@ -1,7 +1,6 @@
 // crates/node/src/api.rs
 // Axum REST API — all HTTP endpoints for the chain registry node.
 
-use alloy::primitives::{keccak256, Address};
 use axum::{
     body::Body,
     extract::{Extension, Path, Query, State},
@@ -16,7 +15,6 @@ use common::{
     Transaction, ValidatorIdentity, ValidatorVote,
 };
 use futures::{future::join_all, StreamExt};
-use k256::ecdsa::{RecoveryId, Signature as K256Signature, VerifyingKey as K256VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
