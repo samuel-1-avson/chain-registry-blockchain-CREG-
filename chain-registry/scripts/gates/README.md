@@ -77,6 +77,9 @@ real Stage 2 sandbox on the dedicated test box, then applies
 `sandbox-thresholds.json`. The full run takes about 50 minutes; the quick smoke
 run takes about 3 minutes. It is not part of the normal Rust container gate:
 Tier 2 needs the test box's nsjail, seccomp config and digest-pinned rootfs.
+The gate consumes the exact node-runtime image being released (tag or digest);
+it does not build images. Image builds remain the temporary-GCP-VM step in the
+release process.
 
 Prerequisites on the test box: Docker, the node-runtime image being released,
 the `creg-sandbox-bench` release binary, `/var/lib/creg-sandbox/corpus`
