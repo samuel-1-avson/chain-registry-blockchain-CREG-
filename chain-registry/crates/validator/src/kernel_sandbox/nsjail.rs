@@ -1589,9 +1589,44 @@ mod tests {
                 has_default_kill = true;
             }
             if let (Some(open), Some(close)) = (body.find('{'), body.rfind('}')) {
-                for name in body[open + 1..close].split(',').map(str::trim) {
-                    if !name.is_empty() && !name.starts_with("SYSCALL[") {
-                        names.push(name.to_string());
+                let mut items = Vec::new();
+                let mut item = String::new();
+                let mut paren_depth = 0usize;
+                let mut brace_depth = 0usize;
+                for ch in body[open + 1..close].chars() {
+                    match ch {
+                        '(' => {
+                            paren_depth += 1;
+                            item.push(ch);
+                        }
+                        ')' => {
+                            paren_depth = paren_depth.saturating_sub(1);
+                            item.push(ch);
+                        }
+                        '{' => {
+                            brace_depth += 1;
+                            item.push(ch);
+                        }
+                        '}' => {
+                            brace_depth = brace_depth.saturating_sub(1);
+                            item.push(ch);
+                        }
+                        ',' if paren_depth == 0 && brace_depth == 0 => {
+                            items.push(std::mem::take(&mut item));
+                        }
+                        _ => item.push(ch),
+                    }
+                }
+                items.push(item);
+                for item in items {
+                    let name = item
+                        .split(['(', '{', '['])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !name.is_empty() && !name.starts_with("SYSCALL") {
+                        names.push(name);
                     }
                 }
             }
