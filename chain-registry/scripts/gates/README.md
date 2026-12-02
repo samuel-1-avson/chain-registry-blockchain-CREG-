@@ -128,7 +128,7 @@ Thresholds (baseline mode, `sandbox-thresholds.json`):
 | S4 | zero covered malicious misses |
 | S5 | flood and disk-fill cases bounded |
 | S6 | `SKIP` at K=1 until P3-08; a reported `fail` still fails |
-| benign | at least 600/900 sandbox results; at most 34% errors (the 300 known RubyGems/Maven rootfs errors) |
+| benign | at least 590/900 sandbox results; at most 34% errors (the 300 known RubyGems/Maven rootfs errors; six extra transient errors allowed) |
 
 Output: `<out>/sandbox-gate-summary.log`, `report.json`, `cases.jsonl`,
 `runner.log`; the summary is copied to

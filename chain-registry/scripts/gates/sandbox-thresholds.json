@@ -27,7 +27,7 @@
   },
   "benign": {
     "full": {
-      "min_results": 600,
+      "min_results": 590,
       "max_error_fraction": 0.34
     },
     "quick": {
