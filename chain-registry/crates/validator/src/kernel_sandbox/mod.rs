@@ -26,10 +26,12 @@ pub use nsjail::{
     ROOTFS_DIGEST_MANIFEST_FILENAME, SB_ENGINE_FAILED, SB_OUTPUT_FLOOD,
 };
 pub use schema::{
-    normalize_telemetry, normalize_volatile_text, CanaryChannel, CanaryEncoding,
-    CanaryExfiltration, CanonicalNetworkEvent, CanonicalProcessNode, ExecutionTier,
-    KernelBehaviorGraphV1, KernelEscapeEvent, KernelViolation, KernelViolationCode, MemoryAnomaly,
-    RawKernelEvent, TriggerSpecV1, KERNEL_GRAPH_SCHEMA_VERSION, TRIGGER_SPEC_SCHEMA_VERSION,
+    coverage_findings, normalize_telemetry, normalize_telemetry_with_coverage,
+    normalize_volatile_text, CanaryChannel, CanaryEncoding, CanaryExfiltration,
+    CanonicalNetworkEvent, CanonicalProcessNode, ExecutionCoverageV1, ExecutionTier,
+    KernelBehaviorGraphV1, KernelBehaviorGraphV2, KernelEscapeEvent, KernelViolation,
+    KernelViolationCode, MemoryAnomaly, PhaseCoverageV1, RawKernelEvent, TriggerSpecV1,
+    KERNEL_GRAPH_SCHEMA_VERSION, TRIGGER_SPEC_SCHEMA_VERSION,
 };
 
 #[cfg(test)]
@@ -162,6 +164,8 @@ mod tests {
         assert!(codes.contains(&KernelViolationCode::KbMemfdExec));
         assert!(codes.contains(&KernelViolationCode::KbPtraceEscape));
         assert!(codes.contains(&KernelViolationCode::KbIouringEvasion));
+        assert_eq!(graph.schema_version, KERNEL_GRAPH_SCHEMA_VERSION);
+        assert_eq!(graph.coverage, ExecutionCoverageV1::default());
     }
 
     #[test]

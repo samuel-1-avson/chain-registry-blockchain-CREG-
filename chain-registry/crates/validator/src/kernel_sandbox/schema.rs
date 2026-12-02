@@ -10,7 +10,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::path::Path;
 
-pub const KERNEL_GRAPH_SCHEMA_VERSION: u16 = 1;
+pub const KERNEL_GRAPH_SCHEMA_VERSION: u16 = 2;
 pub const TRIGGER_SPEC_SCHEMA_VERSION: u16 = 1;
 pub const MAX_TRIGGER_ENV_VARS: usize = 64;
 pub const MAX_TRIGGER_ARGS: usize = 32;
@@ -148,6 +148,16 @@ pub enum KernelViolationCode {
     KbRootfsDigestMismatch,
     #[serde(rename = "KB-PROC-UNDECLARED")]
     KbProcUndeclared,
+    #[serde(rename = "SB-NOT-EXECUTED")]
+    SbNotExecuted,
+    #[serde(rename = "SB-INSTALL-FAILED")]
+    SbInstallFailed,
+    #[serde(rename = "SB-TIMEOUT")]
+    SbTimeout,
+    #[serde(rename = "SB-TELEMETRY-TRUNCATED")]
+    SbTelemetryTruncated,
+    #[serde(rename = "SB-COVERAGE-GAP")]
+    SbCoverageGap,
 }
 
 impl KernelViolationCode {
@@ -162,6 +172,11 @@ impl KernelViolationCode {
             Self::KbSeccompViolation => "KB-SECCOMP-VIOLATION",
             Self::KbRootfsDigestMismatch => "KB-ROOTFS-DIGEST-MISMATCH",
             Self::KbProcUndeclared => "KB-PROC-UNDECLARED",
+            Self::SbNotExecuted => "SB-NOT-EXECUTED",
+            Self::SbInstallFailed => "SB-INSTALL-FAILED",
+            Self::SbTimeout => "SB-TIMEOUT",
+            Self::SbTelemetryTruncated => "SB-TELEMETRY-TRUNCATED",
+            Self::SbCoverageGap => "SB-COVERAGE-GAP",
         }
     }
 
@@ -175,6 +190,10 @@ impl KernelViolationCode {
             | Self::KbRootfsDigestMismatch
             | Self::KbProcUndeclared => FindingSeverity::Critical,
             Self::KbNetUndeclared | Self::KbFsPersist => FindingSeverity::High,
+            Self::SbNotExecuted | Self::SbTimeout => FindingSeverity::High,
+            Self::SbInstallFailed | Self::SbTelemetryTruncated | Self::SbCoverageGap => {
+                FindingSeverity::Medium
+            }
         }
     }
 
@@ -189,6 +208,11 @@ impl KernelViolationCode {
             Self::KbSeccompViolation => "Seccomp policy violation detected",
             Self::KbRootfsDigestMismatch => "Sandbox rootfs integrity verification failed",
             Self::KbProcUndeclared => "Undeclared child process execution",
+            Self::SbNotExecuted => "Sandbox did not reach package code",
+            Self::SbInstallFailed => "Sandbox phase failed",
+            Self::SbTimeout => "Sandbox phase timed out",
+            Self::SbTelemetryTruncated => "Sandbox telemetry was truncated",
+            Self::SbCoverageGap => "Sandbox execution coverage gap",
         }
     }
 }
@@ -354,9 +378,33 @@ pub enum RawKernelEvent {
     },
 }
 
+/// Per-phase execution coverage recorded by the host. P2-03 promotes the
+/// host-owned phase outcomes into the graph so a failed or skipped phase cannot
+/// look like a clean execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionCoverageV1 {
+    #[serde(default)]
+    pub phases: Vec<PhaseCoverageV1>,
+    #[serde(default)]
+    pub telemetry_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseCoverageV1 {
+    pub name: String,
+    #[serde(default)]
+    pub ran: bool,
+    #[serde(default)]
+    pub exit_code: i32,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub reached_package_code: bool,
+}
+
 /// Normalized deterministic execution behavior graph emitted by Tier 1 / Tier 2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KernelBehaviorGraphV1 {
+pub struct KernelBehaviorGraphV2 {
     pub schema_version: u16,
     pub tier: ExecutionTier,
     pub trigger_spec_sha256: String,
@@ -369,7 +417,14 @@ pub struct KernelBehaviorGraphV1 {
     pub kernel_escapes: Vec<KernelEscapeEvent>,
     pub canary_exfiltrations: Vec<CanaryExfiltration>,
     pub violations: Vec<KernelViolation>,
+    #[serde(default)]
+    pub coverage: ExecutionCoverageV1,
 }
+
+/// Compatibility name for the large amount of code and the stored V1 results.
+/// V1 JSON has no `coverage` field and deserializes with the default empty
+/// coverage, which is exactly the "not measured" legacy representation.
+pub type KernelBehaviorGraphV1 = KernelBehaviorGraphV2;
 
 #[derive(Serialize)]
 struct CanonicalDigestView<'a> {
@@ -384,9 +439,10 @@ struct CanonicalDigestView<'a> {
     kernel_escapes: &'a [KernelEscapeEvent],
     canary_exfiltrations: &'a [CanaryExfiltration],
     violations: &'a [KernelViolation],
+    coverage: &'a ExecutionCoverageV1,
 }
 
-impl KernelBehaviorGraphV1 {
+impl KernelBehaviorGraphV2 {
     /// Deterministic SHA-256 over the canonicalized behavior graph with runtime
     /// PIDs, ASLR addresses, timestamps, and per-run directory UUIDs stripped.
     pub fn canonical_digest(&self) -> String {
@@ -402,6 +458,7 @@ impl KernelBehaviorGraphV1 {
             kernel_escapes: &self.kernel_escapes,
             canary_exfiltrations: &self.canary_exfiltrations,
             violations: &self.violations,
+            coverage: &self.coverage,
         };
         let bytes = serde_json::to_vec(&view).unwrap_or_default();
         hex::encode(Sha256::digest(&bytes))
@@ -420,6 +477,84 @@ impl KernelBehaviorGraphV1 {
             })
             .collect()
     }
+}
+
+/// Turn host-owned coverage into the SBX-08 outcome findings. `supported` is
+/// false for an ecosystem/artifact this tier does not claim to execute; those
+/// packages get the advisory `SB-COVERAGE-GAP` instead of a High
+/// `SB-NOT-EXECUTED`.
+pub fn coverage_findings(
+    coverage: &ExecutionCoverageV1,
+    supported: bool,
+    gap: Option<&str>,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    if let Some(gap) = gap {
+        findings.push(Finding {
+            id: KernelViolationCode::SbCoverageGap.as_str().to_string(),
+            title: KernelViolationCode::SbCoverageGap.title().to_string(),
+            severity: KernelViolationCode::SbCoverageGap.default_severity(),
+            description: format!("unsupported artifact for this tier: {gap}"),
+            file: "sandbox-engine".to_string(),
+            line: None,
+        });
+    } else if supported {
+        let reached_any = coverage
+            .phases
+            .iter()
+            .any(|phase| phase.reached_package_code);
+        if !reached_any {
+            findings.push(Finding {
+                id: KernelViolationCode::SbNotExecuted.as_str().to_string(),
+                title: KernelViolationCode::SbNotExecuted.title().to_string(),
+                severity: KernelViolationCode::SbNotExecuted.default_severity(),
+                description: "no host-recorded phase reached package code".to_string(),
+                file: "sandbox-engine".to_string(),
+                line: None,
+            });
+        }
+    }
+
+    if coverage.phases.iter().any(|phase| phase.timed_out) {
+        findings.push(Finding {
+            id: KernelViolationCode::SbTimeout.as_str().to_string(),
+            title: KernelViolationCode::SbTimeout.title().to_string(),
+            severity: KernelViolationCode::SbTimeout.default_severity(),
+            description: "a phase exceeded its timeout before completing".to_string(),
+            file: "sandbox-engine".to_string(),
+            line: None,
+        });
+    }
+    if supported
+        && coverage
+            .phases
+            .iter()
+            .any(|phase| phase.reached_package_code && phase.exit_code != 0 && !phase.timed_out)
+    {
+        findings.push(Finding {
+            id: KernelViolationCode::SbInstallFailed.as_str().to_string(),
+            title: KernelViolationCode::SbInstallFailed.title().to_string(),
+            severity: KernelViolationCode::SbInstallFailed.default_severity(),
+            description: "package code ran but a phase exited non-zero".to_string(),
+            file: "sandbox-engine".to_string(),
+            line: None,
+        });
+    }
+    if coverage.telemetry_truncated {
+        findings.push(Finding {
+            id: KernelViolationCode::SbTelemetryTruncated
+                .as_str()
+                .to_string(),
+            title: KernelViolationCode::SbTelemetryTruncated
+                .title()
+                .to_string(),
+            severity: KernelViolationCode::SbTelemetryTruncated.default_severity(),
+            description: "a sandbox output or log capture hit its byte cap".to_string(),
+            file: "sandbox-engine".to_string(),
+            line: None,
+        });
+    }
+    findings
 }
 
 /// Normalize volatile paths, PIDs, ASLR hex pointers, and temp run UUIDs so
@@ -545,7 +680,7 @@ fn process_allowed_by_manifest(executable: &str, manifest: &PackageManifest) -> 
 }
 
 /// Deterministic normalizer turning raw kernel probe telemetry, overlayfs diffs,
-/// and canary detections into a canonical `KernelBehaviorGraphV1`.
+/// and canary detections into a canonical `KernelBehaviorGraphV2`.
 #[allow(clippy::too_many_arguments)]
 pub fn normalize_telemetry(
     tier: ExecutionTier,
@@ -556,7 +691,34 @@ pub fn normalize_telemetry(
     overlay_added: &[String],
     overlay_modified: &[String],
     canary_exfiltrations: &[CanaryExfiltration],
-) -> KernelBehaviorGraphV1 {
+) -> KernelBehaviorGraphV2 {
+    normalize_telemetry_with_coverage(
+        tier,
+        trigger_spec,
+        manifest,
+        resolved_ips,
+        raw_events,
+        overlay_added,
+        overlay_modified,
+        canary_exfiltrations,
+        ExecutionCoverageV1::default(),
+    )
+}
+
+/// V2 normalizer with host-recorded execution coverage. The legacy wrapper
+/// above keeps Tier 1 and stored-result tests on the empty coverage shape.
+#[allow(clippy::too_many_arguments)]
+pub fn normalize_telemetry_with_coverage(
+    tier: ExecutionTier,
+    trigger_spec: &TriggerSpecV1,
+    manifest: &PackageManifest,
+    resolved_ips: &HashSet<String>,
+    raw_events: &[RawKernelEvent],
+    overlay_added: &[String],
+    overlay_modified: &[String],
+    canary_exfiltrations: &[CanaryExfiltration],
+    coverage: ExecutionCoverageV1,
+) -> KernelBehaviorGraphV2 {
     let mut processes = BTreeSet::new();
     let mut files_written = BTreeSet::new();
     let mut network_events = BTreeSet::new();
@@ -782,5 +944,98 @@ pub fn normalize_telemetry(
         kernel_escapes: kernel_escapes.into_iter().collect(),
         canary_exfiltrations: exfils.into_iter().collect(),
         violations: violations.into_iter().collect(),
+        coverage,
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use common::PackageManifest;
+    use std::collections::HashSet;
+
+    fn phase(name: &str, reached: bool, exit_code: i32, timed_out: bool) -> PhaseCoverageV1 {
+        PhaseCoverageV1 {
+            name: name.into(),
+            ran: true,
+            exit_code,
+            timed_out,
+            reached_package_code: reached,
+        }
+    }
+
+    #[test]
+    fn v1_json_deserializes_with_empty_coverage() {
+        let graph = normalize_telemetry(
+            ExecutionTier::Tier2Nsjail,
+            &TriggerSpecV1::default(),
+            &PackageManifest::default(),
+            &HashSet::new(),
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let mut value = serde_json::to_value(&graph).unwrap();
+        value["schema_version"] = serde_json::json!(1);
+        value.as_object_mut().unwrap().remove("coverage");
+        let legacy: KernelBehaviorGraphV1 = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.schema_version, 1);
+        assert_eq!(legacy.coverage, ExecutionCoverageV1::default());
+    }
+
+    #[test]
+    fn canonical_digest_covers_phase_outcomes() {
+        let mut graph = normalize_telemetry(
+            ExecutionTier::Tier2Nsjail,
+            &TriggerSpecV1::default(),
+            &PackageManifest::default(),
+            &HashSet::new(),
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let before = graph.canonical_digest();
+        graph.coverage.phases.push(phase("import", true, 0, false));
+        assert_ne!(before, graph.canonical_digest());
+    }
+
+    #[test]
+    fn coverage_findings_cover_not_executed_timeout_and_failure() {
+        let coverage = ExecutionCoverageV1 {
+            phases: vec![phase("import", false, 124, true)],
+            telemetry_truncated: true,
+        };
+        let findings = coverage_findings(&coverage, true, None);
+        let ids: Vec<&str> = findings.iter().map(|finding| finding.id.as_str()).collect();
+        assert!(ids.contains(&"SB-NOT-EXECUTED"));
+        assert!(ids.contains(&"SB-TIMEOUT"));
+        assert!(ids.contains(&"SB-TELEMETRY-TRUNCATED"));
+
+        let failed = coverage_findings(
+            &ExecutionCoverageV1 {
+                phases: vec![phase("build-wheel", true, 1, false)],
+                telemetry_truncated: false,
+            },
+            true,
+            None,
+        );
+        assert!(failed
+            .iter()
+            .any(|finding| finding.id == "SB-INSTALL-FAILED"));
+        assert!(!failed.iter().any(|finding| finding.id == "SB-NOT-EXECUTED"));
+    }
+
+    #[test]
+    fn unsupported_artifact_is_advisory_not_not_executed() {
+        let findings = coverage_findings(
+            &ExecutionCoverageV1::default(),
+            false,
+            Some("cargo crate has no build.rs"),
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "SB-COVERAGE-GAP");
+        assert_eq!(findings[0].severity, FindingSeverity::Medium);
     }
 }

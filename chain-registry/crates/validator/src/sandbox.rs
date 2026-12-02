@@ -76,8 +76,16 @@ static SANDBOX_STATUS: tokio::sync::OnceCell<SandboxStatus> = tokio::sync::OnceC
 pub const SANDBOX_ENFORCING_POLICY_BUNDLES: &[&str] = &[];
 
 /// Engine-level sandbox finding ids that are advisory while sandbox findings
-/// are not enforced. All `KB-*` kernel-behaviour findings are covered as well.
-pub const SHADOW_SANDBOX_FINDING_IDS: &[&str] = &[SB_ENGINE_FAILED, SB_OUTPUT_FLOOD];
+/// are not enforced. All `KB-*` and `SB-*` findings are covered as well.
+pub const SHADOW_SANDBOX_FINDING_IDS: &[&str] = &[
+    SB_ENGINE_FAILED,
+    SB_OUTPUT_FLOOD,
+    "SB-NOT-EXECUTED",
+    "SB-INSTALL-FAILED",
+    "SB-TIMEOUT",
+    "SB-TELEMETRY-TRUNCATED",
+    "SB-COVERAGE-GAP",
+];
 
 /// True when the active policy bundle enforces sandbox findings.
 pub fn sandbox_findings_enforced() -> bool {

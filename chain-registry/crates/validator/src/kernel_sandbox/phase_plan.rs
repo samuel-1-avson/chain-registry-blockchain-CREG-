@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use common::PackageId;
 use creg_unpack::unpack_tarball;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -60,6 +61,10 @@ impl ArtifactType {
 pub struct PhaseSpec {
     pub name: &'static str,
     pub command: String,
+    /// True when the phase is expected to execute package-controlled code (and
+    /// therefore can count as coverage); false for host tooling phases such as
+    /// installing a wheel that has already been built.
+    pub executes_package_code: bool,
 }
 
 /// A trusted auxiliary file copied read-only to `/phase` (for example the npm
@@ -225,12 +230,43 @@ fn phase(name: &'static str, command: impl Into<String>) -> PhaseSpec {
     PhaseSpec {
         name,
         command: command.into(),
+        executes_package_code: true,
     }
 }
 
-fn npm_phases() -> Vec<PhaseSpec> {
+fn host_phase(name: &'static str, command: impl Into<String>) -> PhaseSpec {
+    PhaseSpec {
+        name,
+        command: command.into(),
+        executes_package_code: false,
+    }
+}
+
+fn npm_script_names(tarball_bytes: &[u8]) -> BTreeSet<String> {
+    let Ok(archive) = unpack_tarball(tarball_bytes) else {
+        return BTreeSet::new();
+    };
+    let Some(package_json) = archive
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("package.json"))
+    else {
+        return BTreeSet::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&package_json.text_lossy()) else {
+        return BTreeSet::new();
+    };
+    value
+        .get("scripts")
+        .and_then(|scripts| scripts.as_object())
+        .map(|scripts| scripts.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn npm_phases(scripts: &BTreeSet<String>) -> Vec<PhaseSpec> {
     ["preinstall", "install", "postinstall", "prepare"]
         .into_iter()
+        .filter(|lifecycle| scripts.contains(*lifecycle))
         .map(|lifecycle| {
             phase(
                 lifecycle,
@@ -250,7 +286,7 @@ fn pypi_sdist_phases() -> Vec<PhaseSpec> {
             "build-wheel",
             "/usr/local/bin/python3 -m pip wheel --no-deps --no-index --no-build-isolation /work/pkg -w /work/dist",
         ),
-        phase(
+        host_phase(
             "install-wheel",
             "/bin/sh -c 'set -eu; set -- /work/dist/*.whl; test -f \"$1\"; /usr/local/bin/python3 -m pip install --no-deps --no-index --target /work/site \"$1\"'",
         ),
@@ -260,7 +296,7 @@ fn pypi_sdist_phases() -> Vec<PhaseSpec> {
 
 fn pypi_wheel_phases(wheel_name: &str) -> Vec<PhaseSpec> {
     vec![
-        phase(
+        host_phase(
             "install-wheel",
             format!(
                 "/usr/local/bin/python3 -m pip install --no-deps --no-index --target /work/site /work/{wheel_name}"
@@ -564,7 +600,7 @@ pub fn build_phase_plan(pkg_id: &PackageId, tarball_bytes: &[u8]) -> Result<Phas
                 executable: false,
             });
             payload = HostPayload::TarToPkg;
-            phases = npm_phases();
+            phases = npm_phases(&npm_script_names(tarball_bytes));
         }
         ArtifactType::PyPiSdist => {
             assets.push(PhaseAsset {
@@ -887,10 +923,7 @@ mod tests {
             ArtifactType::NpmTarball
         );
         let plan = build_phase_plan(&pkg, &bytes).unwrap();
-        assert_eq!(
-            plan.phase_names(),
-            vec!["preinstall", "install", "postinstall", "prepare", "import"]
-        );
+        assert_eq!(plan.phase_names(), vec!["postinstall", "import"]);
         assert!(plan.assets.iter().any(|a| a.name == "npm-lifecycle.mjs"));
         assert_eq!(plan.payload, HostPayload::TarToPkg);
     }

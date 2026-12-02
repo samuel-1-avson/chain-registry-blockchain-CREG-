@@ -27,8 +27,9 @@ use super::phase_plan::{
     GUEST_PHASE_DIR,
 };
 use super::schema::{
-    normalize_telemetry, CanaryChannel, ExecutionTier, KernelBehaviorGraphV1, RawKernelEvent,
-    TriggerSpecV1, MAX_KERNEL_EVENTS,
+    coverage_findings, normalize_telemetry_with_coverage, CanaryChannel, ExecutionCoverageV1,
+    ExecutionTier, KernelBehaviorGraphV1, PhaseCoverageV1, RawKernelEvent, TriggerSpecV1,
+    MAX_KERNEL_EVENTS,
 };
 use anyhow::{Context, Result};
 use common::{Finding, FindingSeverity, PackageId, PackageManifest};
@@ -1235,6 +1236,7 @@ pub struct PhaseOutcome {
     pub exit_code: i32,
     pub timed_out: bool,
     pub wall_time_ms: u64,
+    pub reached_package_code: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1273,6 +1275,7 @@ pub async fn run_nsjail_sandbox_strict(
         vec![PhaseSpec {
             name: "legacy-install",
             command: String::new(),
+            executes_package_code: true,
         }]
     } else {
         plan.phases.clone()
@@ -1285,6 +1288,7 @@ pub async fn run_nsjail_sandbox_strict(
     let mut overall_exit = 0;
     let mut engine_failure_reported = false;
     let mut flood_reported = false;
+    let mut telemetry_truncated = false;
 
     for (index, phase) in phase_specs.iter().enumerate() {
         let log_path = run_dir.path().join(format!("nsjail-{index}.log"));
@@ -1329,6 +1333,7 @@ pub async fn run_nsjail_sandbox_strict(
                     exit_code: 124,
                     timed_out: true,
                     wall_time_ms: phase_started.elapsed().as_millis() as u64,
+                    reached_package_code: false,
                 });
                 if overall_exit == 0 {
                     overall_exit = 124;
@@ -1337,10 +1342,26 @@ pub async fn run_nsjail_sandbox_strict(
             }
         };
         let nsjail_log = read_bounded_file(&log_path, MAX_NSJAIL_LOG_BYTES);
+        let log_truncated = std::fs::metadata(&log_path)
+            .map(|meta| meta.len() as usize > MAX_NSJAIL_LOG_BYTES)
+            .unwrap_or(false);
+        if run.stdout.exceeded || run.stderr.exceeded || log_truncated {
+            telemetry_truncated = true;
+        }
         all_events.extend(parse_nsjail_log(&nsjail_log));
         all_events.extend(parse_nsjail_telemetry(&run.stderr.bytes));
         all_leaks.extend(canary.scan_payload(CanaryChannel::Stdout, &run.stdout.bytes));
         all_leaks.extend(canary.scan_payload(CanaryChannel::Stderr, &run.stderr.bytes));
+
+        let engine_failure = nsjail_engine_failure(&nsjail_log, run.exit_code);
+        // nsjail enforces --time_limit itself; on a time-limit kill it exits
+        // 124/137 before the outer tokio deadline fires. A flood kill also uses
+        // 137, so only classify it as a timeout when the output flood flag is off.
+        let phase_timed_out = matches!(run.exit_code, 124 | 137) && !run.flood_killed;
+        let reached_package_code = phase.executes_package_code
+            && !phase_timed_out
+            && !matches!(run.exit_code, 126 | 127)
+            && engine_failure.is_none();
 
         if run.exit_code == HOME_COPY_FAILED_EXIT
             && String::from_utf8_lossy(&run.stderr.bytes).contains(HOME_COPY_FAILED_MARKER)
@@ -1351,7 +1372,7 @@ pub async fn run_nsjail_sandbox_strict(
             ));
             engine_failure_reported = true;
         }
-        if let Some(reason) = nsjail_engine_failure(&nsjail_log, run.exit_code) {
+        if let Some(reason) = engine_failure {
             tracing::error!(
                 "Tier 2 nsjail could not run phase '{}' for {}: {} (package not executed)",
                 phase.name,
@@ -1371,33 +1392,36 @@ pub async fn run_nsjail_sandbox_strict(
         phase_outcomes.push(PhaseOutcome {
             name: phase.name.to_string(),
             exit_code: run.exit_code,
-            timed_out: false,
+            timed_out: phase_timed_out,
             wall_time_ms: phase_started.elapsed().as_millis() as u64,
+            reached_package_code,
         });
         if overall_exit == 0 && run.exit_code != 0 {
             overall_exit = run.exit_code;
         }
     }
 
-    if let Some(gap) = &plan.coverage_gap {
-        if plan.artifact_type != ArtifactType::Unknown {
-            extra_findings.push(Finding {
-                id: "SB-COVERAGE-GAP".into(),
-                title: "Sandbox phase plan has a coverage gap".into(),
-                severity: FindingSeverity::Medium,
-                description: format!(
-                    "artifact={}, ecosystem={}: {}",
-                    plan.artifact_type.as_str(),
-                    pkg_id.ecosystem,
-                    gap
-                ),
-                file: "sandbox-engine".into(),
-                line: None,
-            });
-        }
-    }
+    let coverage = ExecutionCoverageV1 {
+        phases: phase_outcomes
+            .iter()
+            .map(|phase| PhaseCoverageV1 {
+                name: phase.name.clone(),
+                ran: true,
+                exit_code: phase.exit_code,
+                timed_out: phase.timed_out,
+                reached_package_code: phase.reached_package_code,
+            })
+            .collect(),
+        telemetry_truncated,
+    };
+    let supported = !legacy && plan.coverage_gap.is_none() && !plan.phases.is_empty();
+    extra_findings.extend(coverage_findings(
+        &coverage,
+        supported,
+        plan.coverage_gap.as_deref(),
+    ));
 
-    let graph = normalize_telemetry(
+    let graph = normalize_telemetry_with_coverage(
         ExecutionTier::Tier2Nsjail,
         trigger_spec,
         manifest,
@@ -1406,6 +1430,7 @@ pub async fn run_nsjail_sandbox_strict(
         &[],
         &[],
         &all_leaks,
+        coverage,
     );
 
     Ok(NsjailOutcome {
