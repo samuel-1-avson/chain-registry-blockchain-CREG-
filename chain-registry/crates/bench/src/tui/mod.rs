@@ -836,8 +836,17 @@ fn metrics_pane(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 Style::default().fg(Color::DarkGray)
             };
+            let verdict = app
+                .compare
+                .iter()
+                .find(|row| row.key == metric.key)
+                .map(|row| row.verdict);
+            let key_style = match verdict {
+                Some(verdict) => Style::default().fg(verdict_color(verdict)),
+                None => Style::default(),
+            };
             let row = Row::new(vec![
-                Cell::from(metric.key.clone()),
+                Cell::from(metric.key.clone()).style(key_style),
                 Cell::from(metric.value.clone()).style(Style::default().fg(Color::Cyan)),
                 Cell::from(format!("{:.1}%", metric.cv)).style(cv_style),
                 Cell::from(metric.rate.clone()).style(Style::default().fg(Color::DarkGray)),
@@ -872,9 +881,14 @@ fn metrics_pane(frame: &mut Frame, app: &App, area: Rect) {
         ),
     )
     .block(Block::default().borders(Borders::ALL).title(format!(
-        " metrics · {}{} ",
+        " metrics · {}{}{} ",
         app.metrics.len(),
-        if app.paused { " · paused" } else { "" }
+        if app.paused { " · paused" } else { "" },
+        if app.compare.is_empty() {
+            ""
+        } else {
+            " · green improved / red regressed / yellow unstable"
+        }
     )));
     frame.render_widget(table, area);
 }
