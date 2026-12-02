@@ -149,6 +149,11 @@ Verify `SHA256SUMS.sig` and the attestation before distributing an archive.
 The installers also refuse to extract an archive whose SHA-256 entry is
 missing or does not match.
 
+For node images, run the sandbox corpus gate against the exact image being
+released (`scripts/gates/sandbox-corpus.sh`, P1-06) and attach
+`sandbox-gate-summary.log` to the release record. S2/S6 may be `SKIP` until
+P2-03/P3-08; the enforced gates (engine, S3, S4, S5, benign) must pass.
+
 ---
 
 ## Sepolia L1 JSON-RPC (public)

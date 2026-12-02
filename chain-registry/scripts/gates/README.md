@@ -36,6 +36,7 @@ The Windows wrapper derives the repository root from its own location, runs the 
 | `validator-desktop/src-tauri` | `cargo fmt --check`, `cargo test --offline --all-targets` | Windows |
 | `validator-desktop` | `npm run build`, `npm run lint`, `npm test` | Windows |
 | `contracts` | `forge test --offline` | Windows |
+| Sandbox corpus (P1-06) | `bash scripts/gates/sandbox-corpus.sh` (or `sandbox-corpus.bat`) | test box, manual/release |
 | Docs only | links resolve, Mermaid renders | manual |
 
 ## Differences from CI
@@ -68,8 +69,75 @@ Each gate prints `GATE <name> PASS|FAIL|SKIP`. The run ends with `SUMMARY: PASS`
 `SUMMARY: FAIL (N gate(s) failed)` and exits non-zero when any gate failed. The Windows wrapper
 appends the same lines to the summary log.
 
-## Known baseline (2026-11-30)
+## Sandbox corpus gate (P1-06)
 
+This is the release gate for the validator sandbox. It runs the 20-case
+malicious corpus (P1-02) and the 900-package benign corpus (P1-03) through the
+real Stage 2 sandbox on the dedicated test box, then applies
+`sandbox-thresholds.json`. The full run takes about 50 minutes; the quick smoke
+run takes about 3 minutes. It is not part of the normal Rust container gate:
+Tier 2 needs the test box's nsjail, seccomp config and digest-pinned rootfs.
+The gate consumes the exact node-runtime image being released (tag or digest);
+it does not build images. Image builds remain the temporary-GCP-VM step in the
+release process.
+
+Prerequisites on the test box: Docker, the node-runtime image being released,
+the `creg-sandbox-bench` release binary, `/var/lib/creg-sandbox/corpus`
+verified by `fetch-benign-corpus.py --verify-only`, and the lockfile from
+`scripts/sandbox/benign-corpus.lock.json`.
+
+| Variable | Meaning |
+|---|---|
+| `CREG_BENCH_IMAGE` | node-runtime image tag or digest (required) |
+| `CREG_BENCH_BIN` | bench binary; default `~/creg-bench-target/release/creg-sandbox-bench` |
+| `CREG_BENIGN_LOCK` | lockfile; default the in-repo P1-03 lockfile |
+| `CREG_BENIGN_DIR` | artifacts; default `/var/lib/creg-sandbox/corpus` |
+| `CREG_SANDBOX_GATE_OUT` | output directory; default `~/.cargo-targets/sandbox-gate/<UTC>` |
+| `CREG_SANDBOX_GATE_ENV` | optional local env file; default `scripts/gates/sandbox-corpus.env` (gitignored) |
+
+On the test box:
+
+```bash
+CREG_BENCH_IMAGE=us-central1-docker.pkg.dev/.../creg-node:TAG \
+  bash scripts/gates/sandbox-corpus.sh              # full release gate
+CREG_BENCH_IMAGE=... bash scripts/gates/sandbox-corpus.sh --quick 20
+bash scripts/gates/sandbox-corpus.sh --report /path/to/report.json
+```
+
+From Windows, the wrapper forwards to the test box:
+
+```bat
+set CREG_SANDBOX_TESTBOX=samue@203.0.113.10
+set CREG_SANDBOX_REMOTE_REPO=/home/samue/creg-src/chain-registry
+set CREG_BENCH_IMAGE=us-central1-docker.pkg.dev/.../creg-node:TAG
+set CREG_SANDBOX_GATE=1
+chain-registry\scripts\gates\run-gates-windows.cmd
+```
+
+`CREG_SANDBOX_SSH_KEY` defaults to `%USERPROFILE%\.ssh\google_compute_engine`.
+The remote repo path must be absolute. Without `CREG_SANDBOX_GATE=1` the gate is
+reported as `SKIP` in the Windows runner.
+
+Thresholds (baseline mode, `sandbox-thresholds.json`):
+
+| Gate | Enforcement |
+|---|---|
+| engine | must be `nsjail`, isolated, not degraded, no self-test error |
+| S2 | `SKIP` until P2-03; a reported `fail` still fails |
+| S3 | zero Critical/High on benign/control cases |
+| S4 | zero covered malicious misses |
+| S5 | flood and disk-fill cases bounded |
+| S6 | `SKIP` at K=1 until P3-08; a reported `fail` still fails |
+| benign | at least 590/900 sandbox results; at most 34% errors (the 300 known RubyGems/Maven rootfs errors; six extra transient errors allowed) |
+
+Output: `<out>/sandbox-gate-summary.log`, `report.json`, `cases.jsonl`,
+`runner.log`; the summary is copied to
+`~/.cargo-targets/sandbox-gate/sandbox-gate-summary.log`. **Release checklist:
+every node release must attach a `sandbox-gate-summary.log` from a full run
+against the exact image being released.** A `SKIP` for S2/S6 is expected today;
+the enforced gates must say `PASS`.
+
+## Known baseline (2026-11-30)
 The runner is green on `main` after the test fixes in PR #108: `cargo-deny` is the only `SKIP`
 (not installed in the image). Earlier in the day five tests failed; the causes were a tar harness
 that wrote sparse headers, missing `node`/`anvil` binaries in the container, a PQ-rotation timeout
