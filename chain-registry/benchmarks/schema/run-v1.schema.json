@@ -1,0 +1,115 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CREG benchmark run",
+  "description": "One recorded creg-bench run. schema_version is bumped whenever a change would break an older baseline.",
+  "type": "object",
+  "required": ["schema_version", "run", "metrics", "checks"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": 1 },
+    "run": { "$ref": "#/definitions/run" },
+    "metrics": { "type": "array", "items": { "$ref": "#/definitions/metric" } },
+    "checks": { "type": "array", "items": { "$ref": "#/definitions/check" } },
+    "key_strength": { "type": "array", "items": { "$ref": "#/definitions/keyStrength" } },
+    "models": { "type": "array", "items": { "$ref": "#/definitions/model" } }
+  },
+  "definitions": {
+    "run": {
+      "type": "object",
+      "required": ["id", "profile", "started_at", "duration_ms", "command", "host", "git"],
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": ["string", "null"] },
+        "profile": { "enum": ["quick", "full"] },
+        "started_at": { "type": "string", "format": "date-time" },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "stabilize_secs": { "type": "integer", "minimum": 0 },
+        "command": { "type": "array", "items": { "type": "string" } },
+        "host": {
+          "type": "object",
+          "required": ["os", "arch", "cpus", "build_profile", "debug_assertions"],
+          "properties": {
+            "os": { "type": "string" },
+            "arch": { "type": "string" },
+            "cpus": { "type": "integer", "minimum": 1 },
+            "cpu_model": { "type": ["string", "null"] },
+            "memory_mib": { "type": ["integer", "null"] },
+            "hostname": { "type": ["string", "null"] },
+            "rustc": { "type": ["string", "null"] },
+            "build_profile": { "enum": ["debug", "release"] },
+            "debug_assertions": { "type": "boolean" }
+          }
+        },
+        "git": {
+          "type": "object",
+          "properties": {
+            "commit": { "type": ["string", "null"] },
+            "branch": { "type": ["string", "null"] },
+            "describe": { "type": ["string", "null"] },
+            "dirty_files": { "type": ["integer", "null"] },
+            "root": { "type": ["string", "null"] }
+          }
+        }
+      }
+    },
+    "metric": {
+      "type": "object",
+      "required": ["suite", "name", "unit", "value", "stats"],
+      "properties": {
+        "suite": { "type": "string" },
+        "name": { "type": "string" },
+        "unit": { "type": "string", "examples": ["ns/op", "MiB/s", "bits/byte", "chi2", "cores"] },
+        "value": { "type": "number" },
+        "ops_per_sec": { "type": ["number", "null"] },
+        "stats": { "$ref": "#/definitions/stats" },
+        "meta": { "type": "object" }
+      }
+    },
+    "stats": {
+      "type": "object",
+      "required": ["n", "mean", "median", "p95", "min", "max", "stddev", "cv_pct"],
+      "properties": {
+        "n": { "type": "integer", "minimum": 1 },
+        "mean": { "type": "number" },
+        "median": { "type": "number" },
+        "p95": { "type": "number" },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "stddev": { "type": "number", "minimum": 0 },
+        "cv_pct": { "type": "number", "minimum": 0 }
+      }
+    },
+    "check": {
+      "type": "object",
+      "required": ["suite", "name", "passed", "detail"],
+      "properties": {
+        "suite": { "type": "string" },
+        "name": { "type": "string" },
+        "passed": { "type": "boolean" },
+        "detail": { "type": "string" }
+      }
+    },
+    "keyStrength": {
+      "type": "object",
+      "required": ["algorithm", "key_or_digest_bits", "classical_bits", "quantum", "notes", "source"],
+      "properties": {
+        "algorithm": { "type": "string" },
+        "key_or_digest_bits": { "type": "integer", "minimum": 0 },
+        "classical_bits": { "type": "integer", "minimum": 0 },
+        "quantum": { "type": "string" },
+        "notes": { "type": "string" },
+        "source": { "type": "string" }
+      }
+    },
+    "model": {
+      "type": "object",
+      "required": ["name", "unit", "value", "assumption"],
+      "properties": {
+        "name": { "type": "string" },
+        "unit": { "type": "string" },
+        "value": { "type": "number" },
+        "assumption": { "type": "string" }
+      }
+    }
+  }
+}

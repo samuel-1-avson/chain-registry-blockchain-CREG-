@@ -1867,6 +1867,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "ai-config",
+ "alloy",
  "anyhow",
  "arboard",
  "axum",
@@ -2570,6 +2571,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "creg-bench"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "chrono",
+ "clap",
+ "common",
+ "consensus",
+ "ed25519-dalek",
+ "hex",
+ "hmac 0.12.1",
+ "k256",
+ "pbkdf2 0.12.2",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "threshold-encryption",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -7579,6 +7603,7 @@ dependencies = [
  "tokio",
  "tracing",
  "urlencoding",
+ "which",
 ]
 
 [[package]]

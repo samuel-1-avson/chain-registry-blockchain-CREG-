@@ -1,0 +1,34 @@
+[package]
+name = "creg-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "CREG benchmark harness: measures crypto, consensus, chain, network and system behaviour and records versioned results with baselines"
+
+[[bin]]
+name = "creg-bench"
+path = "src/main.rs"
+
+[dependencies]
+common               = { path = "../common" }
+consensus            = { path = "../consensus" }
+threshold-encryption = { path = "../threshold-encryption" }
+
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+anyhow       = { workspace = true }
+chrono       = { workspace = true }
+sha2         = { workspace = true }
+hex          = { workspace = true }
+rand         = { workspace = true }
+clap         = { workspace = true }
+
+ed25519-dalek = { workspace = true }
+aes-gcm       = "0.10"
+x25519-dalek  = { version = "2.0", features = ["static_secrets"] }
+hmac          = "0.12"
+pbkdf2        = "0.12"
+k256          = { version = "0.13", features = ["ecdh"] }
+
+[lints]
+workspace = true
