@@ -2672,9 +2672,13 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "common",
+ "hex",
+ "k256",
  "reqwest",
  "serde",
  "serde_json",
+ "sha3",
  "tokio",
 ]
 

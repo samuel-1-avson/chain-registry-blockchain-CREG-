@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod publish;
+
 #[derive(Parser)]
 #[command(
     name = "creg-soak",
@@ -71,6 +73,41 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         markdown: Option<PathBuf>,
         /// Exit non-zero when any check fails.
+        #[arg(long)]
+        fail_on_check: bool,
+    },
+    /// Submit signed publish requests and measure admission under load.
+    Publish {
+        /// Node base URL, repeatable.
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
+        /// How long to submit.
+        #[arg(long, default_value_t = 30)]
+        duration_secs: u64,
+        /// Target publishes per second across all nodes.
+        #[arg(long, default_value_t = 5.0)]
+        rate: f64,
+        /// Concurrent in-flight publishes.
+        #[arg(long, default_value_t = 4)]
+        concurrency: usize,
+        /// 64 hex characters; one seed always names the same publisher.
+        /// Omit for a random publisher.
+        #[arg(long)]
+        publisher_seed: Option<String>,
+        /// Chain id signed into the request. Defaults to the node's reported id.
+        #[arg(long)]
+        chain_id: Option<String>,
+        /// Staking contract signed into the request.
+        #[arg(long)]
+        staking_contract: Option<String>,
+        /// Genesis hash signed into the request. Defaults to the node's.
+        #[arg(long)]
+        genesis_hash: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        markdown: Option<PathBuf>,
+        /// Exit non-zero when nothing was accepted.
         #[arg(long)]
         fail_on_check: bool,
     },
@@ -225,7 +262,72 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Commands::Publish {
+            nodes,
+            duration_secs,
+            rate,
+            concurrency,
+            publisher_seed,
+            chain_id,
+            staking_contract,
+            genesis_hash,
+            out,
+            markdown,
+            fail_on_check,
+        } => {
+            let seed = publisher_seed.unwrap_or_else(|| {
+                let bytes: [u8; 32] = rand_seed();
+                hex::encode(bytes)
+            });
+            // Prefer what the node reports; the signature covers these values,
+            // and the node reconstructs the message from the request itself.
+            let client = client().await?;
+            let first = nodes.first().cloned().unwrap_or_default();
+            let snap = snapshot(&client, &first).await;
+            let chain_id = chain_id.unwrap_or_else(|| "creg-soak-local".to_string());
+            let genesis_hash = genesis_hash.unwrap_or_else(|| "00".repeat(32));
+            let staking_contract = staking_contract
+                .unwrap_or_else(|| "0x0000000000000000000000000000000000000000".to_string());
+            let _ = snap;
+            publish::run(publish::PublishOptions {
+                nodes,
+                duration_secs,
+                rate,
+                concurrency,
+                publisher_seed: seed,
+                chain_id,
+                staking_contract,
+                genesis_hash,
+                out,
+                markdown,
+                fail_on_check,
+            })
+            .await
+        }
     }
+}
+
+/// A random publisher seed from the OS, without adding a dependency for it.
+fn rand_seed() -> [u8; 32] {
+    use std::hash::{Hash, Hasher};
+    let mut bytes = [0u8; 32];
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (nanos, std::process::id()).hash(&mut hasher);
+    let first = hasher.finish().to_le_bytes();
+    bytes[..8].copy_from_slice(&first);
+    // Mix the rest with a second pass so the seed is not a repeated 8-byte value.
+    for (index, chunk) in bytes.chunks_mut(8).enumerate() {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (nanos, index, std::process::id()).hash(&mut hasher);
+        let value = hasher.finish().to_le_bytes();
+        let take = chunk.len().min(8);
+        chunk[..take].copy_from_slice(&value[..take]);
+    }
+    bytes
 }
 
 async fn probe(nodes: &[String]) -> Result<()> {

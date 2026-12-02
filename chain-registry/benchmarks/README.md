@@ -66,8 +66,33 @@ diverges beyond `--height-tolerance`, or exceeds `--max-error-rate`.
 Its load is read-only (`GET /v1/chain/stats`) in this version, so it proves API
 health, latency under concurrency and convergence — not consensus throughput.
 `all_nodes_advanced` will therefore fail on an idle network that does not
-produce empty blocks. Driving real block production needs publish load with a
-staked publisher key for the target network, which is the next increment.
+produce empty blocks.
+
+### Publish load (`creg-soak publish`)
+
+```bash
+creg-soak publish --node http://127.0.0.1:8080 \
+  --chain-id creg-phase-c-testnet-2026-09-26-r7 \
+  --staking-contract 0x61c00EBe7C46f0bcE63942F7E15Bcc434DFC9B7C \
+  --publisher-seed $(openssl rand -hex 32) \
+  --duration-secs 60 --rate 10
+```
+
+Each request carries a real Ed25519 signature over `publish_signature_message_v2`
+and an EVM `personal_sign` proof, exactly what the node verifies before it looks
+at stake. Accepted/rejected counts, admission latency percentiles and the node's
+own rejection text are recorded, so a run that cannot publish says why.
+
+Rejections are diagnosable by design:
+
+| Node answer | Meaning |
+| --- | --- |
+| `400 ... staking contract does not match this node` | proofs verified, wrong network binding |
+| `403 ... has no on-chain stake` | proofs verified, staking lookup rejected the key |
+| `400 Invalid publisher signature` | the signed payload itself is wrong |
+
+Accepted publishes need a **staked publisher key** on the target network. The
+anvil lab mints one; no harness can fake that, and this one does not try.
 
 ### Replaying a captured block
 

@@ -13,9 +13,13 @@ path = "src/main.rs"
 anyhow       = { workspace = true }
 chrono       = { workspace = true }
 clap         = { workspace = true }
+common       = { path = "../common" }
+hex          = { workspace = true }
+k256         = { version = "0.13", features = ["ecdsa"] }
 reqwest      = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
+sha3         = "0.10"
 tokio        = { workspace = true }
 
 [lints]
