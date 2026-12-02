@@ -10,7 +10,9 @@ param(
     [string]$RpcUrl = "https://ethereum-sepolia-rpc.publicnode.com",
     [double]$StakeAmountEth = 1.0,
     [switch]$ApproveOnly,
-    [switch]$StakeOnly
+    [switch]$StakeOnly,
+    # Which deployment to stake into. Defaults to the R7 phase-C spec.
+    [string]$ChainSpec = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,7 +22,11 @@ if (-not (Test-Path $PublisherKeyFile)) { throw "Key file not found: $PublisherK
 $PublisherKey = (Get-Content $PublisherKeyFile -Raw).Trim()
 if ($PublisherKey -notmatch '^0x[a-fA-F0-9]{64}$') { throw "Key file must contain 0x + 64 hex chars" }
 
-$spec = Get-Content (Join-Path $scriptDir "chain-spec.sepolia.json") -Raw | ConvertFrom-Json
+if (-not $ChainSpec) { $ChainSpec = Join-Path $scriptDir "phase-c/r7/chain-spec.json" }
+if (-not (Test-Path $ChainSpec)) { throw "Missing chain spec: $ChainSpec" }
+$spec = Get-Content $ChainSpec -Raw | ConvertFrom-Json
+Write-Host "Chain spec: $ChainSpec (chain id $($spec.chain_id))"
+Write-Host "Staking:    $($spec.contracts.staking)"
 $token = $spec.contracts.creg_token
 $staking = $spec.contracts.staking
 $wei = [bigint]([math]::Floor($StakeAmountEth * 1e18))

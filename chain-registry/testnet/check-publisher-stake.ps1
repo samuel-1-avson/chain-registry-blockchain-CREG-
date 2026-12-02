@@ -6,13 +6,18 @@
 
 param(
     [string]$RpcUrl = "https://ethereum-sepolia-rpc.publicnode.com",
-    [string]$PublisherAddress = ""
+    [string]$PublisherAddress = "",
+    # Which deployment to check. Defaults to the R7 phase-C spec.
+    [string]$ChainSpec = ""
 )
 
 $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-$specPath = Join-Path $scriptDir "chain-spec.sepolia.json"
+if (-not $ChainSpec) { $ChainSpec = Join-Path $scriptDir "phase-c/r7/chain-spec.json" }
+$specPath = $ChainSpec
+if (-not (Test-Path $specPath)) { throw "Missing chain spec: $specPath" }
+Write-Host "Chain spec:     $specPath"
 $spec = Get-Content $specPath -Raw | ConvertFrom-Json
 $staking = $spec.contracts.staking
 $token = $spec.contracts.creg_token

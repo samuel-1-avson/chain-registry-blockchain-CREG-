@@ -9,7 +9,10 @@ param(
     [string]$PublisherAddress = "",
     [string]$FromPrivateKey = "",
     [double]$AmountCreg = 2.0,
-    [switch]$ViaGovernance
+    [switch]$ViaGovernance,
+    # Which deployment to fund against. Defaults to the R7 phase-C spec; pass
+    # chain-spec.sepolia.json only when deliberately targeting the older one.
+    [string]$ChainSpec = ""
 )
 
 function Resolve-SepoliaRpc {
@@ -78,7 +81,10 @@ if (-not $PublisherAddress) {
     throw "Set -PublisherAddress or run prepare-sepolia-publish.ps1 (creates .env.publish.local)"
 }
 
-$spec = Get-Content (Join-Path $scriptDir "chain-spec.sepolia.json") -Raw | ConvertFrom-Json
+if (-not $ChainSpec) { $ChainSpec = Join-Path $scriptDir "phase-c/r7/chain-spec.json" }
+if (-not (Test-Path $ChainSpec)) { throw "Missing chain spec: $ChainSpec" }
+$spec = Get-Content $ChainSpec -Raw | ConvertFrom-Json
+Write-Host "Chain spec: $ChainSpec (chain id $($spec.chain_id))"
 $token = $spec.contracts.creg_token
 $wei = [bigint]([math]::Floor($AmountCreg * 1e18))
 
