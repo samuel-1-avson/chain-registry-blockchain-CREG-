@@ -32,6 +32,7 @@ use super::schema::{
     ExecutionTier, KernelBehaviorGraphV1, KernelViolationCode, PhaseCoverageV1, RawKernelEvent,
     TriggerSpecV1, MAX_KERNEL_EVENTS,
 };
+use super::tracer::{BehaviourTracer, NsjailLogTracer};
 use anyhow::{Context, Result};
 use common::{Finding, FindingSeverity, PackageId, PackageManifest};
 use serde::{Deserialize, Serialize};
@@ -920,6 +921,11 @@ fn build_nsjail_args_with_options(
 }
 
 /// Extract canonical `RawKernelEvent` records from `nsjail` seccomp/audit logs.
+///
+/// Deprecated for production paths since P3-01: package stderr is
+/// package-controlled and is only scanned for canary bytes. `NsjailLogTracer`
+/// reads nsjail's host-only `--log` file instead. Kept for stored-result replay
+/// and parser regression tests.
 pub fn parse_nsjail_telemetry(stderr: &[u8]) -> Vec<RawKernelEvent> {
     let slice = &stderr[..stderr.len().min(MAX_NSJAIL_STDIO_BYTES)];
     let text = String::from_utf8_lossy(slice);
@@ -1513,14 +1519,16 @@ pub async fn run_nsjail_sandbox_strict(
             }
         };
         let nsjail_log = read_bounded_file(&log_path, MAX_NSJAIL_LOG_BYTES);
-        let log_truncated = std::fs::metadata(&log_path)
-            .map(|meta| meta.len() as usize > MAX_NSJAIL_LOG_BYTES)
-            .unwrap_or(false);
-        if run.stdout.exceeded || run.stderr.exceeded || log_truncated {
+        let mut tracer = NsjailLogTracer::new(&log_path);
+        let tracer_output = tracer
+            .collect()
+            .with_context(|| format!("collect nsjail telemetry for phase '{}'", phase.name))?;
+        if run.stdout.exceeded || run.stderr.exceeded || tracer_output.truncated {
             telemetry_truncated = true;
         }
-        all_events.extend(parse_nsjail_log(&nsjail_log));
-        all_events.extend(parse_nsjail_telemetry(&run.stderr.bytes));
+        all_events.extend(tracer_output.events);
+        // P3-01: package stdout/stderr are package-controlled. They are still
+        // scanned for canary bytes, but never parsed as kernel telemetry.
         all_leaks.extend(canary.scan_payload(CanaryChannel::Stdout, &run.stdout.bytes));
         all_leaks.extend(canary.scan_payload(CanaryChannel::Stderr, &run.stderr.bytes));
 

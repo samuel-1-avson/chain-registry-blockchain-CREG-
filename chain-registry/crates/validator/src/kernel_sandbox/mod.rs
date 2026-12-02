@@ -10,6 +10,7 @@ pub mod firecracker;
 pub mod nsjail;
 pub mod phase_plan;
 pub mod schema;
+pub mod tracer;
 
 pub use canary::{CanaryProfile, CanarySecret};
 pub use cgroup::{
@@ -38,6 +39,7 @@ pub use schema::{
     KernelViolationCode, MemoryAnomaly, PhaseCoverageV1, RawKernelEvent, TriggerSpecV1,
     KERNEL_GRAPH_SCHEMA_VERSION, TRIGGER_SPEC_SCHEMA_VERSION,
 };
+pub use tracer::{BehaviourTracer, NsjailLogTracer, TracerOutput};
 
 #[cfg(test)]
 mod tests {
