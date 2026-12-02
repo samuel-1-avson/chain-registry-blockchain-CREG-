@@ -542,15 +542,58 @@ fn spawn_run(
 /// The git root is not enough here: this repository keeps the Rust workspace in
 /// `chain-registry/`, one level below `.git`, so the search looks for the
 /// directory that actually holds `benchmarks/` next to a `Cargo.toml`.
+fn is_workspace(dir: &Path) -> bool {
+    dir.join("Cargo.toml").is_file() && dir.join("benchmarks").is_dir()
+}
+
+/// The last checkout the harness resolved, remembered so that `compare` and
+/// `report` work from any directory (a shell usually starts outside the repo).
+fn saved_root_path() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".creg").join("bench-root"))
+}
+
+fn saved_root() -> Option<PathBuf> {
+    let path = saved_root_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn remember_root(root: &Path) {
+    let Some(path) = saved_root_path() else { return };
+    let rendered = root.to_string_lossy().to_string();
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(rendered.as_str()) {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, rendered);
+}
+
 fn workspace_root(cwd: &Path) -> Option<PathBuf> {
+    // 1. Explicit override wins.
+    if let Some(root) = std::env::var_os("CREG_BENCH_ROOT") {
+        let root = PathBuf::from(root);
+        if is_workspace(&root) {
+            return Some(root);
+        }
+    }
+    // 2. Walk up from the working directory.
     let mut dir = Some(cwd.to_path_buf());
     while let Some(current) = dir {
-        if current.join("Cargo.toml").is_file() && current.join("benchmarks").is_dir() {
+        if is_workspace(&current) {
+            remember_root(&current);
             return Some(current);
         }
         dir = current.parent().map(|parent| parent.to_path_buf());
     }
-    None
+    // 3. Fall back to the last checkout that worked.
+    saved_root().filter(|root| is_workspace(root))
 }
 
 fn bench_path(cwd: &Path, relative: &str) -> PathBuf {
