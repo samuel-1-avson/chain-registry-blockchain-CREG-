@@ -55,6 +55,17 @@ set "FORGE=forge"
 if exist "%USERPROFILE%\.foundry\bin\forge.exe" set "FORGE=%USERPROFILE%\.foundry\bin\forge.exe"
 "%FORGE%" test --offline
 call :mark contracts-forge-test %errorlevel%
+rem P1-06 sandbox corpus gate: opt-in because it needs the dedicated test box
+rem and a full run takes ~50 minutes.
+if /I "%CREG_SANDBOX_GATE%"=="1" (
+  call "%~dp0sandbox-corpus.bat" > "%LOG_DIR%\sandbox-gate.log" 2>&1
+  if errorlevel 1 set "FAILED=1"
+  type "%LOG_DIR%\sandbox-gate.log"
+  findstr /B "GATE " "%LOG_DIR%\sandbox-gate.log" >> "%SUMMARY%"
+) else (
+  echo GATE sandbox-corpus SKIP ^(set CREG_SANDBOX_GATE=1 to run on the test box^)
+  >> "%SUMMARY%" echo GATE sandbox-corpus SKIP (set CREG_SANDBOX_GATE=1)
+)
 echo.
 if "%FAILED%"=="0" goto summary_pass
 echo SUMMARY: FAIL
