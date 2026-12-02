@@ -7,6 +7,7 @@
 pub mod canary;
 pub mod firecracker;
 pub mod nsjail;
+pub mod phase_plan;
 pub mod schema;
 
 pub use canary::{CanaryProfile, CanarySecret};

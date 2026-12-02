@@ -52,7 +52,7 @@ FROM node:24-alpine@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bb
 RUN apk add --no-cache ca-certificates && \
     rm -rf /var/cache/apk/* /tmp/* /root/.cache /var/log/apk.log && \
     adduser -D -u 99999 sandbox && \
-    mkdir -p /pkg /home/sandbox /work /mnt /proc && \
+    mkdir -p /pkg /home/sandbox /work /mnt /proc /phase && \
     touch /pkg/package.tar.gz /dev/null /dev/urandom && \
     chown 99999:99999 /pkg /home/sandbox /work && \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
@@ -61,16 +61,22 @@ FROM python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b87
 RUN apk add --no-cache ca-certificates && \
     rm -rf /var/cache/apk/* /tmp/* /root/.cache /var/log/apk.log && \
     adduser -D -u 99999 sandbox && \
-    mkdir -p /pkg /home/sandbox /work /mnt /proc && \
+    mkdir -p /pkg /home/sandbox /work /mnt /proc /phase && \
     touch /pkg/package.tar.gz /dev/null /dev/urandom && \
     chown 99999:99999 /pkg /home/sandbox /work && \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
+
+# P2-02: sdist builds run with --no-build-isolation, so the pinned PEP 517
+# backend must exist in the rootfs (the Python 3.12 base no longer ships it).
+RUN /usr/local/bin/python3 -m pip install --no-cache-dir --disable-pip-version-check \
+    setuptools==75.8.0 wheel==0.45.1 && \
+    rm -rf /root/.cache/pip
 
 FROM rust:1.98.1-alpine@sha256:7cc1c22d77d9432f7fe012a70e6d3e555af54c2a6832700ed7d553f1769ae89f AS rootfs-cargo
 RUN apk add --no-cache ca-certificates musl-dev && \
     rm -rf /var/cache/apk/* /tmp/* /root/.cache /var/log/apk.log && \
     adduser -D -u 99999 sandbox && \
-    mkdir -p /pkg /home/sandbox /work /mnt /proc && \
+    mkdir -p /pkg /home/sandbox /work /mnt /proc /phase && \
     touch /pkg/package.tar.gz /dev/null /dev/urandom && \
     chown 99999:99999 /pkg /home/sandbox /work && \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
@@ -79,7 +85,7 @@ FROM ruby:3-alpine@sha256:6da3ea1a535eac195b4c4c34007936dda0a3c97468199c28c599e2
 RUN apk add --no-cache ca-certificates build-base && \
     rm -rf /var/cache/apk/* /tmp/* /root/.cache /var/log/apk.log && \
     adduser -D -u 99999 sandbox && \
-    mkdir -p /pkg /home/sandbox /work /mnt /proc && \
+    mkdir -p /pkg /home/sandbox /work /mnt /proc /phase && \
     touch /pkg/package.tar.gz /dev/null /dev/urandom && \
     chown 99999:99999 /pkg /home/sandbox /work && \
     ln -sf /usr/local/bin/gem /usr/bin/gem && \
@@ -90,7 +96,7 @@ FROM maven:3-eclipse-temurin-21-alpine@sha256:78ee9a821e803c2d2f85d9e7c78a1c0bf4
 RUN apk add --no-cache ca-certificates && \
     rm -rf /var/cache/apk/* /tmp/* /root/.cache /var/log/apk.log && \
     adduser -D -u 99999 sandbox && \
-    mkdir -p /pkg /home/sandbox /work /mnt /proc && \
+    mkdir -p /pkg /home/sandbox /work /mnt /proc /phase && \
     touch /pkg/package.tar.gz /dev/null /dev/urandom && \
     chown 99999:99999 /pkg /home/sandbox /work && \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true

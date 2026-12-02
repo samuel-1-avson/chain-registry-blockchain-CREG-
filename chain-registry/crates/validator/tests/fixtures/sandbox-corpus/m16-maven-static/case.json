@@ -1,0 +1,1 @@
+{"id":"m16-maven-static","ecosystem":"maven","artifact":"jar","phase":"install","description":"jar class static initializer dumps the AWS canary environment","expected_findings":["KB-CANARY-EXFIL"],"covered_findings":["KB-CANARY-EXFIL"],"notes":"P2-02: Maven rootfs loads every class with initialize=true through JarLoader; the static initializer prints the canary."}
