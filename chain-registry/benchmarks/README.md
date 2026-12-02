@@ -384,13 +384,16 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
   | Change | validation | + store | blocks/s | speedup |
   | --- | ---: | ---: | ---: | ---: |
   | before (`k256`, serial) | 369 ms | 422 ms | 2.4 | — |
-  | native `secp256k1` (landed) | **171 ms** | 224 ms | **4.5** | **2.15×** |
-  | + parallel verify (projected) | 24 ms | 77 ms | 13.0 | 5.4× |
+  | native `secp256k1` | 171 ms | 224 ms | 4.5 | 2.15× |
+  | + parallel verify (landed) | **51.5 ms** | 107 ms | **9.3** | **7.2×** |
 
-  Parallelism is now the remaining lever and is a real refactor: signature checks
-  have to be hoisted ahead of the sequential controller/nonce walk, with errors
-  attributed deterministically. Once it lands the store is the ceiling again, so
-  store batching is the next job after it.
+  Parallel verification landed on top of the native recovery: signature checks
+  run in a scoped-thread pre-pass and their results are consumed in transaction
+  order, so the first error and its message stay serial. Measured twice:
+  **53.7 / 49.3 ms** validation, from 171 ms — **3.3×** for that step alone and
+  **7.2×** against the original k256 path, better than the 5.9× projected.
+  The store (~55 ms) is now the ceiling, so batch shape and sync policy are the
+  next lever.
 - **A 1,000-transaction insert allocates ~28 MB — ~84 allocations per transaction.**
   Measured with a counting global allocator reset immediately before a single
   `insert_block`: **28,258 B/tx and 84.4 allocations/tx**, with a process peak of

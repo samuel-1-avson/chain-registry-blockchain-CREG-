@@ -267,6 +267,11 @@ fn validate_block_inner(
     let mut publisher_nonces = HashSet::new();
     let mut lifecycle_nonces = HashSet::new();
     let mut revocations = BTreeMap::new();
+    // Signature checks are pure, so they run ahead of the stateful walk in
+    // parallel; each result is consumed only when its transaction is reached.
+    // This applies pre- and post-activation alike: the walk verifies publisher
+    // signatures in both modes, and only the certificate requirements differ.
+    let mut preverified_signatures = preverify_authorized_signatures(block, config);
 
     for (index, transaction) in block.transactions.iter().enumerate() {
         let outcome = match transaction {
@@ -304,6 +309,9 @@ fn validate_block_inner(
                     &mut loaded_controllers,
                     &mut publisher_nonces,
                     &mut effects,
+                    preverified_signatures
+                        .get_mut(index)
+                        .and_then(|slot| slot.take()),
                 );
                 if result.is_ok() {
                     in_block_published
@@ -546,6 +554,7 @@ fn validate_authorized_publish(
     controllers: &mut BTreeMap<String, Option<NamespaceControllerState>>,
     block_nonces: &mut HashSet<String>,
     effects: &mut NamespaceBlockEffects,
+    preverified_signatures: Option<anyhow::Result<()>>,
 ) -> Result<()> {
     authorization
         .validate_record_binding(record)
@@ -561,7 +570,10 @@ fn validate_authorized_publish(
         anyhow::bail!("publisher authorization is not live at block time");
     }
     let policy = config.publisher_signature_policy_at(block.header.height);
-    verify_publisher_signatures(record, authorization, policy)?;
+    match preverified_signatures {
+        Some(result) => result?,
+        None => verify_publisher_signatures(record, authorization, policy)?,
+    }
     // The key the primary signer named; its signature verified hybrid with
     // it. Chain state binding is checked against it below.
     let primary_pq_pubkey = authorization.primary_pq_pubkey();
@@ -898,6 +910,75 @@ fn verify_publisher_signatures(
         anyhow::bail!("publisher EVM signature does not match its retained address");
     }
     Ok(())
+}
+
+/// Verify every authorized publish's signatures before the sequential walk.
+///
+/// `verify_publisher_signatures` is pure, so the expensive part - the keyset
+/// (Ed25519 or hybrid) and the EVM recovery - can run in parallel. Results are
+/// stored by transaction index and consumed only when that transaction is
+/// reached, so the first error, its type and its message match serial order.
+fn preverify_authorized_signatures(
+    block: &common::Block,
+    config: &NamespaceConsensusConfig,
+) -> Vec<Option<Result<()>>> {
+    const MIN_PARALLEL: usize = 8;
+    const MAX_WORKERS: usize = 16;
+
+    let mut results: Vec<Option<Result<()>>> = block.transactions.iter().map(|_| None).collect();
+    let targets: Vec<usize> = block
+        .transactions
+        .iter()
+        .enumerate()
+        .filter(|(_, transaction)| matches!(transaction, Transaction::PublishAuthorizedV1 { .. }))
+        .map(|(index, _)| index)
+        .collect();
+    if targets.len() < MIN_PARALLEL {
+        return results;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(MAX_WORKERS)
+        .min(targets.len());
+    if workers <= 1 {
+        return results;
+    }
+
+    let policy = config.publisher_signature_policy_at(block.header.height);
+    let per_worker = targets.len().div_ceil(workers);
+    let mut verified = Vec::with_capacity(targets.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in targets.chunks(per_worker) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|&index| {
+                        let Transaction::PublishAuthorizedV1 {
+                            record,
+                            authorization,
+                            ..
+                        } = &block.transactions[index]
+                        else {
+                            unreachable!("targets only holds authorized publishes")
+                        };
+                        (
+                            index,
+                            verify_publisher_signatures(record, authorization, policy),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        for handle in handles {
+            verified.extend(handle.join().expect("signature worker panicked"));
+        }
+    });
+    for (index, outcome) in verified {
+        results[index] = Some(outcome);
+    }
+    results
 }
 
 fn is_lower_sha256(value: &str) -> bool {
@@ -1496,6 +1577,7 @@ mod tests {
                 &mut overlay.controllers,
                 &mut overlay.nonces,
                 &mut overlay.effects,
+                None,
             )
             .map_err(|error| format!("{error:#}"))
         };
