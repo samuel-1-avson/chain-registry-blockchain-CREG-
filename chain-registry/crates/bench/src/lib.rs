@@ -241,6 +241,12 @@ pub struct Ctx {
     pub models: Vec<ModelRow>,
     /// Optional HTTP endpoint for the network suite.
     pub node_url: Option<String>,
+    /// A captured block to replay through the import suite instead of a
+    /// generated one. Loaded and merkle-checked by the CLI.
+    pub replay: Option<common::Block>,
+    /// Write the generated import block here, so it can be replayed later and
+    /// so `--block-file` has a schema to copy.
+    pub dump_block: Option<std::path::PathBuf>,
     /// Optional live viewer. Metrics and checks are copied here after they are
     /// recorded, so an observer can never change what was measured.
     pub events: Option<Sender<BenchEvent>>,
@@ -255,6 +261,8 @@ impl Ctx {
             key_strength: Vec::new(),
             models: Vec::new(),
             node_url,
+            replay: None,
+            dump_block: None,
             events: None,
         }
     }

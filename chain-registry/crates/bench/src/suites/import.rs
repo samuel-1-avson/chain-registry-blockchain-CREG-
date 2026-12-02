@@ -289,6 +289,23 @@ fn block(height: u64, prev_hash: &str, publisher: &str) -> Block {
     block_with(height, prev_hash, publisher, TRANSACTIONS)
 }
 
+/// A captured block carries the network identity its publishers signed for.
+/// Deriving the config from it is what lets a real authorized block validate
+/// instead of failing with "publisher authorization targets another network".
+fn config_for_captured_block(block: &Block) -> NamespaceConsensusConfig {
+    for tx in &block.transactions {
+        if let Transaction::PublishAuthorizedV1 { authorization, .. } = tx {
+            return NamespaceConsensusConfig {
+                chain_id: authorization.chain_id.clone(),
+                genesis_hash: authorization.genesis_hash.clone(),
+                staking_contract: authorization.staking_contract.clone(),
+                ..Default::default()
+            };
+        }
+    }
+    NamespaceConsensusConfig::default()
+}
+
 /// Walk the chain forward one height per iteration and record the insert cost.
 ///
 /// `insert_block` refuses a second canonical block at the same height, so each
@@ -299,14 +316,14 @@ fn store_metric(
     ctx: &mut Ctx,
     chain: &ChainStore,
     name: &str,
-    transactions: usize,
+    mut template: Block,
+    note: serde_json::Value,
     iters: u64,
     samples: usize,
     height: &Cell<u64>,
     prev_hash: &RefCell<String>,
     base_time: chrono::DateTime<Utc>,
 ) {
-    let mut template = block_with(1, &"00".repeat(32), "0xbenchpublisher", transactions);
     ctx.time("import", name, iters, samples, || {
         let next = height.get() + 1;
         height.set(next);
@@ -321,10 +338,7 @@ fn store_metric(
             .expect("insert block");
         *prev_hash.borrow_mut() = template.hash();
     });
-    ctx.annotate(json!({
-        "transactions": transactions,
-        "note": "insert_block re-validates the block, does per-transaction index work, then writes with sync=true (fsync)"
-    }));
+    ctx.annotate(note);
 }
 
 pub fn run(ctx: &mut Ctx) {
@@ -362,13 +376,17 @@ pub fn run(ctx: &mut Ctx) {
     }));
 
     let height = Cell::new(0u64);
-    let prev_hash = RefCell::new(genesis_hash);
+    let prev_hash = RefCell::new(genesis_hash.clone());
     let base_time = Utc::now();
     store_metric(
         ctx,
         &chain,
         "block_store_1000_tx",
-        TRANSACTIONS,
+        block_with(1, &"00".repeat(32), "0xbenchpublisher", TRANSACTIONS),
+        json!({
+            "transactions": TRANSACTIONS,
+            "note": "insert_block re-validates the block, does per-transaction index work, then writes with sync=true (fsync)"
+        }),
         profile.iters(4, 12),
         profile.samples(4, 6),
         &height,
@@ -382,7 +400,11 @@ pub fn run(ctx: &mut Ctx) {
         ctx,
         &chain,
         "block_store_100_tx",
-        100,
+        block_with(1, &"00".repeat(32), "0xbenchpublisher", 100),
+        json!({
+            "transactions": 100,
+            "note": "insert_block re-validates the block, does per-transaction index work, then writes with sync=true (fsync)"
+        }),
         profile.iters(10, 30),
         profile.samples(8, 15),
         &height,
@@ -513,6 +535,145 @@ pub fn run(ctx: &mut Ctx) {
                 == TRANSACTIONS,
         format!("{serial_valid}/{TRANSACTIONS} signatures verify serially and in parallel"),
     );
+
+    if let Some(path) = ctx.dump_block.clone() {
+        // Dump the authorized block: it is the shape real traffic carries, and
+        // replaying it exercises the derived network config as well as the
+        // payload. Its header is rewritten on replay, so the zero parent here
+        // does not matter.
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&authorized_block).expect("serialise block"),
+        )
+        .expect("write block template");
+        ctx.note(format!(
+            "[creg-bench] wrote a {}-transaction authorized block template to {}",
+            authorized_block.transactions.len(),
+            path.display()
+        ));
+    }
+
+    if let Some(captured) = ctx.replay.clone() {
+        let transactions = captured.transactions.len();
+        let captured_height = captured.header.height;
+        let captured_hash = captured.hash();
+        let replay_config = config_for_captured_block(&captured);
+
+        // The transactions are the payload under test; the envelope is not. A
+        // captured header points at a parent this fresh store does not have, so
+        // it is rewritten onto the local tip and the original identity is kept
+        // in the annotation.
+        let mut replayed = captured;
+        let next = height.get() + 1;
+        replayed.header.height = next;
+        replayed.header.prev_hash = prev_hash.borrow().clone();
+        replayed.header.timestamp = base_time + chrono::Duration::seconds(next as i64);
+
+        match chain.configure_namespace_consensus(replay_config.clone()) {
+            Err(err) => {
+                ctx.check(
+                    "import",
+                    "replayed_block_validates",
+                    false,
+                    format!("namespace config rejected: {err:#}"),
+                );
+                ctx.note(format!("[creg-bench] captured block skipped: {err:#}"));
+            }
+            Ok(()) => {
+                match validate_block(&chain, &replayed, &replay_config) {
+                    Err(err) => {
+                        ctx.check(
+                            "import",
+                            "replayed_block_validates",
+                            false,
+                            format!("{err:#}"),
+                        );
+                        ctx.note(format!(
+                            "[creg-bench] captured block did not validate: {err:#}"
+                        ));
+                    }
+                    Ok(_) => {
+                        ctx.time(
+                            "import",
+                            "block_validate_replayed",
+                            profile.iters(1, 2),
+                            profile.samples(3, 5),
+                            || {
+                                black_box(
+                                    validate_block(&chain, black_box(&replayed), &replay_config)
+                                        .expect("replayed block validates"),
+                                );
+                            },
+                        );
+                        ctx.annotate(json!({
+                        "transactions": transactions,
+                        "captured_height": captured_height,
+                        "captured_hash": captured_hash,
+                        "note": "captured transactions validated through the node crate; header rewritten onto the local tip, payload untouched"
+                    }));
+                        ctx.check(
+                        "import",
+                        "replayed_block_validates",
+                        true,
+                        format!("{transactions} captured transactions from height {captured_height}"),
+                    );
+
+                        // Authorization nonces are one-time, and Ctx::time always
+                        // runs a warmup plus at least three samples, so a captured
+                        // authorized block can only be inserted once. Measure that
+                        // single insert directly instead of pretending otherwise.
+                        let has_authorizations = replayed
+                            .transactions
+                            .iter()
+                            .any(|tx| matches!(tx, Transaction::PublishAuthorizedV1 { .. }));
+                        if has_authorizations {
+                            let next = height.get() + 1;
+                            height.set(next);
+                            replayed.header.height = next;
+                            replayed.header.prev_hash = prev_hash.borrow().clone();
+                            replayed.header.timestamp =
+                                base_time + chrono::Duration::seconds(next as i64);
+                            let start = std::time::Instant::now();
+                            chain
+                                .insert_block(black_box(&replayed))
+                                .expect("insert captured block");
+                            let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+                            *prev_hash.borrow_mut() = replayed.hash();
+                            ctx.scalar(
+                                "import",
+                                "block_store_replayed",
+                                "ms",
+                                elapsed_ms,
+                                json!({
+                                    "transactions": transactions,
+                                    "captured_height": captured_height,
+                                    "observations": 1,
+                                    "note": "single insert: captured authorizations carry one-time nonces, so a repeat would be rejected rather than measure a write"
+                                }),
+                            );
+                        } else {
+                            store_metric(
+                                ctx,
+                                &chain,
+                                "block_store_replayed",
+                                replayed,
+                                json!({
+                                    "transactions": transactions,
+                                    "captured_height": captured_height,
+                                    "note": "captured block re-inserted at successive heights with the header rewritten"
+                                }),
+                                2,
+                                3,
+                                &height,
+                                &prev_hash,
+                                base_time,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let tip = height.get();
     let stored = chain

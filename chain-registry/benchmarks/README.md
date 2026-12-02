@@ -44,6 +44,35 @@ suite is **not** in shipped builds — it needs `--features import-suite`, which
 links the node crate and builds RocksDB from source. Everything else runs
 anywhere.
 
+### Replaying a captured block
+
+Generated transactions are the default, so import numbers are a floor. To price
+real traffic, capture a block from a node and replay it:
+
+```bash
+curl -s http://127.0.0.1:8080/block/12345 > block.json
+creg-bench run --suite import --block-file block.json
+```
+
+The loader refuses a block whose header merkle root does not match its
+transactions, so a replay cannot silently measure the wrong payload. The header
+is rewritten onto the local chain tip, because a fresh bench store has no parent
+for a captured block; the original height and hash are recorded in the metric
+annotation, and the transactions themselves are untouched. Two metrics appear:
+`block_validate_replayed` and `block_store_replayed`.
+
+`--dump-block <path>` writes the authorized 1,000-transaction block the suite
+built, which doubles as a schema reference and a self-test:
+
+```bash
+creg-bench run --suite import --dump-block /tmp/block.json
+creg-bench run --suite import --block-file /tmp/block.json
+```
+
+A captured block containing authorizations is inserted exactly once, because
+publisher nonces are one-time; that row is recorded as a single observation
+rather than a sample, and says so in its annotation.
+
 **Always use `--release`.** The harness refuses to record numbers from a debug
 build unless you pass `--allow-debug`, which is only useful for checking that a
 suite runs.

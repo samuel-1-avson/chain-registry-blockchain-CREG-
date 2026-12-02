@@ -58,6 +58,14 @@ struct RunOptions {
     /// HTTP endpoint of a running node for the network suite.
     #[arg(long, value_name = "URL")]
     node_url: Option<String>,
+    /// Replay a captured block (JSON) through the import suite instead of
+    /// generating one. Capture it with `curl -s $NODE/block/<height>`.
+    #[arg(long, value_name = "PATH")]
+    block_file: Option<PathBuf>,
+    /// Write the generated 1,000-transaction import block here as a JSON
+    /// template for --block-file, then continue the run.
+    #[arg(long, value_name = "PATH")]
+    dump_block: Option<PathBuf>,
     /// Free-form label recorded with the run (e.g. "pre-release").
     #[arg(long)]
     label: Option<String>,
@@ -86,6 +94,14 @@ struct TuiOptions {
     /// HTTP endpoint of a running node for the network suite.
     #[arg(long, value_name = "URL")]
     node_url: Option<String>,
+    /// Replay a captured block (JSON) through the import suite instead of
+    /// generating one. Capture it with `curl -s $NODE/block/<height>`.
+    #[arg(long, value_name = "PATH")]
+    block_file: Option<PathBuf>,
+    /// Write the generated 1,000-transaction import block here as a JSON
+    /// template for --block-file, then continue the run.
+    #[arg(long, value_name = "PATH")]
+    dump_block: Option<PathBuf>,
     /// Free-form label recorded with the run (e.g. "pre-release").
     #[arg(long)]
     label: Option<String>,
@@ -199,6 +215,30 @@ struct RunOutcome {
     failed_checks: usize,
 }
 
+/// Load a captured block and refuse it if its transactions do not hash to the
+/// header's merkle root — replaying a mismatched block would measure the wrong
+/// thing while looking perfectly successful.
+fn load_block(path: &Path) -> anyhow::Result<common::Block> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read block file {}", path.display()))?;
+    let block: common::Block = serde_json::from_str(&raw)
+        .with_context(|| format!("parse block file {} as a CREG block", path.display()))?;
+    anyhow::ensure!(
+        !block.transactions.is_empty(),
+        "block file {} contains no transactions",
+        path.display()
+    );
+    let computed = common::merkle_root(&block.transactions);
+    anyhow::ensure!(
+        computed == block.header.merkle_root,
+        "block file {} is inconsistent: header merkle_root is {} but its transactions hash to {}",
+        path.display(),
+        block.header.merkle_root,
+        computed
+    );
+    Ok(block)
+}
+
 /// Execute a run and persist it.
 ///
 /// This is the single measurement path: the plain CLI and the dashboard both
@@ -228,6 +268,18 @@ fn perform_run(
 
     let mut ctx = Ctx::new(profile, options.node_url.clone());
     ctx.events = events;
+    ctx.replay = match &options.block_file {
+        Some(path) => Some(load_block(path)?),
+        None => None,
+    };
+    ctx.dump_block = options.dump_block.clone();
+    if let Some(block) = &ctx.replay {
+        ctx.note(format!(
+            "[creg-bench] replaying {} transactions captured at height {}",
+            block.transactions.len(),
+            block.header.height
+        ));
+    }
 
     let stabilize_secs = if options.no_stabilize {
         0
@@ -391,6 +443,8 @@ fn tui(options: TuiOptions) -> anyhow::Result<i32> {
         out: options.out.clone(),
         markdown: None,
         node_url: options.node_url.clone(),
+        block_file: options.block_file.clone(),
+        dump_block: options.dump_block.clone(),
         label: options.label.clone(),
         allow_debug: options.allow_debug,
         no_stabilize: options.no_stabilize,
