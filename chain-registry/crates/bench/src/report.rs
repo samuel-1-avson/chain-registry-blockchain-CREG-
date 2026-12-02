@@ -23,7 +23,12 @@ pub fn read_json(path: &Path) -> anyhow::Result<RunResult> {
 /// Only latency-style units are "lower is better"; throughput and rates are
 /// the opposite. Getting this backwards would label every speed-up a regression.
 fn higher_is_better(unit: &str) -> bool {
-    !matches!(unit, "ns/op" | "ms/op" | "us/op")
+    // Latency and allocation quantities are the ones where a smaller number
+    // wins. Memory per block ("MiB") is a footprint, not a throughput.
+    !matches!(
+        unit,
+        "ns/op" | "ms/op" | "us/op" | "B/tx" | "allocs/tx" | "MiB"
+    )
 }
 
 /// Statistical quality scalars are not performance: a chi-square that moves
@@ -509,5 +514,19 @@ mod tests {
             .find(|row| row.key == "test.m")
             .expect("row");
         assert!(matches!(row.verdict, Verdict::Stable));
+    }
+
+    #[test]
+    fn allocation_units_are_lower_is_better() {
+        // A transaction that allocates more is worse, even though the raw
+        // number grew.
+        assert!(matches!(
+            verdict_for("B/tx", 100.0, 150.0, 1.0, 25.0),
+            Verdict::Regressed
+        ));
+        assert!(matches!(
+            verdict_for("allocs/tx", 10.0, 20.0, 1.0, 25.0),
+            Verdict::Regressed
+        ));
     }
 }

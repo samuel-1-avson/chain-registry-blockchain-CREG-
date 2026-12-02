@@ -391,6 +391,12 @@ Numbers from one laptop (Ryzen 7 8845HS, release), reproducible with
   have to be hoisted ahead of the sequential controller/nonce walk, with errors
   attributed deterministically. Once it lands the store is the ceiling again, so
   store batching is the next job after it.
+- **A 1,000-transaction insert allocates ~28 MB — ~84 allocations per transaction.**
+  Measured with a counting global allocator reset immediately before a single
+  `insert_block`: **28,258 B/tx and 84.4 allocations/tx**, with a process peak of
+  **86.6 MiB**. The counters see Rust allocations only; RocksDB's C++ side is not
+  instrumented, which is why the RSS probe is recorded beside them. This is the
+  class of cost the harness could not see before.
 - **Phase-signature verification** is 37 µs Ed25519 vs 216 µs hybrid (5.8×), so
   the round cost is signing-bound, not verification-bound.
 

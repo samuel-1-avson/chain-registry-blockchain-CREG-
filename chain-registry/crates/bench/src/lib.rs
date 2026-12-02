@@ -15,6 +15,7 @@
 //!    a debug-profile build is flagged instead of silently producing slow
 //!    numbers.
 
+pub mod alloc;
 pub mod events;
 pub mod hostinfo;
 pub mod report;

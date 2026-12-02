@@ -393,6 +393,61 @@ pub fn run(ctx: &mut Ctx) {
         &prev_hash,
         base_time,
     );
+
+    // Allocation cost of one 1,000-transaction insert. The block is built before
+    // the counters are reset, so only `insert_block` itself is attributed. The
+    // counters see Rust allocations; RocksDB's internal C++ allocations are not
+    // counted, which is why the RSS probe is recorded alongside them.
+    let probe_height = height.get() + 1;
+    let mut alloc_probe = block_with(
+        probe_height,
+        &prev_hash.borrow().clone(),
+        "0xbenchpublisher",
+        TRANSACTIONS,
+    );
+    alloc_probe.header.timestamp = base_time + chrono::Duration::seconds(probe_height as i64);
+    crate::alloc::reset();
+    let insert_started = std::time::Instant::now();
+    chain
+        .insert_block(black_box(&alloc_probe))
+        .expect("insert allocation probe");
+    let insert_elapsed = insert_started.elapsed();
+    let (allocations, bytes) = crate::alloc::take();
+    *prev_hash.borrow_mut() = alloc_probe.hash();
+    height.set(probe_height);
+
+    ctx.annotate(json!({
+        "transactions": TRANSACTIONS,
+        "note": "allocation probe: one insert_block call, counters reset after the block was built"
+    }));
+    ctx.scalar(
+        "import",
+        "alloc_bytes_per_tx",
+        "B/tx",
+        bytes as f64 / TRANSACTIONS as f64,
+        json!({ "allocations": allocations, "bytes": bytes, "transactions": TRANSACTIONS }),
+    );
+    ctx.scalar(
+        "import",
+        "alloc_count_per_tx",
+        "allocs/tx",
+        allocations as f64 / TRANSACTIONS as f64,
+        json!({ "allocations": allocations, "transactions": TRANSACTIONS }),
+    );
+    ctx.scalar(
+        "import",
+        "insert_probe_ms",
+        "ms/op",
+        insert_elapsed.as_secs_f64() * 1e3,
+        json!({ "note": "single wall-time sample of the allocation probe insert, not a distribution" }),
+    );
+    ctx.scalar(
+        "import",
+        "rss_peak_mib",
+        "MiB",
+        crate::alloc::peak_rss_mib(),
+        json!({ "note": "process peak working set after the import suite" }),
+    );
     // Fixed-cost probe: the same path with 10x fewer transactions. If this costs
     // about as much as the 1,000-tx insert, the durability barrier dominates and
     // per-transaction indexing does not.

@@ -43,5 +43,12 @@ pbkdf2        = "0.12"
 k256          = { version = "0.13", features = ["ecdh", "ecdsa"] }
 sha3          = "0.10"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.48", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
 [lints]
 workspace = true

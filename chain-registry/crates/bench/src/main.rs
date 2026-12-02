@@ -16,6 +16,12 @@ use creg_bench::{hostinfo, report, suites, Ctx, Profile, RunMeta, RunResult, SCH
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+/// Count allocations so the import suite can attribute memory to a single
+/// `insert_block`; see `creg_bench::alloc`.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: creg_bench::alloc::CountingAllocator =
+    creg_bench::alloc::CountingAllocator;
+
 #[derive(Parser)]
 #[command(
     name = "creg-bench",
