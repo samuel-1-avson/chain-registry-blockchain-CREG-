@@ -1204,6 +1204,81 @@ fn sparkline(series: &[f64]) -> String {
         .collect()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(key: &str) -> MetricRow {
+        MetricRow {
+            key: key.to_string(),
+            value: "1.00 us".into(),
+            cv: 0.0,
+            rate: String::new(),
+            detail: MetricDetail {
+                unit: "us/op".into(),
+                mean: 1.0,
+                median: 1.0,
+                p95: 1.0,
+                min: 1.0,
+                max: 1.0,
+                stddev: 0.0,
+                n: 1,
+                per_sec: None,
+            },
+            meta: None,
+        }
+    }
+
+    fn app() -> App {
+        let mut app = App::new(Header {
+            profile: "quick".into(),
+            label: None,
+            commit: "test".into(),
+            suites: vec!["package".into(), "crypto".into()],
+            title: None,
+        });
+        app.metrics = vec![row("package.a"), row("crypto.b"), row("package.c")];
+        app
+    }
+
+    #[test]
+    fn filter_is_case_insensitive_and_narrows_movement() {
+        let mut app = app();
+        assert_eq!(app.visible_metrics(), vec![0, 1, 2]);
+        app.filter = "PACKAGE".into();
+        assert_eq!(app.visible_metrics(), vec![0, 2]);
+
+        app.selected = 0;
+        app.move_selection(1);
+        assert_eq!(app.selected, 2, "movement skips the filtered-out row");
+        app.move_selection(1);
+        assert_eq!(app.selected, 2, "movement clamps at the last match");
+    }
+
+    #[test]
+    fn digit_jump_targets_the_first_visible_metric_of_a_suite() {
+        let mut app = app();
+        app.jump_to_suite(1);
+        assert_eq!(app.selected, 1);
+
+        app.filter = "package".into();
+        app.jump_to_suite(1);
+        assert_eq!(app.selected, 1, "a fully filtered-out suite changes nothing");
+
+        app.jump_to_suite(0);
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn hiding_the_selected_row_snaps_to_the_first_match() {
+        let mut app = app();
+        app.selected = 1;
+        app.filter = "package".into();
+        app.clamp_selection_to_visible();
+        assert_eq!(app.selected, 0);
+    }
+}
+
 fn verdict_color(verdict: Verdict) -> Color {
     match verdict {
         Verdict::Improved => Color::Green,
