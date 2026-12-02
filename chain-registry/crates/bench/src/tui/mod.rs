@@ -927,6 +927,42 @@ fn checks_pane(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Red),
         )));
     } else if let Some(summary) = &app.finished {
+        // The feed shows its tail, so details go first and the grade last:
+        // a summary that scrolls itself off screen is not a summary.
+        let mut timings: Vec<&MetricRow> = app
+            .metrics
+            .iter()
+            .filter(|row| matches!(row.detail.unit.as_str(), "ns/op" | "us/op" | "ms/op"))
+            .collect();
+        timings.sort_by(|left, right| right.detail.median.total_cmp(&left.detail.median));
+        if !timings.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "slowest timing metrics",
+                Style::default().fg(Color::Cyan),
+            )));
+            for row in timings.iter().take(5) {
+                lines.push(Line::from(format!("  {:<44} {}", row.key, row.value)));
+            }
+        }
+        let not_passing: Vec<&CheckRow> =
+            app.checks.iter().filter(|row| !row.passed).collect();
+        if !not_passing.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "checks that did not pass",
+                Style::default().fg(Color::Red),
+            )));
+            for row in not_passing {
+                lines.push(Line::from(format!("  {}", row.key)));
+            }
+        }
+        if app.compare.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "note: no baseline loaded, regressions were not assessed",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
         lines.push(Line::from(Span::styled(
             format!("complete · {summary}"),
             Style::default().fg(Color::Green),
