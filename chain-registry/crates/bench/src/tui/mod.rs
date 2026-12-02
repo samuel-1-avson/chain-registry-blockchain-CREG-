@@ -131,6 +131,12 @@ struct App {
     show_detail: bool,
     bottom: BottomView,
     paused: bool,
+    /// Case-insensitive substring filter over metric keys; empty means all.
+    filter: String,
+    /// Whether `/` is capturing keystrokes into `filter`.
+    filter_editing: bool,
+    /// Filter text to restore when editing is cancelled with Esc.
+    filter_before: String,
     finished: Option<String>,
     failure: Option<String>,
 }
@@ -163,6 +169,9 @@ impl App {
             show_detail: false,
             bottom: BottomView::Checks,
             paused: false,
+            filter: String::new(),
+            filter_editing: false,
+            filter_before: String::new(),
             finished: None,
             failure: None,
         }
@@ -281,14 +290,70 @@ impl App {
         };
     }
 
-    /// Move the metric cursor; doing so stops auto-follow.
+    /// Indices into `metrics` that match the current filter, in run order.
+    fn visible_metrics(&self) -> Vec<usize> {
+        if self.filter.is_empty() {
+            return (0..self.metrics.len()).collect();
+        }
+        let needle = self.filter.to_ascii_lowercase();
+        self.metrics
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.key.to_ascii_lowercase().contains(&needle))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Move the metric cursor through the filtered view; doing so stops
+    /// auto-follow. Selection stays a metric index so detail and trend keep
+    /// pointing at the same row.
     fn move_selection(&mut self, delta: isize) {
-        if self.metrics.is_empty() {
+        let visible = self.visible_metrics();
+        if visible.is_empty() {
             return;
         }
-        let max = self.metrics.len() as isize - 1;
-        self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
+        let position = visible
+            .iter()
+            .position(|&index| index == self.selected)
+            .unwrap_or(0);
+        let next = (position as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+        self.selected = visible[next];
         self.paused = true;
+    }
+
+    /// Jump to the first visible metric of the n-th suite (1-9 keys).
+    fn jump_to_suite(&mut self, index: usize) {
+        let Some(name) = self.suites.get(index).map(|row| row.name.clone()) else {
+            return;
+        };
+        let prefix = format!("{name}.");
+        if let Some(&metric) = self
+            .visible_metrics()
+            .iter()
+            .find(|&&index| self.metrics[index].key.starts_with(&prefix))
+        {
+            self.selected = metric;
+            self.paused = true;
+        }
+    }
+
+    fn filter_push(&mut self, character: char) {
+        self.filter.push(character);
+        self.clamp_selection_to_visible();
+    }
+
+    fn filter_pop(&mut self) {
+        self.filter.pop();
+        self.clamp_selection_to_visible();
+    }
+
+    fn clamp_selection_to_visible(&mut self) {
+        let visible = self.visible_metrics();
+        if !visible.contains(&self.selected) {
+            if let Some(&first) = visible.first() {
+                self.selected = first;
+            }
+        }
     }
 
     fn toggle_detail(&mut self) {
@@ -598,23 +663,53 @@ fn event_loop(
         if event::poll(Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
-                    match key.code {
-                        KeyCode::Char('q') => break,
-                        KeyCode::Esc => {
-                            if app.show_detail {
-                                app.show_detail = false;
-                            } else {
-                                break;
+                    if app.filter_editing {
+                        match key.code {
+                            KeyCode::Enter => app.filter_editing = false,
+                            KeyCode::Esc => {
+                                app.filter = app.filter_before.clone();
+                                app.filter_editing = false;
+                                app.clamp_selection_to_visible();
                             }
+                            KeyCode::Backspace => app.filter_pop(),
+                            KeyCode::Char(character) if !character.is_control() => {
+                                app.filter_push(character)
+                            }
+                            _ => {}
                         }
-                        KeyCode::Char(' ') => app.paused = !app.paused,
-                        KeyCode::Enter => app.toggle_detail(),
-                        KeyCode::Tab => app.toggle_bottom(),
-                        KeyCode::Up => app.move_selection(-1),
-                        KeyCode::Down => app.move_selection(1),
-                        KeyCode::Char('k') => app.scroll_up(),
-                        KeyCode::Char('j') => app.scroll_down(),
-                        _ => {}
+                    } else {
+                        match key.code {
+                            KeyCode::Char('q') => break,
+                            KeyCode::Esc => {
+                                if app.show_detail {
+                                    app.show_detail = false;
+                                } else if !app.filter.is_empty() {
+                                    app.filter.clear();
+                                    app.clamp_selection_to_visible();
+                                } else {
+                                    break;
+                                }
+                            }
+                            KeyCode::Char('/') => {
+                                app.filter_before = app.filter.clone();
+                                app.filter_editing = true;
+                            }
+                            KeyCode::Char(character) if character.is_ascii_digit() => {
+                                if let Some(digit) = character.to_digit(10) {
+                                    if digit >= 1 {
+                                        app.jump_to_suite(digit as usize - 1);
+                                    }
+                                }
+                            }
+                            KeyCode::Char(' ') => app.paused = !app.paused,
+                            KeyCode::Enter => app.toggle_detail(),
+                            KeyCode::Tab => app.toggle_bottom(),
+                            KeyCode::Up => app.move_selection(-1),
+                            KeyCode::Down => app.move_selection(1),
+                            KeyCode::Char('k') => app.scroll_up(),
+                            KeyCode::Char('j') => app.scroll_down(),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -823,14 +918,20 @@ fn suites_pane(frame: &mut Frame, app: &App, area: Rect) {
 
 fn metrics_pane(frame: &mut Frame, app: &App, area: Rect) {
     let visible = area.height.saturating_sub(3) as usize;
-    let total = app.metrics.len();
-    let end = (app.selected + 1).max(visible).min(total);
+    let indices = app.visible_metrics();
+    let total = indices.len();
+    let position = indices
+        .iter()
+        .position(|&index| index == app.selected)
+        .unwrap_or(0);
+    let end = (position + 1).max(visible).min(total);
     let start = end.saturating_sub(visible);
-    let rows: Vec<Row> = app.metrics[start..end]
+    let rows: Vec<Row> = indices[start..end]
         .iter()
         .enumerate()
-        .map(|(offset, metric)| {
-            let selected = start + offset == app.selected;
+        .map(|(offset, &index)| {
+            let metric = &app.metrics[index];
+            let selected = index == app.selected;
             let cv_style = if metric.cv > 20.0 {
                 Style::default().fg(Color::Yellow)
             } else {
@@ -881,8 +982,20 @@ fn metrics_pane(frame: &mut Frame, app: &App, area: Rect) {
         ),
     )
     .block(Block::default().borders(Borders::ALL).title(format!(
-        " metrics · {}{}{} ",
-        app.metrics.len(),
+        " metrics · {}{}{}{}{} ",
+        total,
+        if total == app.metrics.len() {
+            String::new()
+        } else {
+            format!(" of {}", app.metrics.len())
+        },
+        if app.filter.is_empty() {
+            String::new()
+        } else if app.filter_editing {
+            format!(" · filter: {}_", app.filter)
+        } else {
+            format!(" · filter: {}", app.filter)
+        },
         if app.paused { " · paused" } else { "" },
         if app.compare.is_empty() {
             ""
