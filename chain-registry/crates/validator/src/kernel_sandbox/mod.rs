@@ -5,12 +5,17 @@
 //! - Tier 3: Standalone WASM/WASI only (`wasmtime >= 40` with bounded stdio & epoch/fuel)
 
 pub mod canary;
+pub mod cgroup;
 pub mod firecracker;
 pub mod nsjail;
 pub mod phase_plan;
 pub mod schema;
 
 pub use canary::{CanaryProfile, CanarySecret};
+pub use cgroup::{
+    detect_cgroup_v2, CgroupLimits, CgroupV2Scope, CgroupV2Status, CGROUP_CPU_MS_PER_SEC,
+    CGROUP_MEM_MAX_BYTES, CGROUP_MEM_SWAP_MAX_BYTES, CGROUP_PIDS_MAX,
+};
 pub use firecracker::{
     build_jailer_args, build_vm_config, detect_firecracker_ready, inspect_sinkhole_egress,
     parse_dns_query_name, parse_tls_client_hello_sni, parse_vsock_ebpf_stream,

@@ -22,6 +22,7 @@
 //! (`NSJAIL_FILE_MOUNT_TARGETS`) and the self-test re-verifies after its run.
 
 use super::canary::CanaryProfile;
+use super::cgroup::{CgroupLimits, CgroupV2Scope};
 use super::phase_plan::{
     build_phase_plan, guest_phase_command, prepare_host_dirs, ArtifactType, PhaseSpec,
     GUEST_PHASE_DIR,
@@ -71,9 +72,9 @@ pub const NSJAIL_OUTPUT_KILL_BYTES: u64 = 8 * 1024 * 1024;
 /// Address-space floor in MiB: V8 cannot start under 512 MiB of address space
 /// (measured 2026-12-01), so a lower `memory_mb` would kill every npm package.
 pub const NSJAIL_RLIMIT_AS_FLOOR_MB: u32 = 4096;
-/// Process cap, enforced through `rlimit_nproc` in the config. cgroup limits
-/// are not used: the hosts run cgroup v2 without delegation to the node user,
-/// and any `--cgroup_*` flag makes nsjail abort before launching the child.
+/// Process cap, enforced through `rlimit_nproc` in the config. When cgroup v2
+/// is delegated the per-run scope also writes `pids.max` (P2-05); the rlimit
+/// remains the fallback because the hosts do not always delegate cgroups.
 pub const NSJAIL_PIDS_MAX: u32 = 64;
 pub const SB_ENGINE_FAILED: &str = "SB-ENGINE-FAILED";
 pub const SB_OUTPUT_FLOOD: &str = "SB-OUTPUT-FLOOD";
@@ -106,6 +107,9 @@ pub struct NsjailInvocation {
     pub args: Vec<String>,
     pub chroot_dir: PathBuf,
     pub rootfs_sha256: String,
+    /// When a delegated cgroup v2 scope was created, the pre-exec wrapper
+    /// writes its PID here before `exec nsjail` (P2-05).
+    pub cgroup_procs: Option<PathBuf>,
 }
 
 pub fn normalize_sandbox_ecosystem(ecosystem: &str) -> Result<&'static str> {
@@ -809,6 +813,7 @@ fn build_nsjail_args_with_options(
         args,
         chroot_dir: verified.rootfs_dir,
         rootfs_sha256: verified.sha256,
+        cgroup_procs: None,
     })
 }
 
@@ -1069,15 +1074,23 @@ pub(crate) struct BoundedRun {
 /// Command that runs nsjail with `oom_score_adj = 1000`, inherited by every
 /// jailed process, so the kernel OOM killer picks the sandbox before the
 /// validator node when memory runs out.
-fn sandbox_command(program: &Path, args: &[String]) -> tokio::process::Command {
+fn sandbox_command(
+    program: &Path,
+    args: &[String],
+    cgroup_procs: Option<&Path>,
+) -> tokio::process::Command {
     #[cfg(target_os = "linux")]
     {
         if Path::new("/bin/sh").is_file() && Path::new("/proc/self/oom_score_adj").exists() {
             let mut cmd = tokio::process::Command::new("/bin/sh");
-            cmd.arg("-c")
-                .arg("echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec \"$0\" \"$@\"")
-                .arg(program)
-                .args(args);
+            let mut script = String::from("echo 1000 > /proc/self/oom_score_adj 2>/dev/null; ");
+            if let Some(procs) = cgroup_procs {
+                // Joining the cgroup before exec means nsjail and every child
+                // it forks inherit the memory/CPU/PID limits (P2-05).
+                script.push_str(&format!("echo $$ > '{}'; ", procs.display()));
+            }
+            script.push_str("exec \"$0\" \"$@\"");
+            cmd.arg("-c").arg(script).arg(program).args(args);
             return cmd;
         }
     }
@@ -1092,7 +1105,11 @@ pub(crate) async fn spawn_bounded(
     invocation: &NsjailInvocation,
     deadline: Duration,
 ) -> Result<BoundedRun> {
-    let mut cmd = sandbox_command(&invocation.program, &invocation.args);
+    let mut cmd = sandbox_command(
+        &invocation.program,
+        &invocation.args,
+        invocation.cgroup_procs.as_deref(),
+    );
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1281,6 +1298,15 @@ pub async fn run_nsjail_sandbox_strict(
         plan.phases.clone()
     };
 
+    // P2-05: when cgroup v2 is delegated, create one scope for all phases.
+    // nsjail 3.4's --cgroup_* flags are cgroup v1 only, so the wrapper moves
+    // the nsjail process into this v2 scope before exec. Without delegation the
+    // existing RLIMIT_AS/rlimit_nproc backstops stay in force.
+    let _cgroup_scope = CgroupV2Scope::try_create(CgroupLimits::for_memory_mb(memory_mb));
+    let cgroup_procs = _cgroup_scope
+        .as_ref()
+        .map(|scope| scope.procs().to_path_buf());
+
     let mut all_events = Vec::new();
     let mut all_leaks = Vec::new();
     let mut phase_outcomes = Vec::new();
@@ -1297,7 +1323,7 @@ pub async fn run_nsjail_sandbox_strict(
         } else {
             Some(guest_phase_command(phase.name))
         };
-        let invocation = build_nsjail_args_with_options(
+        let mut invocation = build_nsjail_args_with_options(
             pkg_id,
             tarball_path,
             &decoy_home,
@@ -1312,6 +1338,7 @@ pub async fn run_nsjail_sandbox_strict(
             if legacy { None } else { Some(&phase_dir) },
             phase_command.as_deref(),
         )?;
+        invocation.cgroup_procs = cgroup_procs.clone();
 
         let phase_started = Instant::now();
         let run = match spawn_bounded(
@@ -1488,6 +1515,10 @@ pub async fn nsjail_self_test(
         &TriggerSpecV1::default(),
     )
     .map_err(|e| e.to_string())?;
+    let _cgroup_scope = CgroupV2Scope::try_create(CgroupLimits::for_memory_mb(512));
+    invocation.cgroup_procs = _cgroup_scope
+        .as_ref()
+        .map(|scope| scope.procs().to_path_buf());
     match invocation.args.iter().position(|a| a == "--") {
         Some(pos) => {
             invocation.args.truncate(pos + 1);
