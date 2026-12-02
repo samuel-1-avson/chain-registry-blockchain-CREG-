@@ -946,10 +946,22 @@ fn metrics_pane(frame: &mut Frame, app: &App, area: Rect) {
                 Some(verdict) => Style::default().fg(verdict_color(verdict)),
                 None => Style::default(),
             };
+            let key = metric.key.clone();
+            let series: Vec<f64> = app
+                .history
+                .iter()
+                .filter_map(|run| {
+                    run.metrics
+                        .iter()
+                        .find(|candidate| format!("{}.{}", candidate.suite, candidate.name) == key)
+                        .map(|candidate| candidate.value)
+                })
+                .collect();
             let row = Row::new(vec![
                 Cell::from(metric.key.clone()).style(key_style),
                 Cell::from(metric.value.clone()).style(Style::default().fg(Color::Cyan)),
                 Cell::from(format!("{:.1}%", metric.cv)).style(cv_style),
+                Cell::from(sparkline(&series)).style(Style::default().fg(Color::Blue)),
                 Cell::from(metric.rate.clone()).style(Style::default().fg(Color::DarkGray)),
             ]);
             if selected {
@@ -970,12 +982,13 @@ fn metrics_pane(frame: &mut Frame, app: &App, area: Rect) {
             Constraint::Min(24),
             Constraint::Length(14),
             Constraint::Length(6),
+            Constraint::Length(12),
             Constraint::Length(11),
         ],
     )
     .column_spacing(1)
     .header(
-        Row::new(vec!["metric", "value", "cv", "rate"]).style(
+        Row::new(vec!["metric", "value", "cv", "trend", "rate"]).style(
             Style::default()
                 .fg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
@@ -1167,6 +1180,28 @@ fn compare_pane(frame: &mut Frame, app: &App, area: Rect) {
         ),
     );
     frame.render_widget(table, inner);
+}
+
+/// Values into block characters, normalised to the series' own range.
+fn sparkline(series: &[f64]) -> String {
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if series.len() < 2 {
+        return String::new();
+    }
+    let min = series.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = series.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = max - min;
+    series
+        .iter()
+        .map(|value| {
+            let level = if span <= f64::MIN_POSITIVE {
+                7
+            } else {
+                (((value - min) / span) * 7.0).round() as usize
+            };
+            BLOCKS[level.min(7)]
+        })
+        .collect()
 }
 
 fn verdict_color(verdict: Verdict) -> Color {

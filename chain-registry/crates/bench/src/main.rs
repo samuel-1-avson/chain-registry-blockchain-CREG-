@@ -773,13 +773,16 @@ fn load_history(path: &Path, profile: &str, limit: usize) -> Vec<RunResult> {
         .collect();
     files.sort();
 
-    let start = files.len().saturating_sub(limit);
-    let mut runs: Vec<RunResult> = files[start..]
+    let mut runs: Vec<RunResult> = files
         .iter()
         .filter_map(|file| report::read_json(file).ok())
+        .filter(|run| run.run.profile == profile)
         .collect();
-    runs.retain(|run| run.run.profile == profile);
-    runs
+    // File names are not ordered like runs: hand-named files ("import-quick3")
+    // sort after timestamps and used to crowd real runs out of the window.
+    runs.sort_by(|left, right| left.run.started_at.cmp(&right.run.started_at));
+    let start = runs.len().saturating_sub(limit);
+    runs.split_off(start)
 }
 
 fn default_result_path(run_id: &str) -> PathBuf {
