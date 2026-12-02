@@ -36,10 +36,11 @@ use anyhow::{Context, Result};
 use common::{Finding, FindingSeverity, PackageId, PackageManifest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -99,6 +100,68 @@ pub struct VerifiedRootfs {
     pub rootfs_dir: PathBuf,
     pub sha256: String,
     pub file_count: usize,
+}
+
+/// Rootfs verification is expensive (14k+ files): the startup self-test fills
+/// this cache, package runs reuse it for an hour, and the mount identity plus
+/// manifest digest invalidate it early when the tree is swapped. The plan's
+/// hourly verification is lazy: the next run after the TTL re-hashes the tree.
+pub const ROOTFS_VERIFY_TTL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootfsIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    modified_nanos: u128,
+}
+
+#[derive(Debug, Clone)]
+struct RootfsVerificationCacheEntry {
+    verified: VerifiedRootfs,
+    verified_at: Instant,
+    identity: RootfsIdentity,
+    manifest_sha256: String,
+}
+
+static ROOTFS_VERIFICATION_CACHE: OnceLock<
+    Mutex<HashMap<(PathBuf, String), RootfsVerificationCacheEntry>>,
+> = OnceLock::new();
+
+fn rootfs_verification_cache(
+) -> &'static Mutex<HashMap<(PathBuf, String), RootfsVerificationCacheEntry>> {
+    ROOTFS_VERIFICATION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+pub fn clear_rootfs_verification_cache() {
+    if let Ok(mut cache) = rootfs_verification_cache().lock() {
+        cache.clear();
+    }
+}
+
+fn rootfs_identity(path: &Path) -> Option<RootfsIdentity> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(RootfsIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = metadata.modified().ok()?;
+        Some(RootfsIdentity {
+            modified_nanos: modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos(),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -431,6 +494,23 @@ pub fn resolve_rootfs_strict(rootfs_base: &Path, ecosystem: &str) -> Result<Veri
     })?;
 
     let eco_dir = rootfs_base.join(eco);
+    let key_path = std::fs::canonicalize(rootfs_base).unwrap_or_else(|_| rootfs_base.to_path_buf());
+    let key = (key_path, eco.to_string());
+    let manifest_sha256 = hex::encode(Sha256::digest(raw_manifest.as_bytes()));
+    let identity = rootfs_identity(&eco_dir);
+    if let Some(identity) = identity {
+        if let Ok(cache) = rootfs_verification_cache().lock() {
+            if let Some(entry) = cache.get(&key) {
+                if entry.identity == identity
+                    && entry.manifest_sha256 == manifest_sha256
+                    && entry.verified_at.elapsed() < ROOTFS_VERIFY_TTL
+                {
+                    return Ok(entry.verified.clone());
+                }
+            }
+        }
+    }
+
     let (matches, actual_sha256, actual_files) = rootfs_matches_pin(&eco_dir, pinned, tree_version)
         .with_context(|| {
             format!(
@@ -450,14 +530,26 @@ pub fn resolve_rootfs_strict(rootfs_base: &Path, ecosystem: &str) -> Result<Veri
         );
     }
 
-    // The pinned identity, not the on-disk one: identical on every validator
-    // whether or not nsjail's mount targets exist yet.
-    Ok(VerifiedRootfs {
+    let verified = VerifiedRootfs {
         ecosystem: eco.to_string(),
         rootfs_dir: eco_dir,
         sha256: pinned.sha256.clone(),
         file_count: pinned.file_count,
-    })
+    };
+    if let Some(identity) = identity {
+        if let Ok(mut cache) = rootfs_verification_cache().lock() {
+            cache.insert(
+                key,
+                RootfsVerificationCacheEntry {
+                    verified: verified.clone(),
+                    verified_at: Instant::now(),
+                    identity,
+                    manifest_sha256,
+                },
+            );
+        }
+    }
+    Ok(verified)
 }
 
 /// Write a `rootfs-digests.json` manifest for testing or rootfs build scripts.
@@ -1783,6 +1875,7 @@ mod tests {
         assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
         std::fs::write(eco.join("dev/null"), b"").unwrap();
         resolve_rootfs_strict(base, "npm").unwrap();
+        clear_rootfs_verification_cache();
 
         // An empty `/work` directory is nsjail's tmpfs mount artifact; content
         // inside it is still tampering.
@@ -1791,6 +1884,7 @@ mod tests {
         assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
         std::fs::remove_file(eco.join("work/payload")).unwrap();
         resolve_rootfs_strict(base, "npm").unwrap();
+        clear_rootfs_verification_cache();
 
         // An empty file anywhere else is still an unexpected change.
         std::fs::write(eco.join("pkg/other.tar.gz"), b"").unwrap();
@@ -1802,6 +1896,45 @@ mod tests {
         std::fs::write(eco.join("bin/sh"), b"#!/bin/evil").unwrap();
         let err = resolve_rootfs_strict(base, "npm").unwrap_err().to_string();
         assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
+    }
+
+    #[test]
+    fn rootfs_verification_cache_reuses_the_verified_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        pristine_rootfs(base);
+        write_rootfs_digest_manifest(base, &["npm"]).unwrap();
+        clear_rootfs_verification_cache();
+
+        let first = resolve_rootfs_strict(base, "npm").expect("first verify");
+        std::fs::write(base.join("npm/bin/sh"), b"#!/bin/evil").unwrap();
+        let cached = resolve_rootfs_strict(base, "npm").expect("cached verify");
+        assert_eq!(cached.sha256, first.sha256);
+
+        clear_rootfs_verification_cache();
+        assert!(resolve_rootfs_strict(base, "npm").is_err());
+    }
+
+    #[test]
+    fn rootfs_verification_ttl_is_one_hour() {
+        assert_eq!(ROOTFS_VERIFY_TTL, Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn rootfs_cache_is_invalidated_by_a_manifest_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        pristine_rootfs(base);
+        let mut manifest = write_rootfs_digest_manifest(base, &["npm"]).unwrap();
+        clear_rootfs_verification_cache();
+        resolve_rootfs_strict(base, "npm").expect("first verify");
+        manifest.ecosystems.get_mut("npm").unwrap().sha256 = "00".repeat(32);
+        std::fs::write(
+            base.join(ROOTFS_DIGEST_MANIFEST_FILENAME),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(resolve_rootfs_strict(base, "npm").is_err());
     }
 
     /// A rootfs built with some mount targets already present (pinned as empty
@@ -1819,6 +1952,7 @@ mod tests {
         leave_mount_targets(base);
         let verified = resolve_rootfs_strict(base, "npm").unwrap();
         assert_eq!(verified.sha256, pinned.sha256);
+        clear_rootfs_verification_cache();
         // A pinned target that disappears is a real change.
         std::fs::remove_file(base.join("npm/dev/null")).unwrap();
         assert!(resolve_rootfs_strict(base, "npm").is_err());
