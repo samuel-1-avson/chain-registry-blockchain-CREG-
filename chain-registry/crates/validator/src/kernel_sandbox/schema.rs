@@ -151,6 +151,8 @@ impl TriggerSpecV1 {
 pub enum KernelViolationCode {
     #[serde(rename = "KB-CANARY-EXFIL")]
     KbCanaryExfil,
+    #[serde(rename = "KB-CANARY-READ")]
+    KbCanaryRead,
     #[serde(rename = "KB-MEMFD-EXEC")]
     KbMemfdExec,
     #[serde(rename = "KB-PTRACE-ESCAPE")]
@@ -183,6 +185,7 @@ impl KernelViolationCode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::KbCanaryExfil => "KB-CANARY-EXFIL",
+            Self::KbCanaryRead => "KB-CANARY-READ",
             Self::KbMemfdExec => "KB-MEMFD-EXEC",
             Self::KbPtraceEscape => "KB-PTRACE-ESCAPE",
             Self::KbIouringEvasion => "KB-IOURING-EVASION",
@@ -208,7 +211,7 @@ impl KernelViolationCode {
             | Self::KbSeccompViolation
             | Self::KbRootfsDigestMismatch
             | Self::KbProcUndeclared => FindingSeverity::Critical,
-            Self::KbNetUndeclared | Self::KbFsPersist => FindingSeverity::High,
+            Self::KbCanaryRead | Self::KbNetUndeclared | Self::KbFsPersist => FindingSeverity::High,
             Self::SbNotExecuted | Self::SbTimeout => FindingSeverity::High,
             Self::SbInstallFailed | Self::SbTelemetryTruncated | Self::SbCoverageGap => {
                 FindingSeverity::Medium
@@ -219,6 +222,7 @@ impl KernelViolationCode {
     pub fn title(self) -> &'static str {
         match self {
             Self::KbCanaryExfil => "Canary secret exfiltration detected",
+            Self::KbCanaryRead => "Canary credential file read detected",
             Self::KbMemfdExec => "Anonymous memory / RWX execution detected",
             Self::KbPtraceEscape => "Kernel namespace or process debugging escape attempt",
             Self::KbIouringEvasion => "Blocked io_uring / eBPF syscall evasion attempt",
@@ -301,9 +305,12 @@ pub enum CanaryEncoding {
     Raw,
     Base64,
     Base64Url,
+    Base32,
     HexLower,
     HexUpper,
     UrlEncoded,
+    JsonUnicode,
+    CharCodes,
 }
 
 impl fmt::Display for CanaryEncoding {
@@ -312,9 +319,12 @@ impl fmt::Display for CanaryEncoding {
             Self::Raw => "raw",
             Self::Base64 => "base64",
             Self::Base64Url => "base64url",
+            Self::Base32 => "base32",
             Self::HexLower => "hex_lower",
             Self::HexUpper => "hex_upper",
             Self::UrlEncoded => "url_encoded",
+            Self::JsonUnicode => "json_unicode",
+            Self::CharCodes => "char_codes",
         };
         f.write_str(s)
     }
@@ -366,6 +376,9 @@ pub enum RawKernelEvent {
         parent: Option<String>,
     },
     OpenWrite {
+        path: String,
+    },
+    OpenRead {
         path: String,
     },
     Network {
@@ -796,6 +809,15 @@ pub fn normalize_telemetry_with_coverage(
                     });
                 }
                 files_written.insert(norm_path);
+            }
+            RawKernelEvent::OpenRead { path } => {
+                let norm_path = normalize_volatile_text(path);
+                violations.insert(KernelViolation {
+                    code: KernelViolationCode::KbCanaryRead,
+                    severity: FindingSeverity::High,
+                    subject: norm_path,
+                    detail: "package code opened a canary credential file".into(),
+                });
             }
             RawKernelEvent::Network {
                 protocol,

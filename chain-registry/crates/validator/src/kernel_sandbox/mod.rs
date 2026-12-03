@@ -4,6 +4,7 @@
 //! - Tier 2: Hardened `nsjail` + SHA-256 digest-pinned Alpine rootfs + required seccomp
 //! - Tier 3: Standalone WASM/WASI only (`wasmtime >= 40` with bounded stdio & epoch/fuel)
 
+#[path = "mint.rs"]
 pub mod canary;
 pub mod cgroup;
 pub mod firecracker;
