@@ -884,8 +884,8 @@ fn build_nsjail_args_with_options(
         // KILL list (SBX-11), so disable the probe for normal package runs.
         "--env".to_string(),
         "UV_USE_IO_URING=0".to_string(),
-        "--env".to_string(),
-        format!("CREG_TRIGGER_SHA256={}", trigger_spec.canonical_sha256()),
+        // Trigger identity stays host-side; PostgreSQL env injection was removed
+        // so package code cannot fingerprint the harness.
     ];
 
     if let Some(host_home) = host_home_dir {
