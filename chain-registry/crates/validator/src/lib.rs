@@ -24,6 +24,7 @@ pub mod report;
 pub mod reputation;
 pub mod risk;
 pub mod sandbox;
+pub mod sandbox_backend;
 pub mod static_analysis;
 pub mod typosquat;
 pub mod wasm_sandbox;
@@ -99,15 +100,41 @@ pub async fn validate_package(
     validate_package_with_reputation(req, tarball, privkey, prev_manifest, prev_sandbox, None).await
 }
 
-/// Run all validator pipeline stages using an explicit deterministic
-/// `reputation_snapshot` derived from committed chain state (VNA-20).
+/// Run all validator pipeline stages using the legacy in-process backend.
+///
+/// Public validators should call [`validate_package_with_backend`] with a
+/// `Zone3IpcBackend`; this wrapper keeps test/dev and existing callers source
+/// compatible during the P4 rollout.
 pub async fn validate_package_with_reputation(
+    req: &PublishRequest,
+    tarball: &[u8],
+    privkey: &str,
+    prev_manifest: Option<&common::PackageManifest>,
+    prev_sandbox: Option<&sandbox::SandboxResult>,
+    reputation_snapshot: Option<&PublisherReputationSnapshot>,
+) -> Result<ValidationResult> {
+    let backend = sandbox_backend::backend_from_env()?;
+    validate_package_with_backend(
+        req,
+        tarball,
+        privkey,
+        prev_manifest,
+        prev_sandbox,
+        reputation_snapshot,
+        &*backend,
+    )
+    .await
+}
+
+/// Run all validator pipeline stages with an explicit Stage 2 backend.
+pub async fn validate_package_with_backend(
     req: &PublishRequest,
     tarball: &[u8],
     _privkey: &str,
     prev_manifest: Option<&common::PackageManifest>,
     prev_sandbox: Option<&sandbox::SandboxResult>,
     reputation_snapshot: Option<&PublisherReputationSnapshot>,
+    sandbox_backend: &dyn sandbox_backend::SandboxBackend,
 ) -> Result<ValidationResult> {
     let canonical = req.id.canonical();
     tracing::info!("Starting validator pipeline for {}", canonical);
@@ -124,7 +151,7 @@ pub async fn validate_package_with_reputation(
     report.apply_static(static_result);
 
     // ── Stage 2 — Behavioral Sandbox ─────────────────────────────────────────
-    let sandbox_result = sandbox::run(&req.id, tarball, &req.manifest).await?;
+    let sandbox_result = sandbox_backend.run(&req.id, tarball, &req.manifest).await?;
     let initial_kernel_graph = sandbox_result.kernel_graph.clone();
     report.apply_sandbox(sandbox_result.clone());
 
