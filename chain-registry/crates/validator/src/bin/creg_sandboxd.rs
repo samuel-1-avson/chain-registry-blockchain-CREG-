@@ -6,6 +6,7 @@
 use anyhow::{bail, Context, Result};
 use common::{PackageId, PackageManifest};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use validator::kernel_sandbox::TriggerSpecV1;
 use validator::sandbox::{run_with_config, SandboxConfig};
@@ -27,6 +28,51 @@ pub fn parse_package_canonical(raw: &str) -> Result<PackageId> {
         bail!("invalid canonical package id '{}'", raw);
     }
     Ok(PackageId::new(ecosystem, name, version))
+}
+
+const DEFAULT_INBOX_DIR: &str = "/var/lib/creg-sandbox/inbox";
+const MAX_INBOX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+
+fn inbox_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("CREG_SANDBOX_INBOX_DIR").unwrap_or_else(|_| DEFAULT_INBOX_DIR.to_string()),
+    )
+}
+
+/// Read and verify one artifact from the shared inbox. The request can only
+/// name a leaf file; traversal and absolute paths are rejected before opening.
+fn read_inbox_artifact(artifact_ref: &str, content_hash: &str) -> Result<Vec<u8>> {
+    let name = artifact_ref.trim();
+    if name.is_empty()
+        || Path::new(name).file_name().and_then(|v| v.to_str()) != Some(name)
+        || name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name == ".."
+    {
+        bail!("invalid inbox artifact_ref '{}'", artifact_ref);
+    }
+    let path = inbox_dir().join(name);
+    let metadata = std::fs::metadata(&path)
+        .with_context(|| format!("inbox artifact '{}' is unavailable", path.display()))?;
+    if !metadata.is_file() || metadata.len() > MAX_INBOX_ARTIFACT_BYTES {
+        bail!(
+            "inbox artifact '{}' is not a bounded regular file",
+            path.display()
+        );
+    }
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("read inbox artifact '{}'", path.display()))?;
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if !actual.eq_ignore_ascii_case(content_hash.trim()) {
+        bail!(
+            "inbox artifact content_hash mismatch: request {}, artifact {}",
+            content_hash,
+            actual
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(bytes)
 }
 
 pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneResponse {
@@ -173,6 +219,90 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                 },
             }
         }
+        ZoneRequest::RunSandbox {
+            package_canonical,
+            content_hash,
+            artifact_ref,
+            manifest_json,
+            policy_bundle_id,
+            phase_plan_id,
+        } => {
+            if !matches!(sender, ZoneId::Consensus | ZoneId::Operator) {
+                return ZoneResponse::Error {
+                    code: 403,
+                    message: format!(
+                        "zone '{sender}' is not authorized to invoke sandbox execution"
+                    ),
+                };
+            }
+            let pkg_id = match parse_package_canonical(&package_canonical) {
+                Ok(id) => id,
+                Err(e) => {
+                    return ZoneResponse::Error {
+                        code: 400,
+                        message: e.to_string(),
+                    }
+                }
+            };
+            let manifest: PackageManifest = match serde_json::from_str(&manifest_json) {
+                Ok(m) => m,
+                Err(e) => {
+                    return ZoneResponse::Error {
+                        code: 400,
+                        message: format!("invalid manifest_json: {e}"),
+                    }
+                }
+            };
+            let tarball = match read_inbox_artifact(&artifact_ref, &content_hash) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return ZoneResponse::Error {
+                        code: 400,
+                        message: e.to_string(),
+                    }
+                }
+            };
+            let actual_hash = hex::encode(Sha256::digest(&tarball));
+            let effective_policy = if policy_bundle_id.trim().is_empty() {
+                SandboxConfig::default().policy_bundle_id
+            } else {
+                policy_bundle_id.clone()
+            };
+            let config = SandboxConfig {
+                timeout_secs: 120,
+                policy_bundle_id: effective_policy.clone(),
+                bypass_cache: true,
+                ..SandboxConfig::default()
+            };
+            let res = tokio::time::timeout(
+                Duration::from_secs(120 + 60),
+                run_with_config(&pkg_id, &tarball, &manifest, config),
+            )
+            .await;
+            match res {
+                Ok(Ok(outcome)) => match serde_json::to_string(&outcome) {
+                    Ok(result_json) => ZoneResponse::SandboxRunResult {
+                        result_json,
+                        content_hash: actual_hash,
+                        manifest_sha256: hex::encode(Sha256::digest(manifest_json.as_bytes())),
+                        policy_bundle_id: effective_policy,
+                        phase_plan_id,
+                    },
+                    Err(e) => ZoneResponse::Error {
+                        code: 500,
+                        message: format!("serialize SandboxResult failed: {e}"),
+                    },
+                },
+                Ok(Err(e)) => ZoneResponse::Error {
+                    code: 500,
+                    message: format!("sandbox execution failed: {e}"),
+                },
+                Err(_) => ZoneResponse::Error {
+                    code: 504,
+                    message: "sandbox execution timed out after 180s".into(),
+                },
+            }
+        }
         _ => ZoneResponse::Error {
             code: 403,
             message: "unsupported zone request in creg-sandboxd".into(),
@@ -255,6 +385,32 @@ mod tests {
                 assert!(message.contains("content_hash"), "{message}");
             }
             other => panic!("expected 400, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inbox_rejects_path_traversal() {
+        assert!(read_inbox_artifact("../artifact", &"00".repeat(32)).is_err());
+        assert!(read_inbox_artifact("/etc/passwd", &"00".repeat(32)).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_sandbox_blocks_gateway() {
+        let response = handle_sandbox_request(
+            ZoneId::Gateway,
+            ZoneRequest::RunSandbox {
+                package_canonical: "npm:foo@1.0.0".into(),
+                content_hash: "00".repeat(32),
+                artifact_ref: "artifact".into(),
+                manifest_json: "{}".into(),
+                policy_bundle_id: "test".into(),
+                phase_plan_id: "plan".into(),
+            },
+        )
+        .await;
+        match response {
+            ZoneResponse::Error { code, .. } => assert_eq!(code, 403),
+            other => panic!("expected 403, got {other:?}"),
         }
     }
 

@@ -648,6 +648,14 @@ pub enum ZoneRequest {
         trigger_spec_json: String,
         timeout_secs: u64,
     },
+    RunSandbox {
+        package_canonical: String,
+        content_hash: String,
+        artifact_ref: String,
+        manifest_json: String,
+        policy_bundle_id: String,
+        phase_plan_id: String,
+    },
     RunAgentInvestigation {
         package_canonical: String,
         content_hash: String,
@@ -693,6 +701,13 @@ pub enum ZoneResponse {
         trigger_sha256: String,
         #[serde(default)]
         policy_bundle_id: String,
+    },
+    SandboxRunResult {
+        result_json: String,
+        content_hash: String,
+        manifest_sha256: String,
+        policy_bundle_id: String,
+        phase_plan_id: String,
     },
     AgentInvestigationResult {
         report_json: String,
@@ -1017,6 +1032,7 @@ fn is_operator_request_allowed(local_zone: ZoneId, req: &ZoneRequest) -> bool {
         ZoneRequest::ForwardPublicHttp { .. }
         | ZoneRequest::ForwardAdminHttp { .. }
         | ZoneRequest::RunSandboxReplay { .. }
+        | ZoneRequest::RunSandbox { .. }
         | ZoneRequest::RunAgentInvestigation { .. }
         | ZoneRequest::GenerateIntelligenceReport { .. } => false,
     }
