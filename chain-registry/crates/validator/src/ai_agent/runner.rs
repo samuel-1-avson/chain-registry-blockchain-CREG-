@@ -354,6 +354,32 @@ impl AgentRunner {
         }
     }
 
+    /// Build the production runner. In Zone 3 mode this refuses to fall back to
+    /// in-process package execution; a public validator cannot use `new`.
+    pub fn from_env(proxy: Arc<LlmProxy>) -> Result<Self> {
+        let mode = std::env::var("CREG_AGENT_REPLAY_BACKEND")
+            .or_else(|_| std::env::var("CREG_SANDBOX_BACKEND"))
+            .unwrap_or_else(|_| "in-process".into())
+            .trim()
+            .to_ascii_lowercase();
+        let public = std::env::var("CREG_PUBLIC_VALIDATOR")
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        match mode.as_str() {
+            "zone3" | "zone3-ipc" | "ipc" => {
+                let executor = super::zone3_replay::from_env()?;
+                Ok(Self::with_replay_executor(proxy, Arc::new(executor)))
+            }
+            "in-process" | "inprocess" | "local" => {
+                if public {
+                    bail!("MAL-001: public validator refuses in-process agent replay");
+                }
+                Ok(Self::new(proxy))
+            }
+            other => bail!("unknown CREG_AGENT_REPLAY_BACKEND '{}'", other),
+        }
+    }
+
     pub fn with_replay_executor(
         proxy: Arc<LlmProxy>,
         replay_executor: Arc<dyn SandboxReplayExecutor>,

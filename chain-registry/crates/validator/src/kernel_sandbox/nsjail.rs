@@ -946,6 +946,18 @@ fn build_nsjail_args_with_options(
         args.push(format!("{}={}", k, v));
     }
 
+    if std::env::var("CREG_SANDBOX_UID_MAP")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        // P4-04 opt-in: map the jailed identity into the dedicated 200000+
+        // subuid/subgid range instead of reusing the daemon's uid.
+        args.push("--uid_mapping".to_string());
+        args.push("99999:200000:1".to_string());
+        args.push("--gid_mapping".to_string());
+        args.push("99999:200000:1".to_string());
+    }
+
     args.push("--".to_string());
     args.extend(install_args);
 
