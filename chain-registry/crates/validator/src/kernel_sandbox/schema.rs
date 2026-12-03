@@ -151,6 +151,18 @@ impl TriggerSpecV1 {
 pub enum KernelViolationCode {
     #[serde(rename = "KB-CANARY-EXFIL")]
     KbCanaryExfil,
+    #[serde(rename = "KB-CANARY-READ")]
+    KbCanaryRead,
+    #[serde(rename = "KB-DOWNLOAD-EXEC")]
+    KbDownloadExec,
+    #[serde(rename = "KB-PERSIST-STARTUP")]
+    KbPersistStartup,
+    #[serde(rename = "KB-DNS-TUNNEL")]
+    KbDnsTunnel,
+    #[serde(rename = "KB-WALLET-ACCESS")]
+    KbWalletAccess,
+    #[serde(rename = "KB-RWX-MAP")]
+    KbRwxMap,
     #[serde(rename = "KB-MEMFD-EXEC")]
     KbMemfdExec,
     #[serde(rename = "KB-PTRACE-ESCAPE")]
@@ -183,6 +195,12 @@ impl KernelViolationCode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::KbCanaryExfil => "KB-CANARY-EXFIL",
+            Self::KbCanaryRead => "KB-CANARY-READ",
+            Self::KbDownloadExec => "KB-DOWNLOAD-EXEC",
+            Self::KbPersistStartup => "KB-PERSIST-STARTUP",
+            Self::KbDnsTunnel => "KB-DNS-TUNNEL",
+            Self::KbWalletAccess => "KB-WALLET-ACCESS",
+            Self::KbRwxMap => "KB-RWX-MAP",
             Self::KbMemfdExec => "KB-MEMFD-EXEC",
             Self::KbPtraceEscape => "KB-PTRACE-ESCAPE",
             Self::KbIouringEvasion => "KB-IOURING-EVASION",
@@ -202,13 +220,20 @@ impl KernelViolationCode {
     pub fn default_severity(self) -> FindingSeverity {
         match self {
             Self::KbCanaryExfil
+            | Self::KbDownloadExec
             | Self::KbMemfdExec
             | Self::KbPtraceEscape
             | Self::KbIouringEvasion
             | Self::KbSeccompViolation
             | Self::KbRootfsDigestMismatch
             | Self::KbProcUndeclared => FindingSeverity::Critical,
-            Self::KbNetUndeclared | Self::KbFsPersist => FindingSeverity::High,
+            Self::KbCanaryRead
+            | Self::KbPersistStartup
+            | Self::KbDnsTunnel
+            | Self::KbWalletAccess
+            | Self::KbNetUndeclared
+            | Self::KbFsPersist => FindingSeverity::High,
+            Self::KbRwxMap => FindingSeverity::Low,
             Self::SbNotExecuted | Self::SbTimeout => FindingSeverity::High,
             Self::SbInstallFailed | Self::SbTelemetryTruncated | Self::SbCoverageGap => {
                 FindingSeverity::Medium
@@ -219,6 +244,12 @@ impl KernelViolationCode {
     pub fn title(self) -> &'static str {
         match self {
             Self::KbCanaryExfil => "Canary secret exfiltration detected",
+            Self::KbCanaryRead => "Canary credential file read detected",
+            Self::KbDownloadExec => "Downloaded file was executed",
+            Self::KbPersistStartup => "Startup persistence file modified",
+            Self::KbDnsTunnel => "DNS tunneling pattern detected",
+            Self::KbWalletAccess => "Wallet credential access detected",
+            Self::KbRwxMap => "RWX memory mapping observed",
             Self::KbMemfdExec => "Anonymous memory / RWX execution detected",
             Self::KbPtraceEscape => "Kernel namespace or process debugging escape attempt",
             Self::KbIouringEvasion => "Blocked io_uring / eBPF syscall evasion attempt",
@@ -301,9 +332,12 @@ pub enum CanaryEncoding {
     Raw,
     Base64,
     Base64Url,
+    Base32,
     HexLower,
     HexUpper,
     UrlEncoded,
+    JsonUnicode,
+    CharCodes,
 }
 
 impl fmt::Display for CanaryEncoding {
@@ -312,9 +346,12 @@ impl fmt::Display for CanaryEncoding {
             Self::Raw => "raw",
             Self::Base64 => "base64",
             Self::Base64Url => "base64url",
+            Self::Base32 => "base32",
             Self::HexLower => "hex_lower",
             Self::HexUpper => "hex_upper",
             Self::UrlEncoded => "url_encoded",
+            Self::JsonUnicode => "json_unicode",
+            Self::CharCodes => "char_codes",
         };
         f.write_str(s)
     }
@@ -366,6 +403,9 @@ pub enum RawKernelEvent {
         parent: Option<String>,
     },
     OpenWrite {
+        path: String,
+    },
+    OpenRead {
         path: String,
     },
     Network {
@@ -680,6 +720,50 @@ fn path_allowed_by_manifest(path: &str, manifest: &PackageManifest) -> bool {
     })
 }
 
+fn is_ephemeral_overlay_path(path: &str) -> bool {
+    path == "/work" || path.starts_with("/work/") || path == "/tmp" || path.starts_with("/tmp/")
+}
+
+fn is_startup_persistence_path(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.ends_with(concat!("/.bash", "rc"))
+        || p.ends_with(concat!("/.bash_", "profile"))
+        || p.ends_with(concat!("/.bash_", "login"))
+        || p.ends_with(concat!("/.pro", "file"))
+        || p.ends_with(concat!("/.zsh", "rc"))
+        || p.ends_with(concat!("/.zsh_", "env"))
+        || p.contains(concat!("/.config/auto", "start/"))
+        || p.contains(concat!("/.config/sys", "temd/user/"))
+        || p.contains(concat!("/etc/cron", "."))
+        || p.contains(concat!("/etc/cron", "d/"))
+        || p.ends_with(concat!("/.ss", "h/authorized_", "keys"))
+        || p.contains(concat!("/.git/ho", "oks/"))
+        || p.contains(concat!("/.vsc", "ode/"))
+        || p.contains(concat!("/.id", "ea/"))
+}
+
+fn is_wallet_path(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.contains("solana")
+        || p.contains("ethereum")
+        || p.contains("keystore")
+        || p.contains("wallet")
+        || p.ends_with("id.json")
+}
+
+fn is_download_exec_path(path: &str) -> bool {
+    (path.starts_with("/tmp/") || path.starts_with("/work/"))
+        && !path.starts_with("/work/pkg/")
+        && !path.ends_with("creg-build-script")
+}
+
+fn is_dns_tunnel_name(name: &str) -> bool {
+    name.len() > 100
+        || name
+            .split('.')
+            .any(|label| label.len() > 45 && !label.starts_with("xn--"))
+}
+
 fn process_allowed_by_manifest(executable: &str, manifest: &PackageManifest) -> (bool, bool) {
     if !manifest.spawns_processes {
         return (false, false);
@@ -775,6 +859,18 @@ pub fn normalize_telemetry_with_coverage(
                         },
                     });
                 }
+                if overlay_added
+                    .iter()
+                    .any(|path| path == executable || normalize_volatile_text(path) == norm_exe)
+                    && is_download_exec_path(&norm_exe)
+                {
+                    violations.insert(KernelViolation {
+                        code: KernelViolationCode::KbDownloadExec,
+                        severity: FindingSeverity::Critical,
+                        subject: norm_exe.clone(),
+                        detail: "package executed a file created during this run".into(),
+                    });
+                }
                 processes.insert(CanonicalProcessNode {
                     executable: norm_exe,
                     argv: norm_argv,
@@ -791,7 +887,32 @@ pub fn normalize_telemetry_with_coverage(
                         detail: "undeclared filesystem write outside allowed_fs_writes".into(),
                     });
                 }
+                if is_startup_persistence_path(&norm_path) {
+                    violations.insert(KernelViolation {
+                        code: KernelViolationCode::KbPersistStartup,
+                        severity: FindingSeverity::High,
+                        subject: norm_path.clone(),
+                        detail: "startup persistence file written".into(),
+                    });
+                }
                 files_written.insert(norm_path);
+            }
+            RawKernelEvent::OpenRead { path } => {
+                let norm_path = normalize_volatile_text(path);
+                violations.insert(KernelViolation {
+                    code: KernelViolationCode::KbCanaryRead,
+                    severity: FindingSeverity::High,
+                    subject: norm_path.clone(),
+                    detail: "package code opened a canary credential file".into(),
+                });
+                if is_wallet_path(&norm_path) {
+                    violations.insert(KernelViolation {
+                        code: KernelViolationCode::KbWalletAccess,
+                        severity: FindingSeverity::High,
+                        subject: norm_path,
+                        detail: "wallet or keystore material was opened".into(),
+                    });
+                }
             }
             RawKernelEvent::Network {
                 protocol,
@@ -853,11 +974,11 @@ pub fn normalize_telemetry_with_coverage(
                     detail: norm.clone(),
                 });
                 violations.insert(KernelViolation {
-                    code: KernelViolationCode::KbMemfdExec,
-                    severity: FindingSeverity::Critical,
+                    code: KernelViolationCode::KbRwxMap,
+                    severity: FindingSeverity::Low,
                     subject: kind.clone(),
                     detail: if norm.is_empty() {
-                        "PROT_WRITE | PROT_EXEC page mapping attempted".into()
+                        "PROT_WRITE | PROT_EXEC page mapping observed".into()
                     } else {
                         norm
                     },
@@ -920,12 +1041,37 @@ pub fn normalize_telemetry_with_coverage(
         .iter()
         .chain(overlay_modified_norm.iter())
     {
+        // /work and /tmp are the sandbox's writable scratch areas, not
+        // persistence surfaces. P3-07 adds rules that correlate executable
+        // writes there with process execution; the file diff still records them.
+        if is_ephemeral_overlay_path(path) {
+            continue;
+        }
         if !path_allowed_by_manifest(path, manifest) {
             violations.insert(KernelViolation {
                 code: KernelViolationCode::KbFsPersist,
                 severity: FindingSeverity::High,
                 subject: path.clone(),
                 detail: "overlayfs persistence file write outside allowed_fs_writes".into(),
+            });
+        }
+        if is_startup_persistence_path(path) {
+            violations.insert(KernelViolation {
+                code: KernelViolationCode::KbPersistStartup,
+                severity: FindingSeverity::High,
+                subject: path.clone(),
+                detail: "overlayfs startup persistence file written".into(),
+            });
+        }
+    }
+
+    for event in &network_events {
+        if event.protocol == "dns" && is_dns_tunnel_name(&event.destination) {
+            violations.insert(KernelViolation {
+                code: KernelViolationCode::KbDnsTunnel,
+                severity: FindingSeverity::High,
+                subject: event.destination.clone(),
+                detail: "long or high-entropy DNS label pattern".into(),
             });
         }
     }

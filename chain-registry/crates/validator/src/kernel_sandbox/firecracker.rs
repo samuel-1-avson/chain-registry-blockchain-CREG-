@@ -513,7 +513,8 @@ pub async fn run_firecracker_sandbox(
             jailer_cmd
                 .env_clear()
                 .env("CREG_PKG_ECOSYSTEM", &ecosystem)
-                .env("CREG_TRIGGER_SHA256", trigger_spec.canonical_sha256())
+                // Trigger identity stays host-side; packages must not be able
+                // to fingerprint the harness from their environment.
                 .args(build_jailer_args(&fc_cfg, &instance_id, &vm_config_path))
                 .kill_on_drop(true);
             for (k, v) in canary.env_vars() {

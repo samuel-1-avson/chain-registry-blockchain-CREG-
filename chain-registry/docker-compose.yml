@@ -190,7 +190,7 @@ services:
       - ./config/sandbox:/app/config/sandbox:ro
     tmpfs:
       # P0-04: sandbox staging + decoy homes live on a size-limited tmpfs.
-      - /var/lib/creg-sandbox-scratch:size=1g,mode=0700
+      - /var/lib/creg-sandbox-scratch:size=1g,mode=0700,exec
     depends_on:
       ipfs:
         condition: service_healthy

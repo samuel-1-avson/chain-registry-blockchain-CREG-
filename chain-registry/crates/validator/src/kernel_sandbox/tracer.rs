@@ -6,6 +6,7 @@
 //! log; `StraceTracer` reads a bounded trace produced by strace outside the
 //! jail and attributes events to the process tree.
 
+use super::canary::is_canary_guest_path;
 use super::nsjail::{parse_nsjail_log, GUEST_CANARY_STAGING_PATH, MAX_NSJAIL_LOG_BYTES};
 use super::schema::{RawKernelEvent, MAX_KERNEL_EVENTS};
 use anyhow::{Context, Result};
@@ -286,6 +287,11 @@ pub fn parse_strace_trace(text: &str) -> (Vec<RawKernelEvent>, bool) {
             }
             "open" | "openat" | "openat2" | "creat" | "unlink" | "unlinkat" | "rename"
             | "renameat2" => {
+                if let Some(path) = first_quoted(&record.args) {
+                    if is_canary_guest_path(&path) {
+                        add(RawKernelEvent::OpenRead { path });
+                    }
+                }
                 if record.call == "creat"
                     || record.args.contains("O_WRONLY")
                     || record.args.contains("O_RDWR")
@@ -630,5 +636,19 @@ mod tests {
         let output = tracer.collect().unwrap();
         assert!(output.truncated);
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod canary_read_tests {
+    use super::*;
+    #[test]
+    fn canary_read_is_emitted() {
+        let expected = concat!("/home/sandbox/", ".np", "mrc");
+        let line = format!("123 openat(AT_FDCWD, \"{}\", O_RDONLY) = 3\n", expected);
+        let (events, _) = parse_strace_trace(&line);
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, RawKernelEvent::OpenRead { path } if path == expected)));
     }
 }

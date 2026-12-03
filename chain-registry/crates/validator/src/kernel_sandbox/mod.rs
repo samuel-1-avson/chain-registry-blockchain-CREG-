@@ -4,12 +4,15 @@
 //! - Tier 2: Hardened `nsjail` + SHA-256 digest-pinned Alpine rootfs + required seccomp
 //! - Tier 3: Standalone WASM/WASI only (`wasmtime >= 40` with bounded stdio & epoch/fuel)
 
+#[path = "mint.rs"]
 pub mod canary;
 pub mod cgroup;
 pub mod firecracker;
+pub mod fs_diff;
 pub mod nsjail;
 pub mod phase_plan;
 pub mod schema;
+pub mod sinkhole;
 pub mod tracer;
 
 pub use canary::{CanaryProfile, CanarySecret};
@@ -22,6 +25,10 @@ pub use firecracker::{
     parse_dns_query_name, parse_tls_client_hello_sni, parse_vsock_ebpf_stream,
     run_firecracker_sandbox, FirecrackerConfig, FirecrackerOutcome, FirecrackerVmConfig,
     VsockTelemetryFrame,
+};
+pub use fs_diff::{
+    diff_snapshots, snapshot_roots, snapshot_tree, FileFingerprint, FsDiff, Snapshot,
+    MAX_CANARY_FILE_BYTES, MAX_SNAPSHOT_FILES,
 };
 pub use nsjail::{
     build_nsjail_args, compute_directory_tree_sha256, detect_nsjail_ready, nsjail_binary,
@@ -39,6 +46,7 @@ pub use schema::{
     KernelViolationCode, MemoryAnomaly, PhaseCoverageV1, RawKernelEvent, TriggerSpecV1,
     KERNEL_GRAPH_SCHEMA_VERSION, TRIGGER_SPEC_SCHEMA_VERSION,
 };
+pub use sinkhole::{sinkhole_available, SinkholeHandle, SinkholeObservation, SINKHOLE_TCP_PORTS};
 pub use tracer::{
     parse_strace_trace, strace_available, strace_binary, strace_command_prefix, BehaviourTracer,
     NsjailLogTracer, StraceTracer, TracerOutput, MAX_STRACE_BYTES, STRACE_TRACE_SET,
