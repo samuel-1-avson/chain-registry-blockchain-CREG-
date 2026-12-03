@@ -396,6 +396,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libnl-route-3-200 \
     libprotobuf32t64 \
     strace \
+    uidmap \
     && rm -rf /var/lib/apt/lists/*
 
 # Create isolated four-zone service principals matching docker-compose.validator-v2.yml.
@@ -403,6 +404,8 @@ RUN groupadd -g 10001 creg-gateway      && useradd -r -u 10001 -g 10001 -s /usr/
     groupadd -g 10002 creg-consensus    && useradd -r -u 10002 -g 10002 -s /usr/sbin/nologin creg-consensus && \
     groupadd -g 10003 creg-sandbox      && useradd -r -u 10003 -g 10003 -s /usr/sbin/nologin creg-sandbox && \
     groupadd -g 10004 creg-agent        && useradd -r -u 10004 -g 10004 -s /usr/sbin/nologin creg-agent && \
+    printf 'creg-sandbox:200000:65536\n' >> /etc/subuid && \
+    printf 'creg-sandbox:200000:65536\n' >> /etc/subgid && \
     mkdir -p /app /data /var/lib/creg /var/lib/creg-rootfs /run/creg-ipc /etc/creg && \
     chown 10002:10002 /app /data /var/lib/creg /etc/creg && \
     chown 10003:10003 /var/lib/creg-rootfs
