@@ -7,6 +7,7 @@
 pub mod canary;
 pub mod cgroup;
 pub mod firecracker;
+pub mod fs_diff;
 pub mod nsjail;
 pub mod phase_plan;
 pub mod schema;
@@ -23,6 +24,10 @@ pub use firecracker::{
     parse_dns_query_name, parse_tls_client_hello_sni, parse_vsock_ebpf_stream,
     run_firecracker_sandbox, FirecrackerConfig, FirecrackerOutcome, FirecrackerVmConfig,
     VsockTelemetryFrame,
+};
+pub use fs_diff::{
+    diff_snapshots, snapshot_roots, snapshot_tree, FileFingerprint, FsDiff, Snapshot,
+    MAX_CANARY_FILE_BYTES, MAX_SNAPSHOT_FILES,
 };
 pub use nsjail::{
     build_nsjail_args, compute_directory_tree_sha256, detect_nsjail_ready, nsjail_binary,

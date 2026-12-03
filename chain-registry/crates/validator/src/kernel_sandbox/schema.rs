@@ -680,6 +680,10 @@ fn path_allowed_by_manifest(path: &str, manifest: &PackageManifest) -> bool {
     })
 }
 
+fn is_ephemeral_overlay_path(path: &str) -> bool {
+    path == "/work" || path.starts_with("/work/") || path == "/tmp" || path.starts_with("/tmp/")
+}
+
 fn process_allowed_by_manifest(executable: &str, manifest: &PackageManifest) -> (bool, bool) {
     if !manifest.spawns_processes {
         return (false, false);
@@ -920,6 +924,12 @@ pub fn normalize_telemetry_with_coverage(
         .iter()
         .chain(overlay_modified_norm.iter())
     {
+        // /work and /tmp are the sandbox's writable scratch areas, not
+        // persistence surfaces. P3-07 adds rules that correlate executable
+        // writes there with process execution; the file diff still records them.
+        if is_ephemeral_overlay_path(path) {
+            continue;
+        }
         if !path_allowed_by_manifest(path, manifest) {
             violations.insert(KernelViolation {
                 code: KernelViolationCode::KbFsPersist,

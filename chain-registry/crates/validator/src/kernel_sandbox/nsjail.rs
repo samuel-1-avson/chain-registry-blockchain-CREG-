@@ -23,6 +23,7 @@
 
 use super::canary::CanaryProfile;
 use super::cgroup::{CgroupLimits, CgroupV2Scope};
+use super::fs_diff::{diff_snapshots, snapshot_roots, FsDiff, MAX_CANARY_FILE_BYTES};
 use super::phase_plan::{
     build_phase_plan, guest_phase_command, prepare_host_dirs, ArtifactType, PhaseSpec,
     GUEST_PHASE_DIR,
@@ -777,6 +778,8 @@ pub fn build_nsjail_args(
         None,
         None,
         None,
+        None,
+        None,
     )
 }
 
@@ -798,6 +801,8 @@ fn build_nsjail_args_with_options(
     host_work_dir: Option<&Path>,
     phase_dir: Option<&Path>,
     phase_command: Option<&str>,
+    host_home_dir: Option<&Path>,
+    host_tmp_dir: Option<&Path>,
 ) -> Result<NsjailInvocation> {
     trigger_spec.validate()?;
 
@@ -882,6 +887,26 @@ fn build_nsjail_args_with_options(
         "--env".to_string(),
         format!("CREG_TRIGGER_SHA256={}", trigger_spec.canonical_sha256()),
     ];
+
+    if let Some(host_home) = host_home_dir {
+        if let Some(position) = args.windows(2).position(|pair| {
+            pair[0] == "--mount" && pair[1].contains(&format!("none:{}:tmpfs", GUEST_HOME_PATH))
+        }) {
+            args.drain(position..position + 2);
+        }
+        args.push("--bindmount".to_string());
+        args.push(format!(
+            "{}:{}",
+            host_home.to_string_lossy(),
+            GUEST_HOME_PATH
+        ));
+    }
+    if let Some(host_tmp) = host_tmp_dir {
+        // The protobuf config mounts a /tmp tmpfs; a later CLI bind replaces it
+        // with the host directory so the host can snapshot package changes.
+        args.push("--bindmount".to_string());
+        args.push(format!("{}:/tmp", host_tmp.to_string_lossy()));
+    }
 
     if let Some(work_dir) = host_work_dir {
         // P2-02: all phases share one host-side work tree. It lives under the
@@ -1452,6 +1477,23 @@ fn copy_directory_tree(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+fn guest_path_to_host(guest_path: &str, roots: &[(PathBuf, &str)]) -> Option<PathBuf> {
+    for (root, prefix) in roots {
+        if guest_path == *prefix || guest_path.starts_with(&format!("{prefix}/")) {
+            let relative = guest_path
+                .strip_prefix(prefix)
+                .unwrap_or("")
+                .trim_start_matches('/');
+            return Some(if relative.is_empty() {
+                root.clone()
+            } else {
+                root.join(relative)
+            });
+        }
+    }
+    None
+}
+
 /// Per-run scratch directory (removed on drop). The `creg-decoy-` prefix is
 /// stripped by `normalize_volatile_text`, keeping graph digests stable.
 fn sandbox_run_dir() -> Result<tempfile::TempDir> {
@@ -1475,6 +1517,9 @@ pub struct NsjailOutcome {
     /// Engine-level findings (`SB-ENGINE-FAILED`, `SB-OUTPUT-FLOOD`), advisory
     /// until sandbox findings are enforced.
     pub extra_findings: Vec<Finding>,
+    /// P3-04: full added/modified/deleted file metadata for evidence and later
+    /// behaviour rules.
+    pub fs_diff: FsDiff,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1504,6 +1549,21 @@ pub async fn run_nsjail_sandbox_strict(
     std::fs::create_dir_all(&decoy_home).context("create ephemeral nsjail decoy home")?;
     let canary = CanaryProfile::from_env_run();
     canary.stage_decoy_home(&decoy_home)?;
+    // P3-04: host-visible writable trees. The trusted home canaries are staged
+    // before the baseline, so the copy itself is not a package file change.
+    let host_home = run_dir.path().join("home-work");
+    let host_tmp = run_dir.path().join("tmp-work");
+    std::fs::create_dir_all(&host_home).context("create host-visible sandbox home")?;
+    std::fs::create_dir_all(&host_tmp).context("create host-visible sandbox tmp")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [&host_home, &host_tmp] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777))
+                .with_context(|| format!("make sandbox directory writable: {}", dir.display()))?;
+        }
+    }
+    copy_directory_tree(&decoy_home, &host_home)?;
 
     // P3-03: only share the caller netns when it has no non-loopback interface.
     // The sinkhole then answers DNS/TLS/HTTP on loopback and never forwards.
@@ -1555,6 +1615,15 @@ pub async fn run_nsjail_sandbox_strict(
         plan.phases.clone()
     };
 
+    std::fs::create_dir_all(&work_dir).context("create sandbox work dir")?;
+    let snapshot_roots_spec = vec![
+        (work_dir.clone(), "/work"),
+        (host_home.clone(), "/home/sandbox"),
+        (host_tmp.clone(), "/tmp"),
+    ];
+    let mut fs_baseline = snapshot_roots(&snapshot_roots_spec)?;
+    let mut fs_diff = FsDiff::default();
+
     // P2-05: when cgroup v2 is delegated, create one scope for all phases.
     // nsjail 3.4's --cgroup_* flags are cgroup v1 only, so the wrapper moves
     // the nsjail process into this v2 scope before exec. Without delegation the
@@ -1591,9 +1660,11 @@ pub async fn run_nsjail_sandbox_strict(
             timeout_secs,
             &canary,
             trigger_spec,
-            if legacy { None } else { Some(&work_dir) },
+            Some(&work_dir),
             if legacy { None } else { Some(&phase_dir) },
             phase_command.as_deref(),
+            Some(&host_home),
+            Some(&host_tmp),
         )?;
         invocation.cgroup_procs = cgroup_procs.clone();
         let trace_path = if strace_available() {
@@ -1727,6 +1798,29 @@ pub async fn run_nsjail_sandbox_strict(
         if overall_exit == 0 && run.exit_code != 0 {
             overall_exit = run.exit_code;
         }
+
+        if let Ok(after) = snapshot_roots(&snapshot_roots_spec) {
+            let phase_diff = diff_snapshots(&fs_baseline, &after);
+            for (guest_path, fingerprint) in
+                phase_diff.added.iter().chain(phase_diff.modified.iter())
+            {
+                if fingerprint.kind == "symlink" {
+                    continue;
+                }
+                if let Some(host_path) = guest_path_to_host(guest_path, &snapshot_roots_spec) {
+                    if let Ok(mut file) = std::fs::File::open(&host_path) {
+                        let mut bytes = Vec::new();
+                        let _ = file
+                            .by_ref()
+                            .take(MAX_CANARY_FILE_BYTES as u64)
+                            .read_to_end(&mut bytes);
+                        all_leaks.extend(canary.scan_payload(CanaryChannel::OverlayFile, &bytes));
+                    }
+                }
+            }
+            fs_diff.merge(phase_diff);
+            fs_baseline = after;
+        }
     }
 
     if let Some(sinkhole) = sinkhole.as_ref() {
@@ -1755,14 +1849,16 @@ pub async fn run_nsjail_sandbox_strict(
         plan.coverage_gap.as_deref(),
     ));
 
+    let overlay_added = fs_diff.overlay_added();
+    let overlay_modified = fs_diff.overlay_modified();
     let graph = normalize_telemetry_with_coverage(
         ExecutionTier::Tier2Nsjail,
         trigger_spec,
         manifest,
         resolved_ips,
         &all_events,
-        &[],
-        &[],
+        &overlay_added,
+        &overlay_modified,
         &all_leaks,
         coverage,
     );
@@ -1773,6 +1869,7 @@ pub async fn run_nsjail_sandbox_strict(
         wall_time_ms: started.elapsed().as_millis() as u64,
         phases: phase_outcomes,
         extra_findings,
+        fs_diff,
     })
 }
 
@@ -1797,9 +1894,11 @@ async fn run_embedded_npm_self_test(
     // package with a publisher manifest. Give it the same workspace/home/tmp
     // permissions the real phase harness grants so only security events are
     // reported.
-    let mut manifest = PackageManifest::default();
-    manifest.allowed_fs_writes = vec!["/work".into(), "/home/sandbox".into(), "/tmp".into()];
-    manifest.spawns_processes = true;
+    let manifest = PackageManifest {
+        allowed_fs_writes: vec!["/work".into(), "/home/sandbox".into(), "/tmp".into()],
+        spawns_processes: true,
+        ..PackageManifest::default()
+    };
     let outcome = run_nsjail_sandbox_strict(
         &tarball,
         &PackageId::new("npm", package, "0.0.0"),
