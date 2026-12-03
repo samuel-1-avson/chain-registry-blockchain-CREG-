@@ -1610,6 +1610,8 @@ pub async fn run_nsjail_sandbox_strict(
             name: "legacy-install",
             command: String::new(),
             executes_package_code: true,
+            env: BTreeMap::new(),
+            clock_offset_secs: 0,
         }]
     } else {
         plan.phases.clone()
@@ -1649,6 +1651,18 @@ pub async fn run_nsjail_sandbox_strict(
         } else {
             Some(guest_phase_command(phase.name))
         };
+        let mut phase_trigger = trigger_spec.clone();
+        for (key, value) in &phase.env {
+            phase_trigger
+                .env_overrides
+                .insert(key.clone(), value.clone());
+        }
+        if phase.clock_offset_secs != 0 && trigger_spec.clock_offset_secs != 0 {
+            phase_trigger.env_overrides.insert(
+                "CLOCK_OFFSET_SECS".to_string(),
+                trigger_spec.clock_offset_secs.to_string(),
+            );
+        }
         let mut invocation = build_nsjail_args_with_options(
             pkg_id,
             tarball_path,
@@ -1659,7 +1673,7 @@ pub async fn run_nsjail_sandbox_strict(
             memory_mb,
             timeout_secs,
             &canary,
-            trigger_spec,
+            &phase_trigger,
             Some(&work_dir),
             if legacy { None } else { Some(&phase_dir) },
             phase_command.as_deref(),

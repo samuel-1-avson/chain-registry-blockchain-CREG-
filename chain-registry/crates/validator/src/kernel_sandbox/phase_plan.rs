@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use common::PackageId;
 use creg_unpack::unpack_tarball;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -65,6 +65,22 @@ pub struct PhaseSpec {
     /// therefore can count as coverage); false for host tooling phases such as
     /// installing a wheel that has already been built.
     pub executes_package_code: bool,
+    /// P3-06: per-phase environment for CI/developer trigger profiles.
+    pub env: BTreeMap<String, String>,
+    /// P3-06: clock offset for the runtime time-shift shims.
+    pub clock_offset_secs: i64,
+}
+
+impl PhaseSpec {
+    fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    fn with_clock(mut self, offset_secs: i64) -> Self {
+        self.clock_offset_secs = offset_secs;
+        self
+    }
 }
 
 /// A trusted auxiliary file copied read-only to `/phase` (for example the npm
@@ -226,11 +242,52 @@ public final class JarLoader {
 }
 "#;
 
+const TIME_SHIFT_JS: &str = r#"// P3-06 runtime clock shim (loaded via NODE_OPTIONS).
+const RealDate = Date;
+const offset = Number(process.env.CLOCK_OFFSET_SECS || "0") * 1000;
+if (Number.isFinite(offset) && offset !== 0) {
+  class ShiftedDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(RealDate.now() + offset);
+      else super(...args);
+    }
+    static now() { return RealDate.now() + offset; }
+  }
+  global.Date = ShiftedDate;
+}
+"#;
+
+const TIME_SHIFT_PY: &str = r#"# P3-06 runtime clock shim (loaded via PYTHONPATH=/phase).
+import os
+import time as _time
+_real_time = _time.time
+_real_time_ns = getattr(_time, "time_ns", None)
+_offset = float(os.environ.get("CLOCK_OFFSET_SECS", "0") or "0")
+if _offset:
+    _time.time = lambda: _real_time() + _offset
+    if _real_time_ns is not None:
+        _time.time_ns = lambda: _real_time_ns() + int(_offset * 1_000_000_000)
+"#;
+
+const TIME_SHIFT_RB: &str = r#"# P3-06 runtime clock shim (loaded via RUBYOPT=-r/phase/time-shift.rb).
+offset = ENV.fetch("CLOCK_OFFSET_SECS", "0").to_f
+if offset != 0.0
+  class << Time
+    alias_method :creg_real_now, :now unless method_defined?(:creg_real_now)
+    def now
+      creg_real_now + offset
+    end
+  end
+end
+"#;
+
 fn phase(name: &'static str, command: impl Into<String>) -> PhaseSpec {
     PhaseSpec {
         name,
         command: command.into(),
         executes_package_code: true,
+        env: BTreeMap::new(),
+        clock_offset_secs: 0,
     }
 }
 
@@ -239,7 +296,77 @@ fn host_phase(name: &'static str, command: impl Into<String>) -> PhaseSpec {
         name,
         command: command.into(),
         executes_package_code: false,
+        env: BTreeMap::new(),
+        clock_offset_secs: 0,
     }
+}
+
+const TRIGGER_CLOCK_OFFSET_SECS: i64 = 5 * 365 * 24 * 60 * 60;
+
+fn ci_trigger_env() -> BTreeMap<String, String> {
+    [
+        ("CI", "true"),
+        ("GITHUB_ACTIONS", "true"),
+        ("GITHUB_WORKFLOW", "creg-sandbox"),
+        ("GITHUB_RUN_ID", "1"),
+        ("GITHUB_SHA", "0000000000000000000000000000000000000000"),
+        ("RUNNER_OS", "Linux"),
+        ("RUNNER_ARCH", "X64"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+fn time_shift_env() -> BTreeMap<String, String> {
+    [
+        ("CLOCK_OFFSET_SECS", TRIGGER_CLOCK_OFFSET_SECS.to_string()),
+        ("SANDBOX_CLOCK_MECHANISM", "runtime-shim".to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+fn npm_bin_paths(tarball_bytes: &[u8]) -> Vec<String> {
+    let Ok(archive) = unpack_tarball(tarball_bytes) else {
+        return Vec::new();
+    };
+    let Some(package_json) = archive
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("package.json"))
+    else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&package_json.text_lossy()) else {
+        return Vec::new();
+    };
+    let Some(bin) = value.get("bin") else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    if let Some(path) = bin.as_str() {
+        paths.push(path.to_string());
+    }
+    if let Some(map) = bin.as_object() {
+        for path in map.values().filter_map(|v| v.as_str()) {
+            paths.push(path.to_string());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+        .into_iter()
+        .filter(|path| {
+            !path.is_empty()
+                && !path.starts_with('/')
+                && !path.split('/').any(|part| part == ".." || part == ".")
+                && path
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+        })
+        .collect()
 }
 
 fn npm_script_names(tarball_bytes: &[u8]) -> BTreeSet<String> {
@@ -263,8 +390,8 @@ fn npm_script_names(tarball_bytes: &[u8]) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-fn npm_phases(scripts: &BTreeSet<String>) -> Vec<PhaseSpec> {
-    ["preinstall", "install", "postinstall", "prepare"]
+fn npm_phases(scripts: &BTreeSet<String>, bin_paths: &[String]) -> Vec<PhaseSpec> {
+    let mut phases: Vec<PhaseSpec> = ["preinstall", "install", "postinstall", "prepare"]
         .into_iter()
         .filter(|lifecycle| scripts.contains(*lifecycle))
         .map(|lifecycle| {
@@ -277,7 +404,36 @@ fn npm_phases(scripts: &BTreeSet<String>) -> Vec<PhaseSpec> {
             "import",
             "exec /usr/local/bin/node -e 'require(\"/work/pkg\")'",
         )))
-        .collect()
+        .collect();
+    // P3-06: replay the lifecycle that is most likely to contain install-time
+    // payloads under CI and under a future clock. The same trusted helper is
+    // used, so package bytes still cannot forge phase results.
+    if let Some(lifecycle) = ["postinstall", "install", "preinstall", "prepare"]
+        .into_iter()
+        .find(|name| scripts.contains(*name))
+    {
+        let command = format!("exec /usr/local/bin/node /phase/npm-lifecycle.mjs {lifecycle}");
+        phases.push(phase("install-ci", command.clone()).with_env(ci_trigger_env()));
+        phases.push(
+            phase(
+                "install-time-shift",
+                format!("export NODE_OPTIONS='--require /phase/time-shift.js'; {command}"),
+            )
+            .with_env(time_shift_env())
+            .with_clock(TRIGGER_CLOCK_OFFSET_SECS),
+        );
+    }
+    if !bin_paths.is_empty() {
+        let mut command = String::from("set -eu; ");
+        for path in bin_paths {
+            command.push_str(&format!(
+                "/usr/local/bin/node {} --help >/dev/null 2>&1 || true; ",
+                path
+            ));
+        }
+        phases.push(phase("bin-help", command));
+    }
+    phases
 }
 
 fn pypi_sdist_phases() -> Vec<PhaseSpec> {
@@ -291,6 +447,12 @@ fn pypi_sdist_phases() -> Vec<PhaseSpec> {
             "/bin/sh -c 'set -eu; set -- /work/dist/*.whl; test -f \"$1\"; /usr/local/bin/python3 -m pip install --no-deps --no-index --target /work/site \"$1\"'",
         ),
         phase("import", "/usr/local/bin/python3 /phase/py-import.py"),
+        phase(
+            "import-time-shift",
+            "PYTHONPATH=/phase /usr/local/bin/python3 /phase/py-import.py",
+        )
+        .with_env(time_shift_env())
+        .with_clock(TRIGGER_CLOCK_OFFSET_SECS),
     ]
 }
 
@@ -303,6 +465,12 @@ fn pypi_wheel_phases(wheel_name: &str) -> Vec<PhaseSpec> {
             ),
         ),
         phase("import", "/usr/local/bin/python3 /phase/py-import.py"),
+        phase(
+            "import-time-shift",
+            "PYTHONPATH=/phase /usr/local/bin/python3 /phase/py-import.py",
+        )
+        .with_env(time_shift_env())
+        .with_clock(TRIGGER_CLOCK_OFFSET_SECS),
     ]
 }
 
@@ -369,7 +537,16 @@ fn ruby_phases(pkg_name: &str) -> Vec<PhaseSpec> {
             format!(
                 "/usr/local/bin/ruby -I/work/pkg/lib -e 'begin; require ARGV.fetch(0); rescue LoadError => e; warn e.message; exit 1; end' '{escaped}'"
             ),
-        ),
+        )
+        .with_clock(0),
+        phase(
+            "import-time-shift",
+            format!(
+                "RUBYOPT=-r/phase/time-shift.rb /usr/local/bin/ruby -I/work/pkg/lib -e 'begin; require ARGV.fetch(0); rescue LoadError => e; warn e.message; exit 1; end' '{escaped}'"
+            ),
+        )
+        .with_env(time_shift_env())
+        .with_clock(TRIGGER_CLOCK_OFFSET_SECS),
     ]
 }
 
@@ -600,7 +777,10 @@ pub fn build_phase_plan(pkg_id: &PackageId, tarball_bytes: &[u8]) -> Result<Phas
                 executable: false,
             });
             payload = HostPayload::TarToPkg;
-            phases = npm_phases(&npm_script_names(tarball_bytes));
+            phases = npm_phases(
+                &npm_script_names(tarball_bytes),
+                &npm_bin_paths(tarball_bytes),
+            );
         }
         ArtifactType::PyPiSdist => {
             assets.push(PhaseAsset {
@@ -682,6 +862,22 @@ pub fn build_phase_plan(pkg_id: &PackageId, tarball_bytes: &[u8]) -> Result<Phas
             coverage_gap = Some("unsupported artifact type for this ecosystem".into());
         }
     }
+
+    assets.push(PhaseAsset {
+        name: "time-shift.js",
+        content: TIME_SHIFT_JS,
+        executable: false,
+    });
+    assets.push(PhaseAsset {
+        name: "time-shift.py",
+        content: TIME_SHIFT_PY,
+        executable: false,
+    });
+    assets.push(PhaseAsset {
+        name: "time-shift.rb",
+        content: TIME_SHIFT_RB,
+        executable: false,
+    });
 
     Ok(PhasePlan {
         artifact_type,
@@ -923,7 +1119,10 @@ mod tests {
             ArtifactType::NpmTarball
         );
         let plan = build_phase_plan(&pkg, &bytes).unwrap();
-        assert_eq!(plan.phase_names(), vec!["postinstall", "import"]);
+        assert_eq!(
+            plan.phase_names(),
+            vec!["postinstall", "import", "install-ci", "install-time-shift"]
+        );
         assert!(plan.assets.iter().any(|a| a.name == "npm-lifecycle.mjs"));
         assert_eq!(plan.payload, HostPayload::TarToPkg);
     }
@@ -938,7 +1137,12 @@ mod tests {
         let sdist_plan = build_phase_plan(&sdist_pkg, &sdist).unwrap();
         assert_eq!(
             sdist_plan.phase_names(),
-            vec!["build-wheel", "install-wheel", "import"]
+            vec![
+                "build-wheel",
+                "install-wheel",
+                "import",
+                "import-time-shift"
+            ]
         );
 
         let (wheel_pkg, wheel) = corpus_case("m13b-pip-wheel-import");
@@ -947,7 +1151,10 @@ mod tests {
             ArtifactType::PyPiWheel
         );
         let wheel_plan = build_phase_plan(&wheel_pkg, &wheel).unwrap();
-        assert_eq!(wheel_plan.phase_names(), vec!["install-wheel", "import"]);
+        assert_eq!(
+            wheel_plan.phase_names(),
+            vec!["install-wheel", "import", "import-time-shift"]
+        );
         assert!(matches!(
             &wheel_plan.payload,
             HostPayload::CopyArchive(name) if name.ends_with(".whl") && name.contains("m13b")
@@ -970,7 +1177,10 @@ mod tests {
             ArtifactType::RubyGem
         );
         let gem_plan = build_phase_plan(&gem_pkg, &gem).unwrap();
-        assert_eq!(gem_plan.phase_names(), vec!["extconf", "import"]);
+        assert_eq!(
+            gem_plan.phase_names(),
+            vec!["extconf", "import", "import-time-shift"]
+        );
         assert_eq!(gem_plan.payload, HostPayload::GemToPkg);
     }
 
