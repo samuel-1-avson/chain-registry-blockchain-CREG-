@@ -104,6 +104,7 @@ services:
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       CREG_SANDBOX_ROOTFS: /var/lib/creg-rootfs
       CREG_SANDBOX_ENGINE: ${CREG_SANDBOX_ENGINE:-firecracker}
+      CREG_SANDBOX_UID_MAP: "1"
       CREG_SANDBOX_INBOX_DIR: /var/lib/creg-sandbox/inbox
     volumes:
       - creg_zone_ipc:/run/creg-ipc:rw
