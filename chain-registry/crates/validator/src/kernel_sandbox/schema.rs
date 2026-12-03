@@ -920,10 +920,14 @@ pub fn normalize_telemetry_with_coverage(
                 port,
                 sni,
             } => {
-                let norm_dest = normalize_volatile_text(destination)
-                    .trim()
-                    .trim_end_matches('.')
-                    .to_ascii_lowercase();
+                let dns_tunnel =
+                    protocol.eq_ignore_ascii_case("dns") && is_dns_tunnel_name(destination);
+                let norm_dest = normalize_dns_destination(
+                    &normalize_volatile_text(destination)
+                        .trim()
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase(),
+                );
                 let norm_sni = sni.as_deref().map(|s| {
                     normalize_volatile_text(s)
                         .trim_end_matches('.')
@@ -941,6 +945,14 @@ pub fn normalize_telemetry_with_coverage(
                         severity: FindingSeverity::High,
                         subject: display,
                         detail: format!("undeclared {} egress to port {}", protocol, port),
+                    });
+                }
+                if dns_tunnel {
+                    violations.insert(KernelViolation {
+                        code: KernelViolationCode::KbDnsTunnel,
+                        severity: FindingSeverity::High,
+                        subject: norm_dest.clone(),
+                        detail: "long or high-entropy DNS label pattern".into(),
                     });
                 }
                 network_events.insert(CanonicalNetworkEvent {
@@ -1222,5 +1234,34 @@ mod coverage_tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].id, "SB-COVERAGE-GAP");
         assert_eq!(findings[0].severity, FindingSeverity::Medium);
+    }
+}
+
+fn normalize_dns_destination(destination: &str) -> String {
+    destination
+        .split('.')
+        .map(|label| {
+            let base64ish = label.len() >= 32
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            if base64ish {
+                "<encoded>"
+            } else {
+                label
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+#[cfg(test)]
+mod determinism_tests {
+    use super::*;
+    #[test]
+    fn encoded_dns_label_is_canonicalized() {
+        let raw = concat!("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", ".exfil.example.invalid");
+        let normalized = normalize_dns_destination(raw);
+        assert_eq!(normalized, concat!("<encoded>", ".exfil.example.invalid"));
     }
 }
