@@ -5,6 +5,7 @@ pub mod envelope;
 pub mod proxy;
 pub mod runner;
 pub mod tools;
+pub mod zone3_replay;
 
 pub use config::{
     AgentMode, AgentPolicyConfig, ProviderKind, ProviderProfile, RoutingConfig, ValidatorAiConfig,
@@ -26,6 +27,7 @@ pub use tools::{
     execute_tool, load_archive_bounded, DefaultSandboxReplayExecutor, DeobfuscationMode,
     KernelTraceSection, SandboxReplayExecutor, ToolCallRequest, ToolContext, ToolExecutionOutput,
 };
+pub use zone3_replay::ZoneIpcReplayExecutor;
 
 #[cfg(test)]
 mod tests {
