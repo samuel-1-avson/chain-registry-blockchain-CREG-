@@ -59,6 +59,8 @@ services:
       CREG_P2P_LISTEN: 0.0.0.0:9000
       CREG_CONSENSUS_IPC_ADDR: unix:///run/creg-ipc/consensus.sock
       CREG_SANDBOX_IPC_ADDR: unix:///run/creg-ipc/sandbox.sock
+      CREG_SANDBOX_BACKEND: zone3
+      CREG_SANDBOX_INBOX_DIR: /var/lib/creg-sandbox/inbox
       CREG_AGENT_IPC_ADDR: unix:///run/creg-ipc/agent.sock
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       # The node reads CREG_VALIDATOR_KEY; CREG_VALIDATOR_PRIVKEY is the old
@@ -73,6 +75,7 @@ services:
     volumes:
       - creg_zone_ipc:/run/creg-ipc:rw
       - creg_chain_data:/var/lib/creg:rw
+      - creg_sandbox_inbox:/var/lib/creg-sandbox/inbox:rw
     networks:
       - creg_zone_p2p
     depends_on:
@@ -101,9 +104,11 @@ services:
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       CREG_SANDBOX_ROOTFS: /var/lib/creg-rootfs
       CREG_SANDBOX_ENGINE: ${CREG_SANDBOX_ENGINE:-firecracker}
+      CREG_SANDBOX_INBOX_DIR: /var/lib/creg-sandbox/inbox
     volumes:
       - creg_zone_ipc:/run/creg-ipc:rw
       - creg_rootfs:/var/lib/creg-rootfs:ro
+      - creg_sandbox_inbox:/var/lib/creg-sandbox/inbox:rw
 
   creg-agent-runner:
     build:
@@ -141,6 +146,7 @@ volumes:
   creg_zone_ipc:
   creg_chain_data:
   creg_rootfs:
+  creg_sandbox_inbox:
 
 networks:
   creg_zone_dmz:
