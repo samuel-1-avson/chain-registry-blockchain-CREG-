@@ -9,6 +9,9 @@
 set -euo pipefail
 umask 077
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHAIN_REGISTRY_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
 CYAN='\033[0;36m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -240,10 +243,38 @@ echo -e "\n${YELLOW}Starting independent validator container using ${CHOSEN_IMAG
 
 docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
+# P4-03: the validator container is unprivileged: no added capabilities, no
+# setuid escalation, a read-only root filesystem, and writable state only on
+# the data volume and size-limited tmpfs. The Zone 3 seccomp profile carries
+# the namespace/mount syscalls nsjail needs without CAP_SYS_ADMIN.
+SECURITY_ARGS=(
+    --cap-drop ALL
+    --security-opt no-new-privileges:true
+    --read-only
+    --pids-limit 512
+    --tmpfs /tmp:rw,noexec,nosuid,size=512m
+    --tmpfs /run:rw,nosuid,nodev,size=64m
+    --tmpfs /var/lib/creg-sandbox-scratch:rw,nosuid,nodev,size=1g
+)
+SECCOMP_PROFILE="${CREG_SANDBOX_DOCKER_SECCOMP:-${CHAIN_REGISTRY_DIR}/config/sandbox/zone3-docker-seccomp.json}"
+if [ -f "$SECCOMP_PROFILE" ]; then
+    SECURITY_ARGS+=(--security-opt "seccomp=${SECCOMP_PROFILE}")
+else
+    echo -e "${RED}Missing Zone 3 seccomp profile at ${SECCOMP_PROFILE}; refusing to start without it.${NC}" >&2
+    exit 1
+fi
+if [ -n "${CREG_SANDBOX_APPARMOR_PROFILE:-}" ]; then
+    SECURITY_ARGS+=(--security-opt "apparmor=${CREG_SANDBOX_APPARMOR_PROFILE}")
+elif [ -r /sys/kernel/security/apparmor/profiles ] &&
+    grep -q '^creg-zone3-sandbox ' /sys/kernel/security/apparmor/profiles; then
+    SECURITY_ARGS+=(--security-opt apparmor=creg-zone3-sandbox)
+fi
+
 docker run -d \
     --name "$CONTAINER_NAME" \
     --restart unless-stopped \
     --user "$(id -u):$(id -g)" \
+    "${SECURITY_ARGS[@]}" \
     --env-file "${ENV_FILE}" \
     -p "$HTTP_BIND:8080" \
     -p "${P2P_PORT}:9000" \

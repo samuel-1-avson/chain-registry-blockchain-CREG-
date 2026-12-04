@@ -88,7 +88,7 @@ Detail: [GCP-VALIDATOR-FLEET.md](../../docs/archive/GCP-VALIDATOR-FLEET.md) (arc
 
 ## External validator onboarding
 
-Each operator runs **one validator per machine** using `docker-compose.validator.yml` or the release `creg-node` binary.
+Each operator runs **one validator per machine** using `docker-compose.validator.yml`, the two-container `docker-compose.validator-v2.yml`, or the release `creg-node` binary. New public validators should use the v2 two-container deployment so package code never shares the consensus container.
 
 | Step | Reference |
 |------|-----------|
@@ -115,6 +115,24 @@ Each operator runs **one validator per machine** using `docker-compose.validator
 ```
 
 Public validator profiles must never run `CREG_DEV_SANDBOX=true`.
+
+Two-container deployment (P4-03/P4-04):
+
+```bash
+# from chain-registry/
+./scripts/sandbox/verify-host-matrix.sh              # no credentials; Linux/WSL2/GCP
+sudo apparmor_parser -r -W config/sandbox/zone3-apparmor.profile   # Ubuntu/Debian
+docker compose -f docker-compose.validator-v2.yml up -d --build
+docker inspect <sandboxd-container> --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.Config.SecurityOpt}}'
+```
+
+The sandbox container runs as UID/GID `200000:200000`, with `network_mode:
+none`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true` and the
+`config/sandbox/zone3-docker-seccomp.json` / `zone3-apparmor.profile` security
+options. `CREG_SANDBOX_UID_MAP=auto` is the default; `require` fails closed and
+`off` is the rollback switch. On hosts without AppArmor set
+`CREG_SANDBOX_APPARMOR_PROFILE=unconfined`. Full runbook:
+[OPS_HARDENING_RUNBOOK.md](../../docs/OPS_HARDENING_RUNBOOK.md) §5.
 
 ---
 

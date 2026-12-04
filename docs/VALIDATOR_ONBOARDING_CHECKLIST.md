@@ -198,6 +198,30 @@ curl -s "$CREG_NODE_URL/v1/runtime/config" | jq '{sandbox_engine, sandbox_dev_by
 - [ ] `creg doctor` passes — it fails on `CREG_DEV_SANDBOX=true`.
 - [ ] No `dev-bypass` lines in node logs after startup.
 
+### Two-container Zone 3 deployment (P4-03/P4-04, preferred for public validators)
+
+The `docker-compose.validator-v2.yml` deployment runs Zone 3 (`creg-sandboxd`)
+as a separate unprivileged container with no keys and no network:
+
+- [ ] Run the host matrix before deploying (no credentials needed):
+  `./scripts/sandbox/verify-host-matrix.sh` (Linux/WSL2/GCP) or
+  `powershell -File scripts/sandbox/verify-host-matrix.ps1` (Docker Desktop).
+- [ ] Load the AppArmor profile on Ubuntu/Debian:
+  `sudo apparmor_parser -r -W config/sandbox/zone3-apparmor.profile`.
+  On hosts without AppArmor, set `CREG_SANDBOX_APPARMOR_PROFILE=unconfined`.
+- [ ] Confirm `sandboxd` is non-root, `cap_drop: [ALL]`,
+  `no-new-privileges:true`, `read_only: true`, `network_mode: none`, and runs
+  as the dedicated `200000:200000` UID range.
+- [ ] Confirm the seccomp/AppArmor profiles are active:
+  `docker inspect <sandboxd> --format '{{json .Config.SecurityOpt}}'`.
+- [ ] Confirm `CREG_SANDBOX_UID_MAP` is `auto` or `require` (not `off`) and the
+  sandboxd log reports `sandbox UID isolation active` with UID 200000.
+- [ ] Keep the rollback path documented: `CREG_SANDBOX_UID_MAP=off` restarts
+  the jail under the daemon UID without changing the image.
+- [ ] Record the host-matrix JSON and the self-test/corpus result as sandbox
+  evidence. A live two-container replay (no keys) is still required before
+  counting these votes as consensus-grade.
+
 A validator running the dev bypass produces SB012 (High) findings on every package and its votes are not consensus-grade.
 
 ## 8. Health Checks

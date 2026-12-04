@@ -74,6 +74,10 @@ x-validator-env: &validator-env
   CREG_SANDBOX_ROOTFS_DIR: "/app/config/sandbox/rootfs"
   CREG_SANDBOX_TIMEOUT: "${CREG_SANDBOX_TIMEOUT:-120}"
   CREG_SANDBOX_MEMORY_MB: "${CREG_SANDBOX_MEMORY_MB:-512}"
+  # P4-03: the custom seccomp profile drops ptrace (no CAP_SYS_PTRACE), so the
+  # host-only nsjail log tracer is the supported default. The supervisor
+  # forwards this variable to the Zone 3 child.
+  CREG_SANDBOX_TRACER: "${CREG_SANDBOX_TRACER:-nsjail-log}"
   RUST_LOG: "${RUST_LOG:-info,chain_registry_node=debug,consensus=debug}"
 
 services:
@@ -93,7 +97,21 @@ services:
       dockerfile: ${CREG_DOCKERFILE:-Dockerfile}
       target: secure-node
     container_name: "${CREG_CONTAINER_NAME:-creg-validator}"
-    user: "0:0"
+    # P4-03: non-root, no capabilities, no privilege escalation, read-only
+    # image root filesystem; /data and the tmpfs scratch areas are the only
+    # writable paths the node needs.
+    user: "${CREG_VALIDATOR_UID:-10002}:${CREG_VALIDATOR_GID:-10002}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=${CREG_SANDBOX_DOCKER_SECCOMP:-./config/sandbox/zone3-docker-seccomp.json}
+      # AppArmor is optional on legacy single-container deployments; set
+      # CREG_SANDBOX_APPARMOR_PROFILE=creg-zone3-sandbox after loading
+      # config/sandbox/zone3-apparmor.profile on the host.
+      - apparmor=${CREG_SANDBOX_APPARMOR_PROFILE:-unconfined}
+    pids_limit: 512
     restart: unless-stopped
     environment:
       <<: *validator-env
@@ -112,7 +130,11 @@ services:
       # SBX-01: no host Docker socket in validators - creg-node refuses to start with one.
     tmpfs:
       # P0-04: sandbox staging + decoy homes live on a size-limited tmpfs.
-      - /var/lib/creg-sandbox-scratch:size=1g,mode=0700,exec
+      # P4-03: the validator no longer runs as root, so the tmpfs must be
+      # owned by the configured service UID or the sandbox cannot stage a run.
+      - /var/lib/creg-sandbox-scratch:size=1g,mode=0700,exec,uid=${CREG_VALIDATOR_UID:-10002},gid=${CREG_VALIDATOR_GID:-10002}
+      - /tmp:rw,noexec,nosuid,size=512m
+      - /run:rw,nosuid,nodev,size=64m
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/v1/health"]
       interval: 10s

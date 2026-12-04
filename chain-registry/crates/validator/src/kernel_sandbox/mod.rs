@@ -34,9 +34,10 @@ pub use nsjail::{
     build_nsjail_args, compute_directory_tree_sha256, detect_nsjail_ready, nsjail_binary,
     nsjail_engine_failure, nsjail_install_command, nsjail_self_test, parse_nsjail_log,
     parse_nsjail_telemetry, resolve_rootfs_strict, run_nsjail_sandbox_strict, sandbox_scratch_base,
-    write_rootfs_digest_manifest, NsjailInvocation, NsjailOutcome, RootfsDigestEntry,
-    RootfsDigestManifest, VerifiedRootfs, GUEST_CWD, GUEST_PATH, NSJAIL_RLIMIT_AS_FLOOR_MB,
-    ROOTFS_DIGEST_MANIFEST_FILENAME, SB_ENGINE_FAILED, SB_OUTPUT_FLOOD,
+    validate_sandbox_uid_isolation, write_rootfs_digest_manifest, NsjailInvocation, NsjailOutcome,
+    RootfsDigestEntry, RootfsDigestManifest, VerifiedRootfs, GUEST_CWD, GUEST_PATH,
+    NSJAIL_RLIMIT_AS_FLOOR_MB, ROOTFS_DIGEST_MANIFEST_FILENAME, SANDBOX_UID_BASE,
+    SANDBOX_UID_COUNT, SB_ENGINE_FAILED, SB_OUTPUT_FLOOD,
 };
 pub use schema::{
     coverage_findings, normalize_telemetry, normalize_telemetry_with_coverage,

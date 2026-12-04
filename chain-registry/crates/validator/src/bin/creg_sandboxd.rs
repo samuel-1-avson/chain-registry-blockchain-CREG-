@@ -320,6 +320,7 @@ async fn main() -> Result<()> {
         .init();
 
     enforce_zone_forbidden_env(ZoneId::Sandbox, SANDBOX_FORBIDDEN_ENV)?;
+    validator::kernel_sandbox::validate_sandbox_uid_isolation()?;
 
     let keyring = ZoneKeyring::from_env_for_zone(ZoneId::Sandbox)?;
     let bind_addr =

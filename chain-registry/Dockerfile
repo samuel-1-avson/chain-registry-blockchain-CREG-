@@ -5,7 +5,7 @@
 # Targets:
 #   - creg-gateway        : Zone 1 DMZ HTTP gateway (UID 10001:10001)
 #   - creg-consensusd     : Zone 2 P2P + PBFT consensus daemon (UID 10002:10002)
-#   - creg-sandboxd       : Zone 3 kernel microVM / nsjail executor (UID 10003:10003)
+#   - creg-sandboxd       : Zone 3 kernel microVM / nsjail executor (UID 200000:200000)
 #   - creg-agent-runner   : Zone 4 CaMeL AI deep investigator (UID 10004:10004)
 #   - secure-node         : Four-zone bundle + supervisor + nsjail + verified rootfs (UID 10002:10002)
 #   - recovery-inspector  : Phase-C RocksDB safety & state inspector (UID 10002:10002)
@@ -400,15 +400,21 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/*
 
 # Create isolated four-zone service principals matching docker-compose.validator-v2.yml.
+# P4-03: the sandboxd container runs as 200000:200000. The inbox is created
+# with group ownership of that GID and setgid so consensusd (10002, added to
+# the group in compose) and sandboxd can exchange artifacts without either
+# running as root.
 RUN groupadd -g 10001 creg-gateway      && useradd -r -u 10001 -g 10001 -s /usr/sbin/nologin creg-gateway && \
     groupadd -g 10002 creg-consensus    && useradd -r -u 10002 -g 10002 -s /usr/sbin/nologin creg-consensus && \
     groupadd -g 10003 creg-sandbox      && useradd -r -u 10003 -g 10003 -s /usr/sbin/nologin creg-sandbox && \
     groupadd -g 10004 creg-agent        && useradd -r -u 10004 -g 10004 -s /usr/sbin/nologin creg-agent && \
+    groupadd -g 200000 creg-sandbox-host && \
     printf 'creg-sandbox:200000:65536\n' >> /etc/subuid && \
     printf 'creg-sandbox:200000:65536\n' >> /etc/subgid && \
-    mkdir -p /app /data /var/lib/creg /var/lib/creg-rootfs /run/creg-ipc /etc/creg && \
+    mkdir -p /app /data /var/lib/creg /var/lib/creg-rootfs /var/lib/creg-sandbox /run/creg-ipc /etc/creg && \
     chown 10002:10002 /app /data /var/lib/creg /etc/creg && \
-    chown 10003:10003 /var/lib/creg-rootfs
+    chown 10003:10003 /var/lib/creg-rootfs && \
+    install -d -m 2770 -o 10002 -g 200000 /var/lib/creg-sandbox/inbox
 
 WORKDIR /app
 COPY --from=builder /build/BUILD-SOURCE-MANIFEST.json /app/BUILD-SOURCE-MANIFEST.json
@@ -440,8 +446,13 @@ COPY --from=builder --chown=10003:10003 /build/rules /app/rules
 COPY --from=builder --chown=10003:10003 /build/validators /app/validators
 COPY --from=rootfs-bundle --chown=0:0 /rootfs-out /var/lib/creg-rootfs
 COPY --from=rootfs-bundle --chown=0:0 /rootfs-out /app/config/sandbox/rootfs
-ENV CREG_SANDBOX_ROOTFS=/var/lib/creg-rootfs
-USER 10003:10003
+ENV CREG_SANDBOX_ROOTFS=/var/lib/creg-rootfs \
+    CREG_SANDBOX_SCRATCH_DIR=/tmp/creg-sandbox \
+    CREG_SANDBOX_UID_MAP=auto \
+    CREG_SANDBOX_TRACER=nsjail-log
+# P4-04: the daemon itself runs inside the dedicated host UID range, so
+# nsjail's default one-line map puts the guest on 200000 without newuidmap.
+USER 200000:200000
 ENTRYPOINT ["/app/creg-sandboxd"]
 
 # ── Target: Zone 4 (`creg-agent-runner`, UID 10004:10004) ────────────────────
@@ -502,6 +513,9 @@ ENTRYPOINT ["/app/creg-node"]
 
 # ── Target: `secure-node` (Supervised 4-zone validator + nsjail + rootfs) ────
 FROM node-cli AS secure-node
+# P4-03: the single-container supervisor forwards this to creg-sandboxd; the
+# custom seccomp profile blocks ptrace, so the host-only log tracer is required.
+ENV CREG_SANDBOX_TRACER=nsjail-log
 COPY --from=builder --chown=10002:10002 /build/target/release/creg-node-supervisor /app/creg-node-supervisor
 COPY --from=builder --chown=10002:10002 /build/target/release/creg-consensusd /app/creg-consensusd
 COPY --from=builder --chown=10002:10002 /build/target/release/creg-sandboxd /app/creg-sandboxd
