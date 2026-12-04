@@ -349,3 +349,180 @@ pub(crate) async fn submit_audit(
         "error": "Audit finalization is unavailable until the real proof verifier and Appeal contract delivery are configured"
     }))).into_response()
 }
+
+/// `POST /v1/operator/witness-replay` — P4-06 shadow mode.
+///
+/// Accepts a signed `TriggerWitnessV1`, replays it through Zone 3 with the
+/// witness trigger, records the guard outcome and returns the comparison.
+/// This is a diagnostic surface only: it never votes, proposes a block or
+/// changes package status. Off unless `CREG_WITNESS_REPLAY=shadow`.
+#[derive(Deserialize)]
+pub(crate) struct WitnessReplayBody {
+    witness: common::TriggerWitnessV1,
+}
+
+pub(crate) async fn replay_witness(
+    State(state): State<SharedState>,
+    Json(body): Json<WitnessReplayBody>,
+) -> Response {
+    use crate::witness_replay::{
+        PeerWitnessReplay, WitnessReplayArtifact, WitnessReplayMode, WitnessReplayStatus,
+        WitnessReplayTarget,
+    };
+
+    let replay = match PeerWitnessReplay::from_env() {
+        Ok(replay) => replay,
+        Err(error) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: format!("witness replay is enabled but unavailable: {error}"),
+                }),
+            )
+                .into_response()
+        }
+    };
+    if replay.mode() == WitnessReplayMode::Off {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                error: format!(
+                    "witness replay is disabled; set {}=shadow to enable the shadow-only flow",
+                    crate::witness_replay::WITNESS_REPLAY_ENV
+                ),
+            }),
+        )
+            .into_response();
+    }
+
+    let witness = body.witness;
+    if let Err(error) = witness.validate_wire_budget() {
+        return bad_request(format!("invalid TriggerWitnessV1: {error}"));
+    }
+    let canonical = witness.package_canonical.trim().to_string();
+
+    // Copy everything the replay needs out of the state lock before any await.
+    let prepared = {
+        let s = state.read().await;
+        let tip = match s.chain.tip_height() {
+            Ok(tip) => tip,
+            Err(error) => return server_err(error.to_string()),
+        };
+        let record = match s.chain.get_package(&canonical) {
+            Ok(Some(record)) => record,
+            Ok(None) => return not_found(format!("package {canonical} is not committed")),
+            Err(error) => return server_err(error.to_string()),
+        };
+        let Some(manifest) = record.manifest.clone() else {
+            return bad_request(format!(
+                "committed record for {canonical} has no stored manifest; witness replay needs it"
+            ));
+        };
+        let Some(params) = s.config.consensus_params.clone() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "witness replay needs the signature-verified chain-spec consensus parameters"
+                        .into(),
+                }),
+            )
+                .into_response();
+        };
+        let height = tip.saturating_add(1);
+        let validators = match crate::validator_set_history::verification_set_at(
+            &s.config.data_dir,
+            height,
+            &s.validator_set_bootstrap,
+        ) {
+            Ok(set) => set.validators,
+            Err(error) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse {
+                        error: format!("validator set at height {height} is unavailable: {error}"),
+                    }),
+                )
+                    .into_response()
+            }
+        };
+        (
+            s.chain.clone(),
+            record,
+            manifest,
+            params,
+            validators,
+            height,
+            s.config.ipfs_url.clone(),
+        )
+    };
+    let (chain, record, manifest, params, validators, height, ipfs_url) = prepared;
+
+    let tarball = match crate::witness_replay::fetch_witness_artifact(
+        &record.ipfs_cid,
+        &ipfs_url,
+        &record.content_hash,
+    )
+    .await
+    {
+        Ok(tarball) => tarball,
+        Err(error) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: format!("committed artifact is unavailable: {error:#}"),
+                }),
+            )
+                .into_response()
+        }
+    };
+
+    let report = match replay
+        .review(
+            &chain,
+            &witness,
+            WitnessReplayTarget {
+                package_canonical: &canonical,
+                content_hash: &record.content_hash,
+            },
+            &validators,
+            height,
+            &params,
+            WitnessReplayArtifact {
+                tarball: &tarball,
+                manifest: &manifest,
+            },
+        )
+        .await
+    {
+        Ok(report) => report,
+        Err(error) => return server_err(format!("witness replay failed locally: {error:#}")),
+    };
+
+    let code = match report.status {
+        WitnessReplayStatus::Reproduced | WitnessReplayStatus::CachedReproduced => StatusCode::OK,
+        WitnessReplayStatus::Inconclusive => StatusCode::OK,
+        WitnessReplayStatus::NotReproduced
+        | WitnessReplayStatus::CachedNotReproduced
+        | WitnessReplayStatus::Rejected => StatusCode::CONFLICT,
+        WitnessReplayStatus::Unavailable | WitnessReplayStatus::Disabled => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    };
+    (
+        code,
+        Json(serde_json::json!({
+            "status": report.status.as_str(),
+            "mode": replay.mode().as_str(),
+            "package_canonical": canonical,
+            "content_hash": record.content_hash,
+            "height": height,
+            "witness_digest": report.witness_digest,
+            "graph_digest": report.graph_digest,
+            "observed_violations": report.observed_violations,
+            "replays_used": report.replays_used,
+            "backend": report.backend,
+            "detail": report.detail,
+        })),
+    )
+        .into_response()
+}

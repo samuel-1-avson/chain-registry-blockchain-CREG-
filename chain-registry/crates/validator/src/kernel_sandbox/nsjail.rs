@@ -38,7 +38,7 @@ use super::tracer::{
     strace_available, strace_binary, strace_command_prefix, BehaviourTracer, NsjailLogTracer,
     StraceTracer, TracerOutput,
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use common::{Finding, FindingSeverity, PackageId, PackageManifest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -747,6 +747,400 @@ fn wrap_install_command(mut args: Vec<String>) -> Result<Vec<String>> {
     Ok(args)
 }
 
+/// P4-04: dedicated host UID range for jailed packages. `creg-sandboxd` either
+/// runs as a UID inside this range (then nsjail's default one-line uid map puts
+/// the guest there) or maps the guest's `99999` to the range start with
+/// `newuidmap`/`newgidmap`.
+pub const SANDBOX_UID_BASE: u32 = 200_000;
+pub const SANDBOX_UID_COUNT: u32 = 65_536;
+const SANDBOX_GUEST_UID: u32 = 99_999;
+const SANDBOX_GUEST_GID: u32 = 99_999;
+
+/// How `CREG_SANDBOX_UID_MAP` is interpreted.
+///
+/// The public default is [`UidMapMode::Auto`]: enable the dedicated range when
+/// the host/container can support it, otherwise keep the daemon UID and log a
+/// warning. `require` is the public-validator setting: absence of support is a
+/// hard failure rather than a silent downgrade. `off` is the rollback switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UidMapMode {
+    Auto,
+    Require,
+    Off,
+}
+
+impl UidMapMode {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            None | Some("") => Self::Auto,
+            Some(value) if value.eq_ignore_ascii_case("auto") => Self::Auto,
+            Some(value)
+                if matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                ) =>
+            {
+                Self::Off
+            }
+            Some(value)
+                if matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "require"
+                ) =>
+            {
+                Self::Require
+            }
+            Some(_) => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Require => "require",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Result of resolving the UID isolation policy on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxUidPlan {
+    /// No dedicated mapping; the jail runs as the daemon's UID (rollback).
+    Off,
+    /// The daemon already runs inside the dedicated range, so nsjail's
+    /// default one-line mapping is sufficient without newuidmap.
+    AlreadyDedicated { outside_uid: u32 },
+    /// Map guest `99999` to the dedicated host range through newuidmap.
+    Map {
+        inside_uid: u32,
+        outside_uid: u32,
+        count: u32,
+    },
+}
+
+/// Append the nsjail identity flags for a plan.
+///
+/// `Map` emits only `--uid_mapping`/`--gid_mapping`: nsjail then derives the
+/// jailed process identity from the first map entry. Emitting `--user 99999`
+/// in addition would install a second self-map for the same guest UID, which
+/// newuidmap rejects and which would defeat the dedicated range.
+fn push_guest_identity_args(args: &mut Vec<String>, plan: &SandboxUidPlan) {
+    match plan {
+        SandboxUidPlan::Map {
+            inside_uid,
+            outside_uid,
+            count,
+        } => {
+            args.push("--uid_mapping".to_string());
+            args.push(format!("{inside_uid}:{outside_uid}:{count}"));
+            args.push("--gid_mapping".to_string());
+            args.push(format!("{SANDBOX_GUEST_GID}:{outside_uid}:{count}"));
+        }
+        SandboxUidPlan::Off | SandboxUidPlan::AlreadyDedicated { .. } => {
+            args.push("--user".to_string());
+            args.push(SANDBOX_GUEST_UID.to_string());
+            args.push("--group".to_string());
+            args.push(SANDBOX_GUEST_GID.to_string());
+        }
+    }
+}
+
+/// Host facts needed to decide whether `--uid_mapping` is usable.
+#[derive(Debug, Clone)]
+pub struct UidMapEnvironment<'a> {
+    pub euid: u32,
+    pub identity_names: Vec<String>,
+    pub subuid: Option<&'a str>,
+    pub subgid: Option<&'a str>,
+    pub newuidmap_setuid: bool,
+    pub newgidmap_setuid: bool,
+    pub bounding_has_setuid: bool,
+    pub bounding_has_setgid: bool,
+    pub no_new_privs: bool,
+}
+
+/// Full decision plus an audit-friendly explanation. `Err` is returned only in
+/// `require` mode (or for an invalid environment that cannot be represented);
+/// `auto` degrades to [`SandboxUidPlan::Off`] and carries the reason.
+pub fn plan_uid_mapping(
+    mode: UidMapMode,
+    env: UidMapEnvironment<'_>,
+) -> Result<(SandboxUidPlan, String)> {
+    if mode == UidMapMode::Off {
+        return Ok((
+            SandboxUidPlan::Off,
+            "disabled by CREG_SANDBOX_UID_MAP=off".into(),
+        ));
+    }
+
+    if (SANDBOX_UID_BASE..SANDBOX_UID_BASE + SANDBOX_UID_COUNT).contains(&env.euid) {
+        return Ok((
+            SandboxUidPlan::AlreadyDedicated {
+                outside_uid: env.euid,
+            },
+            format!(
+                "sandboxd already runs as dedicated UID {}; nsjail maps guest {} to it",
+                env.euid, SANDBOX_GUEST_UID
+            ),
+        ));
+    }
+
+    let mut blockers = Vec::new();
+    if env.euid == 0 {
+        blockers.push("sandboxd is running as root; set a non-root user".to_string());
+    }
+    let (Some(subuid), Some(subgid)) = (env.subuid, env.subgid) else {
+        blockers.push("missing /etc/subuid or /etc/subgid".to_string());
+        return finish_uid_plan(mode, blockers);
+    };
+    if !subid_range_covers(
+        subuid,
+        &env.identity_names,
+        env.euid,
+        SANDBOX_UID_BASE,
+        SANDBOX_UID_COUNT,
+    ) {
+        blockers.push(format!(
+            "/etc/subuid has no range covering {}+{} for this user",
+            SANDBOX_UID_BASE, SANDBOX_UID_COUNT
+        ));
+    }
+    if !subid_range_covers(
+        subgid,
+        &env.identity_names,
+        env.euid,
+        SANDBOX_UID_BASE,
+        SANDBOX_UID_COUNT,
+    ) {
+        blockers.push(format!(
+            "/etc/subgid has no range covering {}+{} for this user",
+            SANDBOX_UID_BASE, SANDBOX_UID_COUNT
+        ));
+    }
+    if !env.newuidmap_setuid || !env.newgidmap_setuid {
+        blockers.push("newuidmap/newgidmap are missing or not setuid".to_string());
+    }
+    if env.no_new_privs {
+        blockers.push(
+            "no-new-privileges is set, which disables setuid newuidmap/newgidmap".to_string(),
+        );
+    }
+    if !env.bounding_has_setuid || !env.bounding_has_setgid {
+        blockers.push(
+            "the capability bounding set lacks CAP_SETUID/CAP_SETGID (cap_drop: ALL)".to_string(),
+        );
+    }
+    if !blockers.is_empty() {
+        return finish_uid_plan(mode, blockers);
+    }
+
+    Ok((
+        SandboxUidPlan::Map {
+            inside_uid: SANDBOX_GUEST_UID,
+            outside_uid: SANDBOX_UID_BASE,
+            count: 1,
+        },
+        format!(
+            "map guest {SANDBOX_GUEST_UID} to host {} via newuidmap",
+            SANDBOX_UID_BASE
+        ),
+    ))
+}
+
+fn finish_uid_plan(mode: UidMapMode, blockers: Vec<String>) -> Result<(SandboxUidPlan, String)> {
+    let detail = blockers.join("; ");
+    if mode == UidMapMode::Require {
+        bail!("CREG_SANDBOX_UID_MAP requires a dedicated UID mapping but {detail}");
+    }
+    Ok((
+        SandboxUidPlan::Off,
+        format!("{detail} (falling back to the sandboxd UID; set CREG_SANDBOX_UID_MAP=require to fail closed)"),
+    ))
+}
+
+/// Parse one `/etc/subuid`-style file and check whether it grants `target` for
+/// `identity` (name, env name, or numeric uid).
+pub fn subid_range_covers(
+    content: &str,
+    identity: &[String],
+    euid: u32,
+    target_start: u32,
+    target_count: u32,
+) -> bool {
+    let uid = euid.to_string();
+    let target_end = target_start.saturating_add(target_count);
+    content.lines().any(|raw| {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            return false;
+        }
+        let mut parts = line.split(':');
+        let (Some(name), Some(start), Some(count)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if !identity.iter().any(|item| item == name) && name != uid {
+            return false;
+        }
+        let (Ok(start), Ok(count)) = (start.parse::<u32>(), count.parse::<u32>()) else {
+            return false;
+        };
+        start <= target_start && target_end <= start.saturating_add(count)
+    })
+}
+
+fn current_identity_names(euid: u32) -> Vec<String> {
+    let mut names = Vec::new();
+    for key in ["USER", "LOGNAME", "USERNAME"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim().to_string();
+            if !value.is_empty() && !names.contains(&value) {
+                names.push(value);
+            }
+        }
+    }
+    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let mut parts = line.split(':');
+            let (Some(name), _, Some(uid)) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            if uid.parse::<u32>().ok() == Some(euid) && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+                break;
+            }
+        }
+    }
+    names
+}
+
+#[cfg(unix)]
+fn sandbox_euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and does not mutate process state.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn sandbox_euid() -> u32 {
+    0
+}
+
+#[cfg(unix)]
+fn is_setuid_binary(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .map(|metadata| metadata.permissions().mode() & 0o4000 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_setuid_binary(_path: &Path) -> bool {
+    false
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Read `CapBnd` and `NoNewPrivs` from `/proc/self/status`. Returns
+/// `(cap_bnd, no_new_privs)`, or `None` on non-Linux hosts.
+#[cfg(target_os = "linux")]
+fn sandbox_credential_flags() -> Option<(u64, bool)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mut cap_bnd = None;
+    let mut nnp = false;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix("CapBnd:") {
+            cap_bnd = u64::from_str_radix(value.trim(), 16).ok();
+        } else if let Some(value) = line.strip_prefix("NoNewPrivs:") {
+            nnp = value.trim() == "1";
+        }
+    }
+    cap_bnd.map(|caps| (caps, nnp))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sandbox_credential_flags() -> Option<(u64, bool)> {
+    None
+}
+
+fn cap_present(caps: u64, cap: u32) -> bool {
+    caps & (1u64 << cap) != 0
+}
+
+/// Resolve the UID mapping policy from the current process environment.
+pub fn sandbox_uid_plan() -> Result<(SandboxUidPlan, String)> {
+    static UID_PLAN: OnceLock<(SandboxUidPlan, String)> = OnceLock::new();
+    if let Some(plan) = UID_PLAN.get() {
+        return Ok(plan.clone());
+    }
+    let mode = UidMapMode::parse(std::env::var("CREG_SANDBOX_UID_MAP").ok().as_deref());
+    let plan = sandbox_uid_plan_for_mode(mode)?;
+    let _ = UID_PLAN.set(plan.clone());
+    Ok(plan)
+}
+
+pub fn sandbox_uid_plan_for_mode(mode: UidMapMode) -> Result<(SandboxUidPlan, String)> {
+    let euid = sandbox_euid();
+    let subuid = std::fs::read_to_string("/etc/subuid").ok();
+    let subgid = std::fs::read_to_string("/etc/subgid").ok();
+    let (caps, no_new_privs) = sandbox_credential_flags().unwrap_or((0, true));
+    let env = UidMapEnvironment {
+        euid,
+        identity_names: current_identity_names(euid),
+        subuid: subuid.as_deref(),
+        subgid: subgid.as_deref(),
+        newuidmap_setuid: find_on_path("newuidmap")
+            .map(|path| is_setuid_binary(&path))
+            .unwrap_or(false),
+        newgidmap_setuid: find_on_path("newgidmap")
+            .map(|path| is_setuid_binary(&path))
+            .unwrap_or(false),
+        bounding_has_setuid: cap_present(caps, 7),
+        bounding_has_setgid: cap_present(caps, 6),
+        no_new_privs,
+    };
+    plan_uid_mapping(mode, env)
+}
+
+/// Startup guard for the Zone 3 daemon. A root sandboxd would make nsjail's
+/// default uid map put the guest on host UID 0, and a `require` policy that
+/// cannot be satisfied must stop the daemon instead of silently downgrading.
+pub fn validate_sandbox_uid_isolation() -> Result<()> {
+    let euid = sandbox_euid();
+    let allow_root = std::env::var("CREG_SANDBOX_ALLOW_ROOT")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if euid == 0 && !allow_root {
+        bail!(
+            "creg-sandboxd refuses to run as root; set `user: 200000:200000` (or another \
+             unprivileged UID) or set CREG_SANDBOX_ALLOW_ROOT=1 only in a disposable test jail"
+        );
+    }
+    let (plan, detail) = sandbox_uid_plan()?;
+    match plan {
+        SandboxUidPlan::Off => tracing::warn!("sandbox UID isolation inactive: {detail}"),
+        SandboxUidPlan::AlreadyDedicated { outside_uid } => {
+            tracing::info!(outside_uid, "sandbox UID isolation active: {detail}")
+        }
+        SandboxUidPlan::Map {
+            inside_uid,
+            outside_uid,
+            count,
+        } => tracing::info!(
+            inside_uid,
+            outside_uid,
+            count,
+            "sandbox UID isolation active: {detail}"
+        ),
+    }
+    Ok(())
+}
+
 /// Build a fail-closed Tier 2 `nsjail` argument vector.
 ///
 /// `nsjail_log_path` is a host-side file outside every jail mount: nsjail's own
@@ -806,6 +1200,10 @@ fn build_nsjail_args_with_options(
 ) -> Result<NsjailInvocation> {
     trigger_spec.validate()?;
 
+    // P4-04: resolve the UID policy before any filesystem side effects so a
+    // `require` misconfiguration fails closed without staging a run.
+    let (uid_plan, uid_detail) = sandbox_uid_plan()?;
+
     let cfg_path = seccomp_cfg_path
         .filter(|p| p.is_file())
         .ok_or_else(|| {
@@ -854,10 +1252,6 @@ fn build_nsjail_args_with_options(
             "none:{}:tmpfs:size={}",
             GUEST_HOME_PATH, GUEST_HOME_TMPFS_BYTES
         ),
-        "--user".to_string(),
-        "99999".to_string(),
-        "--group".to_string(),
-        "99999".to_string(),
         "--time_limit".to_string(),
         timeout_secs.max(1).to_string(),
         "--max_cpus".to_string(),
@@ -946,16 +1340,19 @@ fn build_nsjail_args_with_options(
         args.push(format!("{}={}", k, v));
     }
 
-    if std::env::var("CREG_SANDBOX_UID_MAP")
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        // P4-04 opt-in: map the jailed identity into the dedicated 200000+
-        // subuid/subgid range instead of reusing the daemon's uid.
-        args.push("--uid_mapping".to_string());
-        args.push("99999:200000:1".to_string());
-        args.push("--gid_mapping".to_string());
-        args.push("99999:200000:1".to_string());
+    // P4-04: a `--uid_mapping` entry replaces nsjail's default one-line
+    // `--user 99999` map; passing both would create two mappings for the same
+    // guest UID and make newuidmap fail (or map the guest twice).
+    push_guest_identity_args(&mut args, &uid_plan);
+    match &uid_plan {
+        SandboxUidPlan::Map { .. } => tracing::info!("sandbox UID isolation: {uid_detail}"),
+        SandboxUidPlan::AlreadyDedicated { outside_uid } => tracing::debug!(
+            outside_uid,
+            "sandbox UID isolation: dedicated host UID via nsjail default map"
+        ),
+        SandboxUidPlan::Off => {
+            tracing::warn!("sandbox UID isolation not active: {uid_detail}")
+        }
     }
 
     args.push("--".to_string());
@@ -2715,5 +3112,259 @@ mod tests {
             let cmd = nsjail_install_command(eco).unwrap().join(" ");
             assert!(!cmd.contains("/usr/bin/node") && !cmd.contains("/usr/bin/python3"));
         }
+    }
+
+    fn supported_uid_env() -> UidMapEnvironment<'static> {
+        UidMapEnvironment {
+            euid: 10_003,
+            identity_names: vec!["creg-sandbox".to_string()],
+            subuid: Some("creg-sandbox:200000:65536\n"),
+            subgid: Some("creg-sandbox:200000:65536\n"),
+            newuidmap_setuid: true,
+            newgidmap_setuid: true,
+            bounding_has_setuid: true,
+            bounding_has_setgid: true,
+            no_new_privs: false,
+        }
+    }
+
+    #[test]
+    fn uid_map_mode_parser_preserves_rollback_and_public_default() {
+        assert_eq!(UidMapMode::parse(None), UidMapMode::Auto);
+        assert_eq!(UidMapMode::parse(Some("")), UidMapMode::Auto);
+        assert_eq!(UidMapMode::parse(Some("auto")), UidMapMode::Auto);
+        assert_eq!(UidMapMode::parse(Some("0")), UidMapMode::Off);
+        assert_eq!(UidMapMode::parse(Some("false")), UidMapMode::Off);
+        assert_eq!(UidMapMode::parse(Some("OFF")), UidMapMode::Off);
+        assert_eq!(UidMapMode::parse(Some("1")), UidMapMode::Require);
+        assert_eq!(UidMapMode::parse(Some("true")), UidMapMode::Require);
+        assert_eq!(UidMapMode::parse(Some("require")), UidMapMode::Require);
+        // A typo must not silently disable isolation.
+        assert_eq!(UidMapMode::parse(Some("yes-please")), UidMapMode::Auto);
+    }
+
+    #[test]
+    fn subid_range_matches_name_numeric_uid_and_rejects_short_ranges() {
+        let names = vec!["creg-sandbox".to_string()];
+        assert!(subid_range_covers(
+            "creg-sandbox:200000:65536\n",
+            &names,
+            10_003,
+            200_000,
+            65_536
+        ));
+        assert!(subid_range_covers(
+            "10003:200000:65536\n",
+            &names,
+            10_003,
+            200_000,
+            1
+        ));
+        assert!(!subid_range_covers(
+            "other:200000:65536\n",
+            &names,
+            10_003,
+            200_000,
+            1
+        ));
+        assert!(!subid_range_covers(
+            "creg-sandbox:200001:65536\n",
+            &names,
+            10_003,
+            200_000,
+            1
+        ));
+        assert!(!subid_range_covers(
+            "creg-sandbox:200000:1\n",
+            &names,
+            10_003,
+            200_000,
+            2
+        ));
+        assert!(!subid_range_covers(
+            "# comment\ncreg-sandbox:not-a-number:1\n",
+            &names,
+            10_003,
+            200_000,
+            1
+        ));
+    }
+
+    #[test]
+    fn uid_plan_maps_to_the_dedicated_range_when_supported() {
+        let (plan, detail) =
+            plan_uid_mapping(UidMapMode::Auto, supported_uid_env()).expect("supported host");
+        assert_eq!(
+            plan,
+            SandboxUidPlan::Map {
+                inside_uid: 99_999,
+                outside_uid: 200_000,
+                count: 1,
+            }
+        );
+        assert!(detail.contains("newuidmap"), "{detail}");
+    }
+
+    #[test]
+    fn uid_plan_accepts_a_daemon_already_in_the_dedicated_range() {
+        let env = UidMapEnvironment {
+            euid: 200_000,
+            subuid: None,
+            subgid: None,
+            ..supported_uid_env()
+        };
+        let (plan, detail) =
+            plan_uid_mapping(UidMapMode::Require, env).expect("dedicated uid is satisfied");
+        assert_eq!(
+            plan,
+            SandboxUidPlan::AlreadyDedicated {
+                outside_uid: 200_000
+            }
+        );
+        assert!(detail.contains("already runs"), "{detail}");
+    }
+
+    #[test]
+    fn uid_plan_auto_degrades_but_require_fails_closed() {
+        let mut env = supported_uid_env();
+        env.newuidmap_setuid = false;
+        let (plan, detail) =
+            plan_uid_mapping(UidMapMode::Auto, env.clone()).expect("auto fallback");
+        assert_eq!(plan, SandboxUidPlan::Off);
+        assert!(detail.contains("newuidmap"), "{detail}");
+
+        let err = plan_uid_mapping(UidMapMode::Require, env).unwrap_err();
+        assert!(err.to_string().contains("newuidmap"), "{err}");
+    }
+
+    #[test]
+    fn uid_plan_rejects_mapping_when_no_new_privileges_blocks_setuid() {
+        let mut env = supported_uid_env();
+        env.no_new_privs = true;
+        let (plan, detail) =
+            plan_uid_mapping(UidMapMode::Auto, env.clone()).expect("auto fallback");
+        assert_eq!(plan, SandboxUidPlan::Off);
+        assert!(detail.contains("no-new-privileges"), "{detail}");
+        assert!(plan_uid_mapping(UidMapMode::Require, env).is_err());
+    }
+
+    #[test]
+    fn uid_plan_rejects_mapping_when_bounding_caps_were_dropped() {
+        let mut env = supported_uid_env();
+        env.bounding_has_setuid = false;
+        env.bounding_has_setgid = false;
+        let (plan, detail) =
+            plan_uid_mapping(UidMapMode::Auto, env.clone()).expect("auto fallback");
+        assert_eq!(plan, SandboxUidPlan::Off);
+        assert!(detail.contains("CAP_SETUID"), "{detail}");
+        assert!(plan_uid_mapping(UidMapMode::Require, env).is_err());
+    }
+
+    #[test]
+    fn uid_plan_off_is_the_rollback_switch() {
+        let (plan, detail) =
+            plan_uid_mapping(UidMapMode::Off, supported_uid_env()).expect("off never fails");
+        assert_eq!(plan, SandboxUidPlan::Off);
+        assert!(detail.contains("off"), "{detail}");
+    }
+
+    #[test]
+    fn mapped_plan_replaces_the_default_guest_identity_flags() {
+        let mut mapped = Vec::new();
+        push_guest_identity_args(
+            &mut mapped,
+            &SandboxUidPlan::Map {
+                inside_uid: 99_999,
+                outside_uid: 200_000,
+                count: 1,
+            },
+        );
+        assert_eq!(
+            mapped,
+            vec![
+                "--uid_mapping",
+                "99999:200000:1",
+                "--gid_mapping",
+                "99999:200000:1"
+            ]
+        );
+        assert!(!mapped.iter().any(|arg| arg == "--user"));
+        assert!(!mapped.iter().any(|arg| arg == "--group"));
+
+        for plan in [
+            SandboxUidPlan::Off,
+            SandboxUidPlan::AlreadyDedicated {
+                outside_uid: 200_000,
+            },
+        ] {
+            let mut args = Vec::new();
+            push_guest_identity_args(&mut args, &plan);
+            assert_eq!(args, vec!["--user", "99999", "--group", "99999"]);
+            assert!(!args.iter().any(|arg| arg.contains("_mapping")));
+        }
+    }
+
+    #[test]
+    fn shipped_zone3_profiles_encode_the_p4_03_requirements() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/sandbox");
+        let seccomp: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(base.join("zone3-docker-seccomp.json")).unwrap(),
+        )
+        .expect("zone3 seccomp profile is valid JSON");
+        assert_eq!(seccomp["defaultAction"], "SCMP_ACT_ERRNO");
+        let rules = seccomp["syscalls"].as_array().expect("syscalls array");
+        let unconditional = |name: &str| {
+            rules.iter().any(|rule| {
+                rule["action"] == "SCMP_ACT_ALLOW"
+                    && rule.get("includes").is_none()
+                    && rule.get("excludes").is_none()
+                    && rule["names"]
+                        .as_array()
+                        .is_some_and(|names| names.iter().any(|n| n == name))
+            })
+        };
+        for syscall in [
+            "clone",
+            "clone3",
+            "mount",
+            "pivot_root",
+            "setns",
+            "umount2",
+            "unshare",
+        ] {
+            assert!(
+                unconditional(syscall),
+                "{syscall} must be allowed for nsjail"
+            );
+        }
+        // Dangerous host-wide calls stay blocked (or gated behind a cap the
+        // container drops).
+        for syscall in ["bpf", "keyctl", "io_uring_setup", "open_by_handle_at"] {
+            assert!(
+                !unconditional(syscall),
+                "{syscall} must not be unconditional"
+            );
+        }
+
+        let apparmor =
+            std::fs::read_to_string(base.join("zone3-apparmor.profile")).expect("apparmor profile");
+        assert!(apparmor.contains("profile creg-zone3-sandbox"));
+        for rule in [
+            "userns,",
+            "mount,",
+            "pivot_root,",
+            "umount,",
+            "capability,",
+            "network,",
+        ] {
+            assert!(
+                apparmor.contains(rule),
+                "AppArmor profile must grant {rule}"
+            );
+        }
+        assert!(
+            !apparmor.lines().any(|line| line.trim() == "deny mount,"),
+            "the sandbox profile must not inherit docker-default's deny mount"
+        );
     }
 }

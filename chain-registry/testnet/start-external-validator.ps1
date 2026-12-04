@@ -283,13 +283,40 @@ Write-Host "Starting independent validator container using $chosenImage..." -For
 
 docker rm -f $containerName 2>$null | Out-Null
 
+if (-not $chainRegistryDir) {
+    $chainRegistryDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+}
+$seccompProfile = Join-Path $chainRegistryDir "config/sandbox/zone3-docker-seccomp.json"
+if (-not (Test-Path $seccompProfile)) {
+    throw "Missing Zone 3 seccomp profile at $seccompProfile; refusing to start without it."
+}
+$seccompProfile = $seccompProfile.Replace('\', '/')
+
+# P4-03: the validator container is unprivileged: no added capabilities, no
+# setuid escalation, a read-only root filesystem, and writable state only on
+# the data volume and size-limited tmpfs. The Zone 3 seccomp profile carries
+# the namespace/mount syscalls nsjail needs without CAP_SYS_ADMIN.
+$securityArgs = @(
+    "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges:true",
+    "--read-only",
+    "--pids-limit", "512",
+    "--security-opt", "seccomp=$seccompProfile",
+    "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m",
+    "--tmpfs", "/run:rw,nosuid,nodev,size=64m",
+    "--tmpfs", "/var/lib/creg-sandbox-scratch:rw,nosuid,nodev,size=1g"
+)
+if ($env:CREG_SANDBOX_APPARMOR_PROFILE) {
+    $securityArgs += @("--security-opt", "apparmor=$($env:CREG_SANDBOX_APPARMOR_PROFILE)")
+}
+
 $dockerArgs = @(
     "run",
     "-d",
     "--name", $containerName,
     "--restart", "unless-stopped",
-    "--user", "10002:10002",
-    "--privileged",
+    "--user", "10002:10002"
+) + $securityArgs + @(
     "--env-file", "$envFile",
     "-p", "${httpBind}:8080",
     "-p", "$($P2pPort):9000",
