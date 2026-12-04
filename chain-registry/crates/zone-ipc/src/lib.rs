@@ -655,6 +655,12 @@ pub enum ZoneRequest {
         manifest_json: String,
         policy_bundle_id: String,
         phase_plan_id: String,
+        /// P4-06: witness `TriggerSpecV1` JSON. Absent for baseline runs, so
+        /// pre-P4-06 sandboxd peers keep accepting the request unchanged.
+        /// A peer that does not understand the field rejects it fail-closed
+        /// (`deny_unknown_fields`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger_spec_json: Option<String>,
     },
     RunAgentInvestigation {
         package_canonical: String,
@@ -1667,5 +1673,40 @@ mod tests {
                     .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn run_sandbox_trigger_field_is_optional_on_the_wire() {
+        // Baseline callers keep the pre-P4-06 encoding: the field is absent.
+        let baseline = ZoneRequest::RunSandbox {
+            package_canonical: "npm:foo@1.0.0".into(),
+            content_hash: "aa".repeat(32),
+            artifact_ref: "aa".repeat(32),
+            manifest_json: "{}".into(),
+            policy_bundle_id: "bundle".into(),
+            phase_plan_id: "plan".into(),
+            trigger_spec_json: None,
+        };
+        let value = serde_json::to_value(&baseline).unwrap();
+        assert!(value.get("trigger_spec_json").is_none());
+
+        // An older payload without the field still decodes.
+        let decoded: ZoneRequest = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded, baseline);
+
+        // A witness replay carries the trigger and round-trips it verbatim.
+        let with_trigger = ZoneRequest::RunSandbox {
+            package_canonical: "npm:foo@1.0.0".into(),
+            content_hash: "aa".repeat(32),
+            artifact_ref: "aa".repeat(32),
+            manifest_json: "{}".into(),
+            policy_bundle_id: "bundle".into(),
+            phase_plan_id: "plan".into(),
+            trigger_spec_json: Some(r#"{"schema_version":1,"clock_offset_secs":86400}"#.into()),
+        };
+        let encoded = serde_json::to_string(&with_trigger).unwrap();
+        assert!(encoded.contains("trigger_spec_json"));
+        let decoded: ZoneRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_trigger);
     }
 }

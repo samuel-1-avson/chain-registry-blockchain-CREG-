@@ -122,6 +122,7 @@ impl SandboxBackend for Zone3IpcBackend {
             manifest_json: manifest_json.clone(),
             policy_bundle_id: self.policy_bundle_id.clone(),
             phase_plan_id: self.phase_plan_id.clone(),
+            trigger_spec_json: None,
         };
         let result = self.client.call(request_id, &request).await;
         let _ = std::fs::remove_file(&path);
