@@ -1,4 +1,5 @@
 pub mod admission;
+pub mod applog;
 pub mod buildinfo;
 pub mod chain_client;
 pub mod command;
@@ -84,7 +85,20 @@ async fn start_runtime(
     state: State<'_, SharedLifecycle>,
     target_id: String,
 ) -> Result<RuntimeStatus, String> {
-    lifecycle::start(&state, &target_id).await.map_err(err_text)
+    match lifecycle::start(&state, &target_id).await {
+        Ok(status) => {
+            applog::record(
+                "INFO",
+                &format!("start_runtime {target_id}: phase {:?}", status.phase),
+            );
+            Ok(status)
+        }
+        Err(error) => {
+            let text = err_text(error);
+            applog::record_error(&format!("start_runtime {target_id} failed: {text}"));
+            Err(text)
+        }
+    }
 }
 
 /// Stop services but keep containers, networks and volumes.
@@ -93,7 +107,20 @@ async fn stop_runtime(
     state: State<'_, SharedLifecycle>,
     target_id: String,
 ) -> Result<RuntimeStatus, String> {
-    lifecycle::stop(&state, &target_id).await.map_err(err_text)
+    match lifecycle::stop(&state, &target_id).await {
+        Ok(status) => {
+            applog::record(
+                "INFO",
+                &format!("stop_runtime {target_id}: phase {:?}", status.phase),
+            );
+            Ok(status)
+        }
+        Err(error) => {
+            let text = err_text(error);
+            applog::record_error(&format!("stop_runtime {target_id} failed: {text}"));
+            Err(text)
+        }
+    }
 }
 
 /// Remove a Compose project's containers and networks after explicit confirmation.
@@ -103,9 +130,20 @@ async fn teardown_runtime(
     target_id: String,
     confirm_project: String,
 ) -> Result<RuntimeStatus, String> {
-    lifecycle::teardown(&state, &target_id, &confirm_project)
-        .await
-        .map_err(err_text)
+    match lifecycle::teardown(&state, &target_id, &confirm_project).await {
+        Ok(status) => {
+            applog::record(
+                "INFO",
+                &format!("teardown_runtime {target_id}: phase {:?}", status.phase),
+            );
+            Ok(status)
+        }
+        Err(error) => {
+            let text = err_text(error);
+            applog::record_error(&format!("teardown_runtime {target_id} failed: {text}"));
+            Err(text)
+        }
+    }
 }
 
 #[tauri::command]
@@ -141,7 +179,17 @@ async fn run_validator_doctor(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    Ok(zones::probe_all_zones(key.as_deref(), ai.as_deref()).await)
+    let report = zones::probe_all_zones(key.as_deref(), ai.as_deref()).await;
+    applog::record(
+        "INFO",
+        &format!(
+            "validator doctor: ok={} zones_healthy={}/{}",
+            report.ok,
+            report.zones.iter().filter(|zone| zone.healthy).count(),
+            report.zones.len()
+        ),
+    );
+    Ok(report)
 }
 
 #[tauri::command]
@@ -299,6 +347,74 @@ async fn diagnostics_snapshot() -> serde_json::Value {
     })
 }
 
+fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_local_data_dir()
+        .map_err(|error| format!("app data directory unavailable: {error}"))
+}
+
+/// Write the log view the operator is looking at to the app-data `exports/`
+/// folder. No save-dialog plugin is a dependency, so the UI shows the path.
+#[tauri::command]
+async fn export_logs(
+    app: AppHandle,
+    state: State<'_, SharedLifecycle>,
+    kind: String,
+    id: String,
+    tail: Option<usize>,
+) -> Result<applog::ExportResult, String> {
+    let kind = kind.trim();
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("a log target id is required".to_string());
+    }
+    let tail = tail.unwrap_or(500).clamp(1, 5_000);
+    let snapshot = match kind {
+        "runtime" => lifecycle::logs(&state, id, tail).await,
+        "r7" => lifecycle::r7_logs(id, tail).await,
+        other => {
+            return Err(format!(
+                "unknown log target kind '{other}' (expected runtime or r7)"
+            ))
+        }
+    }
+    .map_err(err_text)?;
+
+    let dir = applog::exports_dir(&app_data_dir(&app)?);
+    let result = applog::export_log_text(
+        &dir,
+        kind,
+        id,
+        &snapshot.source,
+        &snapshot.lines,
+        http::now_unix_ms(),
+    )
+    .map_err(err_text)?;
+    applog::record(
+        "INFO",
+        &format!("exported {kind} logs for {id} to {}", result.path),
+    );
+    Ok(result)
+}
+
+/// Write a redacted support bundle: the diagnostics snapshot (which includes
+/// build info), the application log tail, and the export path.
+#[tauri::command]
+async fn create_support_bundle(app: AppHandle) -> Result<applog::ExportResult, String> {
+    let diagnostics = diagnostics_snapshot().await;
+    let now = http::now_unix_ms();
+    let bundle = applog::support_bundle_json(
+        diagnostics,
+        applog::log_path().map(|path| path.display().to_string()),
+        &applog::tail(applog::APP_LOG_TAIL_LINES),
+        now,
+    );
+    let dir = applog::exports_dir(&app_data_dir(&app)?);
+    let result = applog::write_support_bundle(&dir, &bundle, now).map_err(err_text)?;
+    applog::record("INFO", &format!("wrote support bundle to {}", result.path));
+    Ok(result)
+}
+
 /// `--build-info <path>` / `--diagnostics <path>`: write JSON and exit
 /// without opening a window, for install smoke checks and support.
 pub fn run_headless(flag: &str, path: Option<&str>) -> i32 {
@@ -385,6 +501,26 @@ pub fn run() {
     let sse_handle = SseManager::default();
     let result = tauri::Builder::default()
         .setup(|app| {
+            match app.path().app_local_data_dir() {
+                Ok(dir) => {
+                    if let Err(error) = applog::init(&dir.join("logs")) {
+                        eprintln!("could not start the application log: {error:#}");
+                    } else {
+                        applog::record(
+                            "INFO",
+                            &format!(
+                                "console {} starting ({} {})",
+                                env!("CARGO_PKG_VERSION"),
+                                std::env::consts::OS,
+                                std::env::consts::ARCH
+                            ),
+                        );
+                    }
+                }
+                Err(error) => {
+                    eprintln!("app data directory unavailable; the application log is off: {error}");
+                }
+            }
             let window = match build_main_window(app, None) {
                 Ok(window) => window,
                 Err(primary_err) => {
@@ -453,10 +589,13 @@ pub fn run() {
             get_r7_admission,
             get_build_info,
             get_diagnostics,
+            export_logs,
+            create_support_bundle,
         ])
         .run(tauri::generate_context!());
     if let Err(err) = result {
         eprintln!("error while running CREG Validator Console: {err}");
+        applog::record_error(&format!("console exited: {err}"));
         if let Some(local_data) = dirs::data_local_dir() {
             let log_dir = local_data.join("dev.cregnet.validator-desktop");
             let _ = std::fs::create_dir_all(&log_dir);

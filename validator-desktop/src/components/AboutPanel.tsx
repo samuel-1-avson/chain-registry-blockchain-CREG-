@@ -7,6 +7,7 @@ export function AboutPanel() {
   const [error, setError] = useState<string | null>(null);
   const [diagnostics, setDiagnostics] = useState<string | null>(null);
   const [copyState, setCopyState] = useState<string | null>(null);
+  const [bundleState, setBundleState] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -31,6 +32,16 @@ export function AboutPanel() {
   };
 
   const cliTone = info?.cli.matches_app === false || info?.cli.error ? "text-warn" : "";
+
+  const createBundle = async () => {
+    setBundleState(null);
+    try {
+      const result = await desktopApi.createSupportBundle();
+      setBundleState(`Support bundle saved to ${result.path}`);
+    } catch (error) {
+      setBundleState(String(error));
+    }
+  };
   return (
     <section className="card panel-stack" aria-labelledby="about-heading">
       <h2 id="about-heading">About this console</h2>
@@ -61,10 +72,14 @@ export function AboutPanel() {
         <button type="button" className="btn" disabled={!isTauriRuntime()} onClick={collect}>
           Copy diagnostics
         </button>
+        <button type="button" className="btn" disabled={!isTauriRuntime()} onClick={() => void createBundle()}>
+          Create support bundle
+        </button>
         {copyState && <span className="small" role="status">{copyState}</span>}
+        {bundleState && <span className="small" role="status">{bundleState}</span>}
       </div>
       <p className="small muted">
-        Diagnostics include build, CLI and Docker versions and the current R7 health and admission views. They contain no keys, tokens or configuration file contents.
+        Diagnostics include build, CLI and Docker versions and the current R7 health and admission views. They contain no keys, tokens or configuration file contents. A support bundle adds the recent application log and is written to the console's app-data <code>exports/</code> folder.
       </p>
       {diagnostics && (
         <pre className="log-box mono" tabIndex={0} aria-label="Diagnostics JSON">{diagnostics}</pre>

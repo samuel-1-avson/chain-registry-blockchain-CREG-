@@ -35,4 +35,6 @@ pub const COMMANDS: &[&str] = &[
     "get_r7_admission",
     "get_build_info",
     "get_diagnostics",
+    "export_logs",
+    "create_support_bundle",
 ];

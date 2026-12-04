@@ -17,6 +17,7 @@
 //!   `AgentRunner`-only `ProbeProvider`) enforced inside `ZoneIpcServer`
 
 pub mod diagnostics;
+pub mod doctor;
 pub mod supervisor_control;
 
 use anyhow::{bail, Context, Result};
@@ -41,6 +42,11 @@ use zeroize::Zeroize;
 pub use diagnostics::{
     OperatorIpcKeyBundleV1, OperatorZoneEndpointKeyV1, ProviderProbeEntryV1, ProviderProbeReportV1,
     ZoneCapabilitiesV1, ZoneCapabilityReportV1, OPERATOR_KEY_FILE_ENV,
+};
+pub use doctor::{
+    probe_all_zones, probe_single_zone, probe_zone_with_timeout, unavailable_zone_probes,
+    ValidatorZoneProbeV1, ZoneDoctorProbesV1, DEFAULT_DOCTOR_DEADLINE, DEFAULT_ZONE_PROBE_TIMEOUT,
+    MAX_DOCTOR_CONCURRENCY, VALIDATOR_ZONES_ORDER,
 };
 
 pub const ZONE_IPC_DOMAIN: &str = "creg-zone-ipc-v2";

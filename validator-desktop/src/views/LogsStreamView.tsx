@@ -37,6 +37,7 @@ export function LogsStreamView({
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [filter, setFilter] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [exportState, setExportState] = useState<string | null>(null);
   const poller = useRef(new LatestOnly());
   const key = logTarget ? logTargetKey(logTarget) : null;
 
@@ -63,8 +64,20 @@ export function LogsStreamView({
   useEffect(() => {
     setSnapshot(null);
     setErrorMsg(null);
+    setExportState(null);
     return () => poller.current.reset();
   }, [key]);
+
+  const exportCurrentLogs = async () => {
+    if (!logTarget) return;
+    setExportState(null);
+    try {
+      const result = await desktopApi.exportLogs(logTarget.kind, logTarget.id, 500);
+      setExportState(`Log export saved to ${result.path}`);
+    } catch (err) {
+      setExportState(String(err));
+    }
+  };
 
   useEffect(() => {
     if (tab !== "logs" || !autoRefresh || !logTarget) return;
@@ -135,6 +148,9 @@ export function LogsStreamView({
             <button type="button" className="btn btn-primary" disabled={!logTarget} onClick={() => void fetchLogs()}>
               Refresh
             </button>
+            <button type="button" className="btn" disabled={!logTarget} onClick={() => void exportCurrentLogs()}>
+              Export logs
+            </button>
             <label className="inline-label">
               <input
                 type="checkbox"
@@ -163,6 +179,7 @@ export function LogsStreamView({
             </div>
           )}
           {errorMsg && <div className="alert alert-warn">{errorMsg}</div>}
+          {exportState && <div className="meta-strip small" role="status">{exportState}</div>}
           <pre className="log-box mono" aria-label="Runtime log output" tabIndex={0}>
             {!logTarget
               ? "Choose a validator or the selected advanced runtime to view its logs."
