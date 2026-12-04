@@ -367,6 +367,7 @@ fn operator_routes() -> Router<SharedState> {
             "/v1/operator/packages/:canonical/intelligence/generate",
             post(generate_package_intelligence),
         )
+        .route("/v1/operator/witness-replay", post(replay_witness))
         .route("/v1/operator/governance/proposals", post(governance_submit))
         .route(
             "/v1/operator/governance/proposals/:id/vote",

@@ -226,6 +226,7 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
             manifest_json,
             policy_bundle_id,
             phase_plan_id,
+            trigger_spec_json,
         } => {
             if !matches!(sender, ZoneId::Consensus | ZoneId::Operator) {
                 return ZoneResponse::Error {
@@ -268,9 +269,26 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
             } else {
                 policy_bundle_id.clone()
             };
+            // P4-06: a witness replay must run the exact trigger the prover
+            // signed. Baseline callers omit the field and keep the default.
+            let trigger_spec = match trigger_spec_json.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => {
+                    match serde_json::from_str::<TriggerSpecV1>(raw) {
+                        Ok(spec) => spec,
+                        Err(e) => {
+                            return ZoneResponse::Error {
+                                code: 400,
+                                message: format!("invalid trigger_spec_json: {e}"),
+                            }
+                        }
+                    }
+                }
+                _ => TriggerSpecV1::default(),
+            };
             let config = SandboxConfig {
                 timeout_secs: 120,
                 policy_bundle_id: effective_policy.clone(),
+                trigger_spec,
                 bypass_cache: true,
                 ..SandboxConfig::default()
             };
@@ -405,6 +423,7 @@ mod tests {
                 manifest_json: "{}".into(),
                 policy_bundle_id: "test".into(),
                 phase_plan_id: "plan".into(),
+                trigger_spec_json: None,
             },
         )
         .await;
