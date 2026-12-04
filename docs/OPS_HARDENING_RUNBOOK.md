@@ -155,7 +155,135 @@ P2P/REST rate limiting.
 
 ---
 
-## 5. Assurance backlog (process, not code)
+## 5. Zone 3 sandbox deployment hardening (P4-03 / P4-04)
+
+The two-container validator deployment runs `creg-consensusd` (Zone 2) and
+`creg-sandboxd` (Zone 3) from `docker-compose.validator-v2.yml`. Zone 3 is
+unprivileged and is the only service that executes package code.
+
+### Host prerequisites
+
+| Check | Requirement | Why |
+| --- | --- | --- |
+| Kernel | >= 5.15 | user namespaces, cgroup v2, seccomp-bpf |
+| cgroup | v2 unified hierarchy | per-run CPU/memory/PID backstops |
+| User namespaces | enabled (`user.max_user_namespaces > 0`) | nsjail creates its own user/mount/PID/net namespaces |
+| `apparmor_restrict_unprivileged_userns` | `0`, or the custom AppArmor profile loaded | Ubuntu >= 23.10 restricts unprivileged userns |
+| AppArmor | optional on Docker Desktop; recommended on Ubuntu/Debian | `mount` + `userns` permissions for nsjail |
+| Docker | Linux containers, seccomp enabled | seccomp profile + `no-new-privileges` |
+| `/dev/kvm` | only with the Firecracker override | Tier 1 microVM backend; the default nsjail deployment does not use KVM |
+
+Run the checks before deploying; they use no credentials and start nothing:
+
+```bash
+./scripts/sandbox/verify-host-matrix.sh            # Linux / WSL2 / GCP
+./scripts/sandbox/verify-host-matrix.sh --json     # evidence report
+powershell -File scripts/sandbox/verify-host-matrix.ps1  # Windows Docker Desktop
+python scripts/sandbox/verify-zone3-profiles.py    # static profiles/compose/launch
+```
+
+### Load the AppArmor profile (Ubuntu/Debian hosts)
+
+```bash
+sudo apparmor_parser -r -W config/sandbox/zone3-apparmor.profile
+aa-status | grep creg-zone3-sandbox
+```
+
+If the host has no AppArmor (Docker Desktop, some minimal clouds), set
+`CREG_SANDBOX_APPARMOR_PROFILE=unconfined` for the compose invocation. The
+seccomp profile, user namespace, read-only rootfs, dropped capabilities and
+`network_mode: none` remain in force.
+
+Ubuntu 22.04 ships AppArmor 3.x, whose parser rejects the `userns,` rule. Use
+`CREG_SANDBOX_APPARMOR_PROFILE=unconfined` there (unprivileged user namespaces
+are unrestricted by default on 22.04) or deploy on Ubuntu 24.04 / AppArmor 4.x.
+`verify-host-matrix.sh` reports this as an `apparmor-parser` failure rather
+than letting the container fail at start.
+
+### Start the two-container deployment
+
+```bash
+cd chain-registry
+# Compose interpolates the seccomp path on the Docker client host; an absolute
+# path avoids daemon-side cwd differences.
+export CREG_SANDBOX_DOCKER_SECCOMP="$PWD/config/sandbox/zone3-docker-seccomp.json"
+docker compose -f docker-compose.validator-v2.yml up -d --build
+docker compose -f docker-compose.validator-v2.yml ps
+```
+
+Firecracker Tier 1 is opt-in because the base compose does not require
+`/dev/kvm`. On a KVM-capable host add the override:
+
+```bash
+CREG_SANDBOX_ENGINE=firecracker \
+  docker compose -f docker-compose.validator-v2.yml \
+    -f docker-compose.validator-v2.firecracker.yml up -d
+```
+
+`sandboxd` runs as host UID/GID `200000:200000`, inside the dedicated
+`200000..265535` range. nsjail maps the guest (`99999`) to that UID with its
+default one-line map, so `cap_drop: ALL` and `no-new-privileges:true` stay in
+place. The custom seccomp profile adds only the namespace/mount syscalls nsjail
+needs; `bpf`, `keyctl`, `io_uring` and module syscalls remain blocked.
+
+### UID mapping and rollback
+
+`CREG_SANDBOX_UID_MAP` controls the policy:
+
+| Value | Behaviour | Use |
+| --- | --- | --- |
+| `auto` (default) | Use 200000+ when the daemon is already in the range or `newuidmap` is usable; otherwise warn and fall back to the daemon UID | normal operators |
+| `require` (`1`/`true`) | Fail startup if the dedicated mapping cannot be established | public validators |
+| `off` (`0`/`false`) | Run the jail as the daemon UID (rollback) | incident rollback / incompatible host |
+
+Rollback without changing files:
+
+```bash
+# Disable newuidmap policy and return the daemon to UID 10003 (the image's
+# original sandbox principal); the inbox group is retained in compose.
+CREG_SANDBOX_UID_MAP=off CREG_SANDBOX_UID=10003 CREG_SANDBOX_GID=10003 \
+  docker compose -f docker-compose.validator-v2.yml up -d creg-sandboxd
+```
+
+To use the optional `newuidmap` path instead of the high-UID container, run
+sandboxd as `10003`, add `cap_add: [SETUID, SETGID]`, set
+`no-new-privileges:false` (setuid newuidmap cannot work with it), and set
+`CREG_SANDBOX_UID_MAP=require`. The shipped default is safer and needs neither.
+
+### Verify the running deployment (no keys, no package execution)
+
+```bash
+docker compose -f docker-compose.validator-v2.yml config >/tmp/creg-compose.yml
+grep -A8 'creg-sandboxd:' /tmp/creg-compose.yml
+SANDBOX_ID="$(docker compose -f docker-compose.validator-v2.yml ps -q creg-sandboxd)"
+docker inspect "$SANDBOX_ID" --format \
+  '{{.HostConfig.Privileged}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.Config.SecurityOpt}}'
+docker logs "$SANDBOX_ID" --tail 50 | grep -E 'sandbox UID isolation|network'
+```
+
+Expected: `false true [ALL] [no-new-privileges:true seccomp=... apparmor=...]`, an
+`sandbox UID isolation` line naming UID 200000, and no package/AI keys in the
+sandboxd environment (`docker inspect --format '{{json .Config.Env}}'` must not
+contain `CREG_VALIDATOR_KEY`, LLM keys or the master IPC token).
+
+### Still requires a live host
+
+Static checks cannot prove these; record evidence from each host type:
+
+- nsjail actually starts inside the container under the custom seccomp/AppArmor
+  profile and the per-run `--uid_mapping`/high-UID mode (kernel enforcement).
+- The self-test and benign/malicious package corpora pass on Docker
+  Desktop/WSL2, the GCP image and stock Ubuntu 24.04.
+- The shared inbox volume ownership (`10002:200000`, mode `2770`) survives
+  volume creation and upgrades from an older deployment.
+- Zone IPC peer-UID authorization between the four containers (current
+  `zone-ipc` defaults to the server's own euid; the v2 compose needs a live
+  two-container replay to confirm the deployment's authorized UID list).
+- `/dev/kvm` access if Firecracker Tier 1 is enabled.
+
+---
+
+## 6. Assurance backlog (process, not code)
 
 - **SEC-401 external audit:** outreach prepared; not yet executed. Must precede
   any mainnet-beta. Contracts are unaudited (incident runbook assumes this).
@@ -170,4 +298,5 @@ P2P/REST rate limiting.
 - `backup-vm-disks.ps1` produces snapshots; a restore has been rehearsed once.
 - No "hot key from env" warnings in production service logs.
 - Cloud Armor policy attached (once quota granted).
+- Zone 3 host matrix passes on each host type; `verify-zone3-profiles.py` passes in CI.
 - SEC-401 scheduled; IPFS pin check run against real packages.

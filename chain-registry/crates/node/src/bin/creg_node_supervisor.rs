@@ -241,6 +241,7 @@ pub fn build_zone_child_envs(
             "CREG_SANDBOX_TIMEOUT",
             "CREG_SANDBOX_MEMORY_MB",
             "CREG_SANDBOX_ENGINE",
+            "CREG_SANDBOX_TRACER",
             "CREG_FIRECRACKER_BIN",
             "CREG_JAILER_BIN",
             "CREG_NSJAIL_BIN",
@@ -251,6 +252,13 @@ pub fn build_zone_child_envs(
         ],
     );
     sandboxd.insert("CREG_SANDBOX_IPC_ADDR".into(), cfg.sandbox_ipc_addr.clone());
+    // P4-03: the single-container deployment runs under the Zone 3 seccomp
+    // profile, which has no ptrace capability, so the strace fallback cannot
+    // attach. Keep the host-only nsjail log tracer as the secure default unless
+    // the operator explicitly chose another value.
+    if !sandboxd.contains_key("CREG_SANDBOX_TRACER") {
+        sandboxd.insert("CREG_SANDBOX_TRACER".into(), "nsjail-log".into());
+    }
     inject_zone_link_keys(ZoneId::Sandbox, &master, &mut sandboxd);
 
     let mut agent_runner = BTreeMap::new();

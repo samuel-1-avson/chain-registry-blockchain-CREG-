@@ -1,0 +1,19 @@
+# docker-compose.validator-v2.firecracker.yml
+# Opt-in Firecracker Tier 1 override for the two-container validator.
+#
+# The base docker-compose.validator-v2.yml defaults to nsjail (Tier 2) and does
+# not require KVM, so it also starts on WSL2 / VMs without nested
+# virtualization. Add this file only on hosts with /dev/kvm:
+#
+#   CREG_SANDBOX_ENGINE=firecracker \
+#     docker compose -f docker-compose.validator-v2.yml \
+#       -f docker-compose.validator-v2.firecracker.yml up -d
+#
+# The sandboxd service still runs unprivileged (UID 200000), drops all
+# capabilities, has network_mode: none and a read-only root filesystem; the
+# device node only grants access to the KVM API for the microVM backend.
+
+services:
+  creg-sandboxd:
+    devices:
+      - /dev/kvm:/dev/kvm
