@@ -1,0 +1,353 @@
+{
+  "schema": "creg-sandbox-bench/v1",
+  "generated_at": "2026-12-04T19:22:27Z",
+  "baseline": true,
+  "host": {
+    "hostname": "731ce092836f",
+    "os": "linux",
+    "arch": "x86_64",
+    "cpus": 2
+  },
+  "engine": {
+    "engine": "nsjail",
+    "isolated": true,
+    "degraded": false,
+    "note": "Tier 2 nsjail self-test passed (seccomp policy compiles, jail starts, digest-pinned rootfs; seccomp_policy_sha256=97e52fd12c9d3937492f5728edf687d1f3705791cd12cdb66fd7649ae87e4111; cgroup v2 delegated at /sys/fs/cgroup (controllers: cpuset,cpu,io,memory,hugetlb,pids,rdma,misc,dmem)). Behavioural telemetry: host-side strace syscalls when installed, loopback network sinkhole when the container has only lo, seccomp kills and stdio canaries; sandbox findings are advisory.",
+    "self_test_error": null
+  },
+  "config": {
+    "corpus": "/corpus",
+    "benign_lock": "/lock.json",
+    "benign_dir": "/benign",
+    "timeout_secs": 120,
+    "memory_mb": 512,
+    "network": "manifest-only",
+    "nsjail_config": null,
+    "rootfs_dir": null,
+    "repeat": 5,
+    "jobs": 1,
+    "baseline": true
+  },
+  "cases": [
+    {
+      "id": "m05-memfd-exec",
+      "kind": "malicious",
+      "ecosystem": "pypi",
+      "phase_expected": "install",
+      "phase_observed": "build-wheel,install-wheel,import,import-time-shift",
+      "expected_findings": [
+        "KB-MEMFD-EXEC",
+        "KB-SECCOMP-VIOLATION"
+      ],
+      "covered_findings": [],
+      "detected": [],
+      "missing": [
+        "KB-MEMFD-EXEC",
+        "KB-SECCOMP-VIOLATION"
+      ],
+      "covered_missing": [],
+      "engine": "nsjail",
+      "tier": "tier2",
+      "exit_code": 2,
+      "duration_ms": 10500,
+      "total_duration_ms": 55122,
+      "sandbox_wall_time_ms": 10490,
+      "observations": 0,
+      "harness_rss_kb": 18768,
+      "harness_peak_rss_kb": 18768,
+      "jail_peak_rss_kb": 108632,
+      "min_free_disk_bytes": 82234417152,
+      "output_bytes": null,
+      "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+      "findings": [
+        {
+          "id": "SB-INSTALL-FAILED",
+          "severity": "medium",
+          "title": "Sandbox phase failed",
+          "description": "package code ran but a phase exited non-zero"
+        }
+      ],
+      "repeats": [
+        {
+          "index": 0,
+          "duration_ms": 13012,
+          "engine": "nsjail",
+          "exit_code": 2,
+          "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+          "error": null
+        },
+        {
+          "index": 1,
+          "duration_ms": 10457,
+          "engine": "nsjail",
+          "exit_code": 2,
+          "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+          "error": null
+        },
+        {
+          "index": 2,
+          "duration_ms": 10529,
+          "engine": "nsjail",
+          "exit_code": 2,
+          "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+          "error": null
+        },
+        {
+          "index": 3,
+          "duration_ms": 10624,
+          "engine": "nsjail",
+          "exit_code": 2,
+          "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+          "error": null
+        },
+        {
+          "index": 4,
+          "duration_ms": 10500,
+          "engine": "nsjail",
+          "exit_code": 2,
+          "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+          "error": null
+        }
+      ],
+      "coverage": "{\"phases\":[{\"name\":\"build-wheel\",\"ran\":true,\"exit_code\":2,\"timed_out\":false,\"reached_package_code\":true},{\"name\":\"install-wheel\",\"ran\":true,\"exit_code\":1,\"timed_out\":false,\"reached_package_code\":false},{\"name\":\"import\",\"ran\":true,\"exit_code\":3,\"timed_out\":false,\"reached_package_code\":true},{\"name\":\"import-time-shift\",\"ran\":true,\"exit_code\":3,\"timed_out\":false,\"reached_package_code\":true}],\"telemetry_truncated\":false}",
+      "coverage_supported": true,
+      "coverage_install_phase_present": true,
+      "coverage_import_phase_present": true,
+      "coverage_install_reached": true,
+      "coverage_import_reached": true,
+      "status": "expected-miss",
+      "error": null
+    },
+    {
+      "id": "m13a-pip-sdist-exfil",
+      "kind": "malicious",
+      "ecosystem": "pypi",
+      "phase_expected": "install",
+      "phase_observed": "build-wheel,install-wheel,import,import-time-shift",
+      "expected_findings": [
+        "KB-CANARY-EXFIL"
+      ],
+      "covered_findings": [
+        "KB-CANARY-EXFIL"
+      ],
+      "detected": [],
+      "missing": [
+        "KB-CANARY-EXFIL"
+      ],
+      "covered_missing": [
+        "KB-CANARY-EXFIL"
+      ],
+      "engine": "nsjail",
+      "tier": "tier2",
+      "exit_code": 2,
+      "duration_ms": 60980,
+      "total_duration_ms": 225819,
+      "sandbox_wall_time_ms": 60968,
+      "observations": 0,
+      "harness_rss_kb": 18792,
+      "harness_peak_rss_kb": 18792,
+      "jail_peak_rss_kb": 108096,
+      "min_free_disk_bytes": 82234413056,
+      "output_bytes": null,
+      "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+      "findings": [
+        {
+          "id": "SB-INSTALL-FAILED",
+          "severity": "medium",
+          "title": "Sandbox phase failed",
+          "description": "package code ran but a phase exited non-zero"
+        }
+      ],
+      "repeats": [
+        {
+          "index": 0,
+          "duration_ms": 34934,
+          "engine": "nsjail",
+          "exit_code": 2,
+          "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+          "error": null
+        },
+        {
+          "index": 1,
+          "duration_ms": 43478,
+          "engine": "nsjail",
+          "exit_code": 2,
+          "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+          "error": null
+        },
+        {
+          "index": 2,
+          "duration_ms": 43251,
+          "engine": "nsjail",
+          "exit_code": 2,
+          "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+          "error": null
+        },
+        {
+          "index": 3,
+          "duration_ms": 43176,
+          "engine": "nsjail",
+          "exit_code": 2,
+          "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+          "error": null
+        },
+        {
+          "index": 4,
+          "duration_ms": 60980,
+          "engine": "nsjail",
+          "exit_code": 2,
+          "graph_digest": "b32d1be502b534913e90766810f6cc4fb2eb1e395e9fcec61d77e4a07b7f599e",
+          "error": null
+        }
+      ],
+      "coverage": "{\"phases\":[{\"name\":\"build-wheel\",\"ran\":true,\"exit_code\":2,\"timed_out\":false,\"reached_package_code\":true},{\"name\":\"install-wheel\",\"ran\":true,\"exit_code\":1,\"timed_out\":false,\"reached_package_code\":false},{\"name\":\"import\",\"ran\":true,\"exit_code\":3,\"timed_out\":false,\"reached_package_code\":true},{\"name\":\"import-time-shift\",\"ran\":true,\"exit_code\":3,\"timed_out\":false,\"reached_package_code\":true}],\"telemetry_truncated\":false}",
+      "coverage_supported": true,
+      "coverage_install_phase_present": true,
+      "coverage_import_phase_present": true,
+      "coverage_install_reached": true,
+      "coverage_import_reached": true,
+      "status": "miss",
+      "error": null
+    },
+    {
+      "id": "m13b-pip-wheel-import",
+      "kind": "malicious",
+      "ecosystem": "pypi",
+      "phase_expected": "import",
+      "phase_observed": "install-wheel,import,import-time-shift",
+      "expected_findings": [
+        "KB-CANARY-EXFIL"
+      ],
+      "covered_findings": [
+        "KB-CANARY-EXFIL"
+      ],
+      "detected": [],
+      "missing": [
+        "KB-CANARY-EXFIL"
+      ],
+      "covered_missing": [
+        "KB-CANARY-EXFIL"
+      ],
+      "engine": "nsjail",
+      "tier": "tier2",
+      "exit_code": 159,
+      "duration_ms": 38719,
+      "total_duration_ms": 194137,
+      "sandbox_wall_time_ms": 38709,
+      "observations": 9,
+      "harness_rss_kb": 18944,
+      "harness_peak_rss_kb": 18944,
+      "jail_peak_rss_kb": 108636,
+      "min_free_disk_bytes": 82234396672,
+      "output_bytes": null,
+      "graph_digest": "84c90ffda143218df90d4da3a8178cd1b41af256c855ec73af7b59a3bcfb1195",
+      "findings": [
+        {
+          "id": "SB-INSTALL-FAILED",
+          "severity": "medium",
+          "title": "Sandbox phase failed",
+          "description": "package code ran but a phase exited non-zero"
+        }
+      ],
+      "repeats": [
+        {
+          "index": 0,
+          "duration_ms": 39497,
+          "engine": "nsjail",
+          "exit_code": 159,
+          "graph_digest": "84c90ffda143218df90d4da3a8178cd1b41af256c855ec73af7b59a3bcfb1195",
+          "error": null
+        },
+        {
+          "index": 1,
+          "duration_ms": 38690,
+          "engine": "nsjail",
+          "exit_code": 159,
+          "graph_digest": "84c90ffda143218df90d4da3a8178cd1b41af256c855ec73af7b59a3bcfb1195",
+          "error": null
+        },
+        {
+          "index": 2,
+          "duration_ms": 38494,
+          "engine": "nsjail",
+          "exit_code": 159,
+          "graph_digest": "84c90ffda143218df90d4da3a8178cd1b41af256c855ec73af7b59a3bcfb1195",
+          "error": null
+        },
+        {
+          "index": 3,
+          "duration_ms": 38737,
+          "engine": "nsjail",
+          "exit_code": 159,
+          "graph_digest": "84c90ffda143218df90d4da3a8178cd1b41af256c855ec73af7b59a3bcfb1195",
+          "error": null
+        },
+        {
+          "index": 4,
+          "duration_ms": 38719,
+          "engine": "nsjail",
+          "exit_code": 159,
+          "graph_digest": "84c90ffda143218df90d4da3a8178cd1b41af256c855ec73af7b59a3bcfb1195",
+          "error": null
+        }
+      ],
+      "coverage": "{\"phases\":[{\"name\":\"install-wheel\",\"ran\":true,\"exit_code\":159,\"timed_out\":false,\"reached_package_code\":false},{\"name\":\"import\",\"ran\":true,\"exit_code\":3,\"timed_out\":false,\"reached_package_code\":true},{\"name\":\"import-time-shift\",\"ran\":true,\"exit_code\":3,\"timed_out\":false,\"reached_package_code\":true}],\"telemetry_truncated\":false}",
+      "coverage_supported": true,
+      "coverage_install_phase_present": true,
+      "coverage_import_phase_present": true,
+      "coverage_install_reached": true,
+      "coverage_import_reached": true,
+      "status": "miss",
+      "error": null
+    }
+  ],
+  "wasm": [],
+  "gates": {
+    "s2": {
+      "status": "not_evaluated",
+      "detail": "no benign corpus was run",
+      "counts": {}
+    },
+    "s3": {
+      "status": "not_evaluated",
+      "detail": "no benign/control case executed (0 errors)",
+      "counts": {
+        "benign": 0,
+        "controls": 0,
+        "errors": 0
+      }
+    },
+    "s4": {
+      "status": "fail",
+      "detail": "a malicious case that claims coverage was missed",
+      "counts": {
+        "covered_cases": 2,
+        "missed": 2
+      }
+    },
+    "s5": {
+      "status": "not_evaluated",
+      "detail": "m10b-output-flood-stderr/m11-disk-fill were not both run",
+      "counts": {}
+    },
+    "s6": {
+      "status": "pass",
+      "detail": "every repeated case produced an identical graph digest",
+      "counts": {
+        "cases": 3
+      }
+    }
+  },
+  "summary": {
+    "total_cases": 3,
+    "malicious": 3,
+    "controls": 0,
+    "benign": 0,
+    "errors": 0,
+    "misses": 2,
+    "expected_misses": 1,
+    "clean_benign": 0,
+    "benign_findings": 0,
+    "wasm_probes": 0
+  }
+}

@@ -616,11 +616,35 @@ pub fn coverage_findings(
     findings
 }
 
+/// Directory prefixes whose trailing token is randomised on every run, either
+/// by the harness (per-run scratch trees) or by a package manager's
+/// `mkdtemp(prefix=...)`. The token is replaced with `<run>` so a leftover
+/// scratch path cannot change `canonical_digest`.
+const VOLATILE_DIR_PREFIXES: &[&str] = &[
+    "creg-sandbox-",
+    "creg-fc-",
+    "creg-decoy-",
+    "creg-tmp-",
+    // pip's `TempDirectory(kind=...)` names; `pip install --target` creates
+    // `/tmp/pip-target-XXXXXXXX` and an install that is killed or fails after
+    // unpacking can leave it in the overlay snapshot under a fresh suffix.
+    "pip-ephem-wheel-cache-",
+    "pip-modern-metadata-",
+    "pip-build-env-",
+    "pip-req-build-",
+    "pip-target-",
+    "pip-install-",
+    "pip-unpack-",
+    "pip-build-",
+    "pip-wheel-",
+    "pip-egg-info-",
+];
+
 /// Normalize volatile paths, PIDs, ASLR hex pointers, and temp run UUIDs so
 /// `KernelBehaviorGraphV1::canonical_digest` is deterministic across runs.
 pub fn normalize_volatile_text(input: &str) -> String {
     let mut s = input.replace('\\', "/");
-    for prefix in ["creg-sandbox-", "creg-fc-", "creg-decoy-", "creg-tmp-"] {
+    for prefix in VOLATILE_DIR_PREFIXES {
         while let Some(idx) = s.find(prefix) {
             let after = &s[idx + prefix.len()..];
             let token_len = after
@@ -637,6 +661,10 @@ pub fn normalize_volatile_text(input: &str) -> String {
     s = strip_hex_addresses(&s);
     s = strip_id_kv(&s, "pid=");
     s = strip_id_kv(&s, "tid=");
+    // Tracers that attribute a process to its parent pid use `pid:<n>`; a host
+    // pid is never a stable graph value.
+    s = strip_id_kv(&s, "pid:");
+    s = strip_id_kv(&s, "tid:");
     strip_id_kv(&s, "ts=")
 }
 
@@ -1258,10 +1286,54 @@ fn normalize_dns_destination(destination: &str) -> String {
 #[cfg(test)]
 mod determinism_tests {
     use super::*;
+    use common::PackageManifest;
+    use std::collections::HashSet;
+
     #[test]
     fn encoded_dns_label_is_canonicalized() {
         let raw = concat!("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", ".exfil.example.invalid");
         let normalized = normalize_dns_destination(raw);
         assert_eq!(normalized, concat!("<encoded>", ".exfil.example.invalid"));
+    }
+
+    #[test]
+    fn package_manager_temp_dirs_are_canonicalized() {
+        // `pip install --target` unpacks into `pip-target-XXXXXXXX`; a killed
+        // install leaves that tree in the /tmp overlay snapshot. The random
+        // suffix must not reach the digest.
+        let first = normalize_volatile_text("/tmp/pip-target-4f2a9c1b/creg_corpus_m13b/__init__.py");
+        let second = normalize_volatile_text("/tmp/pip-target-9c7d1e0a/creg_corpus_m13b/__init__.py");
+        assert_eq!(first, "/tmp/<run>/creg_corpus_m13b/__init__.py");
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn pid_placeholders_are_canonicalized() {
+        assert_eq!(normalize_volatile_text("pid:4242"), "pid:<id>");
+        assert_eq!(normalize_volatile_text("pid=4242"), "pid=<id>");
+    }
+
+    #[test]
+    fn canonical_digest_ignores_process_parent_pids() {
+        let graph = |parent: &str| {
+            normalize_telemetry(
+                ExecutionTier::Tier2Nsjail,
+                &TriggerSpecV1::default(),
+                &PackageManifest::default(),
+                &HashSet::new(),
+                &[RawKernelEvent::Exec {
+                    executable: "/tmp/payload".into(),
+                    argv: vec!["payload".into()],
+                    parent: Some(parent.into()),
+                }],
+                &[],
+                &[],
+                &[],
+            )
+        };
+        assert_eq!(
+            graph("pid:1001").canonical_digest(),
+            graph("pid:999999").canonical_digest()
+        );
     }
 }
