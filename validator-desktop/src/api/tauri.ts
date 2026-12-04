@@ -491,6 +491,12 @@ export type BuildInfo = {
   };
 };
 
+export type ExportResult = {
+  path: string;
+  bytes: number;
+  generated_at_unix_ms: number;
+};
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -499,6 +505,9 @@ export const desktopApi = {
   detectEnvironment: () => invoke<EnvironmentInfo>("detect_environment"),
   getBuildInfo: () => invoke<BuildInfo>("get_build_info"),
   getDiagnostics: () => invoke<unknown>("get_diagnostics"),
+  exportLogs: (kind: "runtime" | "r7", id: string, tail = 500) =>
+    invoke<ExportResult>("export_logs", { kind, id, tail }),
+  createSupportBundle: () => invoke<ExportResult>("create_support_bundle"),
   openValidatorOnboarding: (containerName?: string) =>
     invoke<void>("open_validator_onboarding", { containerName }),
   getR7RuntimeStatus: () => invoke<R7RuntimeStatus[]>("get_r7_runtime_status"),

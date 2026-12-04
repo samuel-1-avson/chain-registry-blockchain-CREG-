@@ -8,27 +8,13 @@ use zone_ipc::{
     ZoneId, ZoneRequest, ZoneResponse, OPERATOR_KEY_FILE_ENV,
 };
 
-const ZONE_IPC_TIMEOUT_SECS: u64 = 5;
+pub use zone_ipc::doctor::{ValidatorZoneProbeV1, VALIDATOR_ZONES_ORDER};
+
+/// The console's name for the shared per-zone probe record.
+pub type ZoneProbeStatus = ValidatorZoneProbeV1;
+
 const PROBE_IPC_TIMEOUT_SECS: u64 = 20;
 const MAX_AI_CONFIG_BYTES: u64 = 256 * 1024;
-
-pub const VALIDATOR_ZONES_ORDER: [ZoneId; 4] = [
-    ZoneId::Gateway,
-    ZoneId::Consensus,
-    ZoneId::Sandbox,
-    ZoneId::AgentRunner,
-];
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ZoneProbeStatus {
-    pub zone: ZoneId,
-    pub endpoint: String,
-    pub reachable: bool,
-    pub healthy: bool,
-    pub status: Option<String>,
-    pub capabilities: Option<ZoneCapabilityReportV1>,
-    pub error: Option<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesktopDoctorReport {
@@ -67,150 +53,6 @@ pub fn default_operator_key_file() -> PathBuf {
     dirs::home_dir()
         .map(|h| h.join(".creg").join("operator-ipc-keys.json"))
         .unwrap_or_else(|| PathBuf::from("operator-ipc-keys.json"))
-}
-
-fn zone_capabilities_match_target(zone: ZoneId, caps: &ZoneCapabilitiesV1) -> bool {
-    matches!(
-        (zone, caps),
-        (ZoneId::Gateway, ZoneCapabilitiesV1::Gateway { .. })
-            | (ZoneId::Consensus, ZoneCapabilitiesV1::Consensus { .. })
-            | (ZoneId::Sandbox, ZoneCapabilitiesV1::Sandbox { .. })
-            | (ZoneId::AgentRunner, ZoneCapabilitiesV1::AgentRunner { .. })
-    )
-}
-
-async fn probe_single_zone(bundle: &OperatorIpcKeyBundleV1, zone: ZoneId) -> ZoneProbeStatus {
-    let endpoint = bundle
-        .endpoint_and_key(zone)
-        .map(|entry| entry.endpoint.clone())
-        .unwrap_or_default();
-
-    let client = match bundle.client_for(zone) {
-        Ok(c) => c,
-        Err(err) => {
-            return ZoneProbeStatus {
-                zone,
-                endpoint,
-                reachable: false,
-                healthy: false,
-                status: None,
-                capabilities: None,
-                error: Some(format!("{err:#}")),
-            };
-        }
-    };
-
-    let call = client.call(1, &ZoneRequest::Capabilities {});
-    let response =
-        match tokio::time::timeout(Duration::from_secs(ZONE_IPC_TIMEOUT_SECS), call).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => {
-                return ZoneProbeStatus {
-                    zone,
-                    endpoint,
-                    reachable: false,
-                    healthy: false,
-                    status: None,
-                    capabilities: None,
-                    error: Some(format!("{err:#}")),
-                };
-            }
-            Err(_) => {
-                return ZoneProbeStatus {
-                    zone,
-                    endpoint,
-                    reachable: false,
-                    healthy: false,
-                    status: None,
-                    capabilities: None,
-                    error: Some(format!(
-                        "IPC request timed out after {ZONE_IPC_TIMEOUT_SECS}s"
-                    )),
-                };
-            }
-        };
-
-    match response {
-        ZoneResponse::Capabilities { report_json } => {
-            match serde_json::from_str::<ZoneCapabilityReportV1>(&report_json) {
-                Ok(report) => {
-                    if report.zone != zone {
-                        return ZoneProbeStatus {
-                            zone,
-                            endpoint,
-                            reachable: true,
-                            healthy: false,
-                            status: Some(report.status.clone()),
-                            capabilities: Some(report.clone()),
-                            error: Some(format!(
-                                "capability zone mismatch: expected {}, got {}",
-                                zone, report.zone
-                            )),
-                        };
-                    }
-                    if !zone_capabilities_match_target(zone, &report.capabilities) {
-                        return ZoneProbeStatus {
-                            zone,
-                            endpoint,
-                            reachable: true,
-                            healthy: false,
-                            status: Some(report.status.clone()),
-                            capabilities: Some(report.clone()),
-                            error: Some(format!(
-                                "capability payload kind does not match zone {zone}"
-                            )),
-                        };
-                    }
-                    let normalized = report.status.trim().to_ascii_lowercase();
-                    let healthy = matches!(normalized.as_str(), "ok" | "healthy" | "ready");
-                    let error = if healthy {
-                        None
-                    } else {
-                        Some(format!(
-                            "zone {zone} reported non-healthy status '{}'",
-                            report.status
-                        ))
-                    };
-                    ZoneProbeStatus {
-                        zone,
-                        endpoint,
-                        reachable: true,
-                        healthy,
-                        status: Some(report.status.clone()),
-                        capabilities: Some(report),
-                        error,
-                    }
-                }
-                Err(err) => ZoneProbeStatus {
-                    zone,
-                    endpoint,
-                    reachable: true,
-                    healthy: false,
-                    status: None,
-                    capabilities: None,
-                    error: Some(format!("invalid ZoneCapabilityReportV1 payload: {err}")),
-                },
-            }
-        }
-        ZoneResponse::Error { code, message } => ZoneProbeStatus {
-            zone,
-            endpoint,
-            reachable: true,
-            healthy: false,
-            status: Some("error".to_string()),
-            capabilities: None,
-            error: Some(format!("zone error {code}: {message}")),
-        },
-        other => ZoneProbeStatus {
-            zone,
-            endpoint,
-            reachable: true,
-            healthy: false,
-            status: None,
-            capabilities: None,
-            error: Some(format!("unexpected IPC response variant: {other:?}")),
-        },
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -288,13 +130,14 @@ pub async fn probe_all_zones(
 
     match OperatorIpcKeyBundleV1::read_owner_only(&key_path) {
         Ok(bundle) => {
-            for zone in VALIDATOR_ZONES_ORDER {
-                let probe = probe_single_zone(&bundle, zone).await;
-                if let Some(err) = &probe.error {
-                    errors.push(format!("{}: {}", probe.zone, err));
-                }
-                zones.push(probe);
-            }
+            let probes = zone_ipc::doctor::probe_all_zones(
+                &bundle,
+                zone_ipc::doctor::DEFAULT_DOCTOR_DEADLINE,
+            )
+            .await;
+            errors.extend(probes.errors);
+            warnings.extend(probes.warnings);
+            zones = probes.zones;
         }
         Err(err) => {
             errors.push(format!(
@@ -668,7 +511,7 @@ pub async fn running_agent_config_revision(
             key_path.display()
         )
     })?;
-    let probe = probe_single_zone(&bundle, ZoneId::AgentRunner).await;
+    let probe = zone_ipc::doctor::probe_single_zone(&bundle, ZoneId::AgentRunner).await;
     if let Some(err) = probe.error.filter(|_| probe.capabilities.is_none()) {
         bail!("Zone 4 agent did not report its capabilities: {err}");
     }

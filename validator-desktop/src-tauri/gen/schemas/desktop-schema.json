@@ -183,10 +183,22 @@
           "markdownDescription": "Enables the check_ai_config command without any pre-configured scope."
         },
         {
+          "description": "Enables the create_support_bundle command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-create-support-bundle",
+          "markdownDescription": "Enables the create_support_bundle command without any pre-configured scope."
+        },
+        {
           "description": "Enables the detect_environment command without any pre-configured scope.",
           "type": "string",
           "const": "allow-detect-environment",
           "markdownDescription": "Enables the detect_environment command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the export_logs command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-export-logs",
+          "markdownDescription": "Enables the export_logs command without any pre-configured scope."
         },
         {
           "description": "Enables the fetch_committee_diversity command without any pre-configured scope.",
@@ -339,10 +351,22 @@
           "markdownDescription": "Denies the check_ai_config command without any pre-configured scope."
         },
         {
+          "description": "Denies the create_support_bundle command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-create-support-bundle",
+          "markdownDescription": "Denies the create_support_bundle command without any pre-configured scope."
+        },
+        {
           "description": "Denies the detect_environment command without any pre-configured scope.",
           "type": "string",
           "const": "deny-detect-environment",
           "markdownDescription": "Denies the detect_environment command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the export_logs command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-export-logs",
+          "markdownDescription": "Denies the export_logs command without any pre-configured scope."
         },
         {
           "description": "Denies the fetch_committee_diversity command without any pre-configured scope.",

@@ -8,32 +8,9 @@ use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::time::Duration;
-use zone_ipc::{
-    OperatorIpcKeyBundleV1, ZoneCapabilitiesV1, ZoneCapabilityReportV1, ZoneId, ZoneRequest,
-    ZoneResponse,
-};
+use zone_ipc::{OperatorIpcKeyBundleV1, ZoneCapabilitiesV1};
 
-const ZONE_IPC_TIMEOUT_SECS: u64 = 5;
-const DOCTOR_IPC_REQUEST_ID: u64 = 1;
-
-pub const VALIDATOR_ZONES_ORDER: [ZoneId; 4] = [
-    ZoneId::Gateway,
-    ZoneId::Consensus,
-    ZoneId::Sandbox,
-    ZoneId::AgentRunner,
-];
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ValidatorZoneProbeV1 {
-    pub zone: ZoneId,
-    pub endpoint: String,
-    pub reachable: bool,
-    pub healthy: bool,
-    pub status: Option<String>,
-    pub capabilities: Option<ZoneCapabilityReportV1>,
-    pub error: Option<String>,
-}
+pub use zone_ipc::doctor::ValidatorZoneProbeV1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValidatorDoctorReportV1 {
@@ -46,154 +23,13 @@ pub struct ValidatorDoctorReportV1 {
     pub warnings: Vec<String>,
 }
 
-fn zone_capabilities_match_target(zone: ZoneId, caps: &ZoneCapabilitiesV1) -> bool {
-    matches!(
-        (zone, caps),
-        (ZoneId::Gateway, ZoneCapabilitiesV1::Gateway { .. })
-            | (ZoneId::Consensus, ZoneCapabilitiesV1::Consensus { .. })
-            | (ZoneId::Sandbox, ZoneCapabilitiesV1::Sandbox { .. })
-            | (ZoneId::AgentRunner, ZoneCapabilitiesV1::AgentRunner { .. })
-    )
-}
-
-async fn probe_single_zone(bundle: &OperatorIpcKeyBundleV1, zone: ZoneId) -> ValidatorZoneProbeV1 {
-    let endpoint = bundle
-        .endpoint_and_key(zone)
-        .map(|entry| entry.endpoint.clone())
-        .unwrap_or_default();
-
-    let client = match bundle.client_for(zone) {
-        Ok(client) => client,
-        Err(err) => {
-            return ValidatorZoneProbeV1 {
-                zone,
-                endpoint,
-                reachable: false,
-                healthy: false,
-                status: None,
-                capabilities: None,
-                error: Some(format!("{err:#}")),
-            };
-        }
-    };
-
-    let call_future = client.call(DOCTOR_IPC_REQUEST_ID, &ZoneRequest::Capabilities {});
-    let response =
-        match tokio::time::timeout(Duration::from_secs(ZONE_IPC_TIMEOUT_SECS), call_future).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => {
-                return ValidatorZoneProbeV1 {
-                    zone,
-                    endpoint,
-                    reachable: false,
-                    healthy: false,
-                    status: None,
-                    capabilities: None,
-                    error: Some(format!("{err:#}")),
-                };
-            }
-            Err(_) => {
-                return ValidatorZoneProbeV1 {
-                    zone,
-                    endpoint,
-                    reachable: false,
-                    healthy: false,
-                    status: None,
-                    capabilities: None,
-                    error: Some(format!(
-                        "IPC request timed out after {ZONE_IPC_TIMEOUT_SECS}s"
-                    )),
-                };
-            }
-        };
-
-    match response {
-        ZoneResponse::Capabilities { report_json } => {
-            match serde_json::from_str::<ZoneCapabilityReportV1>(&report_json) {
-                Ok(report) => {
-                    if report.zone != zone {
-                        return ValidatorZoneProbeV1 {
-                            zone,
-                            endpoint,
-                            reachable: true,
-                            healthy: false,
-                            status: Some(report.status.clone()),
-                            capabilities: Some(report.clone()),
-                            error: Some(format!(
-                                "capability zone mismatch: expected {}, got {}",
-                                zone, report.zone
-                            )),
-                        };
-                    }
-                    if !zone_capabilities_match_target(zone, &report.capabilities) {
-                        return ValidatorZoneProbeV1 {
-                            zone,
-                            endpoint,
-                            reachable: true,
-                            healthy: false,
-                            status: Some(report.status.clone()),
-                            capabilities: Some(report.clone()),
-                            error: Some(format!(
-                                "capability payload kind does not match zone {}",
-                                zone
-                            )),
-                        };
-                    }
-                    let normalized = report.status.trim().to_ascii_lowercase();
-                    let healthy = matches!(normalized.as_str(), "ok" | "healthy" | "ready");
-                    let error = if healthy {
-                        None
-                    } else {
-                        Some(format!(
-                            "zone {} reported non-healthy status '{}'",
-                            zone, report.status
-                        ))
-                    };
-                    ValidatorZoneProbeV1 {
-                        zone,
-                        endpoint,
-                        reachable: true,
-                        healthy,
-                        status: Some(report.status.clone()),
-                        capabilities: Some(report),
-                        error,
-                    }
-                }
-                Err(err) => ValidatorZoneProbeV1 {
-                    zone,
-                    endpoint,
-                    reachable: true,
-                    healthy: false,
-                    status: None,
-                    capabilities: None,
-                    error: Some(format!("decode ZoneCapabilityReportV1 failed: {err}")),
-                },
-            }
-        }
-        ZoneResponse::Error { code, message } => ValidatorZoneProbeV1 {
-            zone,
-            endpoint,
-            reachable: true,
-            healthy: false,
-            status: Some("error".to_string()),
-            capabilities: None,
-            error: Some(format!("zone error {code}: {message}")),
-        },
-        other => ValidatorZoneProbeV1 {
-            zone,
-            endpoint,
-            reachable: true,
-            healthy: false,
-            status: None,
-            capabilities: None,
-            error: Some(format!("unexpected ZoneResponse variant: {other:?}")),
-        },
-    }
-}
-
-/// Probe all four validator zones in fixed order (`gateway`, `consensus`,
-/// `sandbox`, `agent_runner`) over the read-only `ZoneId::Operator` IPC link
-/// without aborting when an individual zone is unreachable.
+/// Probe all four validator zones over the read-only `ZoneId::Operator` IPC
+/// link without aborting when an individual zone is unreachable.
+///
+/// The shared `zone_ipc::doctor` probe runs all four concurrently under one
+/// 6 s deadline and always returns them in fixed order (`gateway`,
+/// `consensus`, `sandbox`, `agent_runner`), so the report schema and ordering
+/// are independent of which zone answers first.
 pub async fn collect_validator_doctor_report(
     bundle_path: &Path,
     ai_config_path: Option<&Path>,
@@ -203,59 +39,23 @@ pub async fn collect_validator_doctor_report(
 
     let zones = match OperatorIpcKeyBundleV1::read_owner_only(bundle_path) {
         Ok(bundle) => {
-            let mut results = Vec::with_capacity(VALIDATOR_ZONES_ORDER.len());
-            for zone in VALIDATOR_ZONES_ORDER {
-                let probe = probe_single_zone(&bundle, zone).await;
-                if let Some(err) = &probe.error {
-                    errors.push(format!("zone {}: {err}", probe.zone));
-                }
-                if let Some(ZoneCapabilityReportV1 {
-                    capabilities:
-                        ZoneCapabilitiesV1::AgentRunner {
-                            diversity_warning: Some(warn),
-                            ..
-                        },
-                    ..
-                }) = &probe.capabilities
-                {
-                    warnings.push(warn.clone());
-                }
-                if let Some(ZoneCapabilityReportV1 {
-                    capabilities:
-                        ZoneCapabilitiesV1::Sandbox {
-                            fallback_active: true,
-                            selected_engine,
-                            ..
-                        },
-                    ..
-                }) = &probe.capabilities
-                {
-                    warnings.push(format!(
-                        "sandbox zone is running fallback engine '{selected_engine}'"
-                    ));
-                }
-                results.push(probe);
-            }
-            results
+            let probes = zone_ipc::doctor::probe_all_zones(
+                &bundle,
+                zone_ipc::doctor::DEFAULT_DOCTOR_DEADLINE,
+            )
+            .await;
+            errors.extend(probes.errors);
+            warnings.extend(probes.warnings);
+            probes.zones
         }
         Err(err) => {
             let msg = format!(
                 "load operator IPC key bundle '{}': {err:#}",
                 bundle_path.display()
             );
-            errors.push(msg.clone());
-            VALIDATOR_ZONES_ORDER
-                .iter()
-                .map(|&zone| ValidatorZoneProbeV1 {
-                    zone,
-                    endpoint: String::new(),
-                    reachable: false,
-                    healthy: false,
-                    status: None,
-                    capabilities: None,
-                    error: Some(msg.clone()),
-                })
-                .collect()
+            let probes = zone_ipc::doctor::unavailable_zone_probes(msg);
+            errors.extend(probes.errors);
+            probes.zones
         }
     };
 
@@ -443,7 +243,7 @@ mod tests {
     use tempfile::TempDir;
     use zone_ipc::{
         OperatorZoneEndpointKeyV1, ZoneCapabilitiesV1, ZoneCapabilityReportV1, ZoneEndpoint,
-        ZoneIpcServer, ZoneIpcToken,
+        ZoneId, ZoneIpcServer, ZoneIpcToken, ZoneRequest, ZoneResponse,
     };
 
     fn unused_loopback_endpoint() -> String {
@@ -818,5 +618,57 @@ mod tests {
         gw_h.abort();
         co_h.abort();
         ag_h.abort();
+    }
+
+    /// WP-6.4 acceptance: the CLI JSON for a missing key bundle is unchanged
+    /// by moving the probe into `zone-ipc`. This pins every field and its order
+    /// of appearance in the serialized report.
+    #[tokio::test]
+    async fn validator_doctor_missing_bundle_json_is_stable() {
+        let dir = TempDir::new().unwrap();
+        let bundle_path = dir.path().join("missing-operator-ipc-keys.json");
+        let cfg_path = write_sample_ai_config(dir.path());
+
+        let report = collect_validator_doctor_report(&bundle_path, Some(&cfg_path)).await;
+        let value: serde_json::Value = serde_json::to_value(&report).unwrap();
+        let obj = value.as_object().unwrap();
+        let mut top_keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        top_keys.sort_unstable();
+        assert_eq!(
+            top_keys,
+            vec![
+                "ai_config",
+                "errors",
+                "ok",
+                "operator_key_file",
+                "schema_version",
+                "warnings",
+                "zones"
+            ]
+        );
+        assert_eq!(obj["schema_version"], 1);
+        assert_eq!(obj["ok"], false);
+        assert_eq!(
+            obj["operator_key_file"],
+            bundle_path.display().to_string().as_str()
+        );
+
+        let expected = ["gateway", "consensus", "sandbox", "agent_runner"];
+        let zones = obj["zones"].as_array().unwrap();
+        assert_eq!(zones.len(), expected.len());
+        let expected_error = format!("load operator IPC key bundle '{}'", bundle_path.display());
+        for (zone, name) in zones.iter().zip(expected) {
+            assert_eq!(zone["zone"], name);
+            assert_eq!(zone["endpoint"], "");
+            assert_eq!(zone["reachable"], false);
+            assert_eq!(zone["healthy"], false);
+            assert_eq!(zone["status"], serde_json::Value::Null);
+            assert_eq!(zone["capabilities"], serde_json::Value::Null);
+            let error = zone["error"].as_str().unwrap();
+            assert!(error.starts_with(&expected_error), "{error}");
+        }
+        let errors = obj["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].as_str().unwrap().starts_with(&expected_error));
     }
 }
