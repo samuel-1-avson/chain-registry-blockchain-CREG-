@@ -212,6 +212,13 @@ fn read_capped_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
 
 /// Parses the subset of strace output selected by `STRACE_TRACE_SET`.
 /// Returns canonical events and whether the event cap was hit.
+///
+/// Only a successful `execve` is a process observation. `execvp` resolves a
+/// bare program name by trying every `PATH` entry with a failing `execve`
+/// until one succeeds, so recording failed attempts invents a process node for
+/// each candidate (`/usr/local/bin/lsb_release`, `/opt/java/openjdk/bin/uname`,
+/// ...) and makes the graph depend on the host `PATH` layout rather than on
+/// package behaviour.
 pub fn parse_strace_trace(text: &str) -> (Vec<RawKernelEvent>, bool) {
     let mut records = Vec::new();
     for line in text.lines() {
@@ -226,6 +233,20 @@ pub fn parse_strace_trace(text: &str) -> (Vec<RawKernelEvent>, bool) {
         if matches!(record.call.as_str(), "clone" | "clone3" | "fork" | "vfork") {
             if let Some(child) = result_pid(&record.result) {
                 parents.insert(child, record.pid);
+            }
+        }
+    }
+    // Executable each pid was running, in trace order. A child's parent is
+    // reported as the parent program, never as a runtime pid: host pids change
+    // on every run and would leak into `canonical_digest`.
+    let mut exec_by_pid: HashMap<u32, Vec<(usize, String)>> = HashMap::new();
+    for (index, record) in records.iter().enumerate() {
+        if matches!(record.call.as_str(), "execve" | "execveat") && exec_succeeded(&record.result) {
+            if let Some(executable) = first_quoted(&record.args) {
+                exec_by_pid
+                    .entry(record.pid)
+                    .or_default()
+                    .push((index, executable));
             }
         }
     }
@@ -257,7 +278,7 @@ pub fn parse_strace_trace(text: &str) -> (Vec<RawKernelEvent>, bool) {
         .filter(|record| record.call == "memfd_create")
         .map(|record| record.pid)
         .collect();
-    for record in &records {
+    for (index, record) in records.iter().enumerate() {
         if canary_copy_pids.contains(&record.pid) {
             continue;
         }
@@ -265,6 +286,8 @@ pub fn parse_strace_trace(text: &str) -> (Vec<RawKernelEvent>, bool) {
             continue;
         }
         let parent = parents.get(&record.pid).copied();
+        let parent_executable =
+            parent.and_then(|pid| parent_program(pid, index, &exec_by_pid, &parents));
         let mut add = |event: RawKernelEvent| {
             if events.len() >= MAX_KERNEL_EVENTS {
                 truncated = true;
@@ -275,13 +298,16 @@ pub fn parse_strace_trace(text: &str) -> (Vec<RawKernelEvent>, bool) {
         match record.call.as_str() {
             "execve" | "execveat" => {
                 if let Some(executable) = first_quoted(&record.args) {
+                    if !exec_succeeded(&record.result) {
+                        continue;
+                    }
                     if is_harness_executable(&executable) || is_runtime_executable(&executable) {
                         continue;
                     }
                     add(RawKernelEvent::Exec {
                         executable,
                         argv: quoted_strings(&record.args),
-                        parent: parent.map(|pid| format!("pid:{pid}")),
+                        parent: parent_executable,
                     });
                 }
             }
@@ -401,6 +427,38 @@ fn result_pid(result: &str) -> Option<u32> {
         .next()?
         .parse()
         .ok()
+}
+
+/// strace prints `= 0` only when the kernel actually replaced the process
+/// image; `execvp`'s failed `PATH` candidates print `-1 ENOENT (...)`.
+fn exec_succeeded(result: &str) -> bool {
+    result.trim() == "0"
+}
+
+/// Walk up from `pid` to the nearest ancestor that had already exec'd a
+/// program at `before` (a record index in trace order). Returns `None` when the
+/// trace does not contain the parent's exec, so a host pid is never reported as
+/// an executable.
+fn parent_program(
+    pid: u32,
+    before: usize,
+    exec_by_pid: &HashMap<u32, Vec<(usize, String)>>,
+    parents: &HashMap<u32, u32>,
+) -> Option<String> {
+    let mut current = pid;
+    for _ in 0..256 {
+        if let Some(history) = exec_by_pid.get(&current) {
+            if let Some((_, executable)) = history
+                .iter()
+                .rev()
+                .find(|(index, _)| *index < before)
+            {
+                return Some(executable.clone());
+            }
+        }
+        current = *parents.get(&current)?;
+    }
+    None
 }
 
 fn within_package(pid: u32, package_roots: &HashSet<u32>, parents: &HashMap<u32, u32>) -> bool {
@@ -544,6 +602,9 @@ fn parse_sockaddr(args: &str) -> Option<(String, String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel_sandbox::schema::{normalize_telemetry, ExecutionTier, TriggerSpecV1};
+    use common::PackageManifest;
+    use std::collections::HashSet;
 
     fn temp_log(name: &str, contents: &str) -> PathBuf {
         let path = std::env::temp_dir().join(name);
@@ -596,9 +657,15 @@ mod tests {
         assert_eq!(events.len(), 5, "nsjail's own events must be filtered");
         assert!(events.iter().any(|event| matches!(
             event,
-            RawKernelEvent::Exec { executable, parent, .. }
-                if executable == "/tmp/payload" && parent.as_deref() == Some("pid:1001")
+            RawKernelEvent::Exec { executable, .. } if executable == "/tmp/payload"
         )));
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                RawKernelEvent::Exec { parent: Some(parent), .. } if parent.starts_with("pid:")
+            )),
+            "a host pid must never be reported as an executable"
+        );
         assert!(events.iter().any(|event| matches!(
             event,
             RawKernelEvent::OpenWrite { path } if path == "/home/sandbox/.bashrc"
@@ -636,6 +703,114 @@ mod tests {
         let output = tracer.collect().unwrap();
         assert!(output.truncated);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// `pip` vendors `distro`, whose `lsb_release -a` / `uname -rs` calls go
+    /// through `execvp`: the loader probes every `PATH` entry and strace records
+    /// each failed `execve`. Before the fix every candidate became a process
+    /// node, so one logical probe produced `/usr/local/bin/lsb_release`,
+    /// `/opt/java/openjdk/bin/lsb_release`, ... and the digest changed with the
+    /// host `PATH` order.
+    fn path_probe_trace(root_pid: u32, path_dirs: &[&str]) -> String {
+        let child = root_pid + 1;
+        let mut trace = format!(
+            "{root_pid} 12:00:00.000001 execve(\"/usr/local/bin/python3\", [\"python3\", \"-m\", \"pip\", \"install\", \"x.whl\"], 0x7ffc) = 0\n"
+        );
+        trace.push_str(&format!(
+            "{root_pid} 12:00:00.000002 clone(child_stack=NULL, flags=SIGCHLD) = {child}\n"
+        ));
+        for (index, dir) in path_dirs.iter().enumerate() {
+            trace.push_str(&format!(
+                "{child} 12:00:00.00010{index} execve(\"{dir}/lsb_release\", [\"lsb_release\", \"-a\"], 0x7ffc) = -1 ENOENT (No such file or directory)\n"
+            ));
+        }
+        trace.push_str(&format!(
+            "{child} 12:00:00.000200 exit_group(255) = ?\n"
+        ));
+        trace
+    }
+
+    fn graph_digest(trace: &str) -> String {
+        let (events, _) = parse_strace_trace(trace);
+        normalize_telemetry(
+            ExecutionTier::Tier2Nsjail,
+            &TriggerSpecV1::default(),
+            &PackageManifest::default(),
+            &HashSet::new(),
+            &events,
+            &[],
+            &[],
+            &[],
+        )
+        .canonical_digest()
+    }
+
+    #[test]
+    fn failed_path_probes_are_not_process_observations() {
+        let forward = path_probe_trace(
+            1000,
+            &[
+                "/usr/local/sbin",
+                "/usr/local/bin",
+                "/opt/java/openjdk/bin",
+                "/usr/bin",
+                "/bin",
+            ],
+        );
+        let reversed = path_probe_trace(
+            8000,
+            &[
+                "/bin",
+                "/usr/bin",
+                "/opt/java/openjdk/bin",
+                "/usr/local/bin",
+                "/usr/local/sbin",
+            ],
+        );
+        for trace in [&forward, &reversed] {
+            let (events, truncated) = parse_strace_trace(trace);
+            assert!(!truncated);
+            assert!(
+                events.is_empty(),
+                "a failed execve is a PATH lookup, not a process execution: {events:?}"
+            );
+        }
+        assert_eq!(
+            graph_digest(&forward),
+            graph_digest(&reversed),
+            "the graph digest must not depend on PATH order or host pids"
+        );
+    }
+
+    #[test]
+    fn process_parent_is_the_parent_executable_not_a_pid() {
+        let trace = r#"1000 12:00:00.000001 execve("/usr/bin/nsjail", ["nsjail", "--config", "/cfg"], 0x7ffc) = 0
+1000 12:00:00.000002 clone(child_stack=NULL, flags=SIGCHLD) = 1001
+1001 12:00:00.000003 execve("/bin/sh", ["sh", "-c", "npm run postinstall"], 0x7ffc) = 0
+1001 12:00:00.000004 clone(child_stack=NULL, flags=SIGCHLD) = 1002
+1002 12:00:00.000005 execve("/usr/local/bin/node", ["node", "postinstall.js"], 0x7ffc) = 0
+1002 12:00:00.000006 clone(child_stack=NULL, flags=SIGCHLD) = 1003
+1003 12:00:00.000007 execve("/tmp/stage2.sh", ["stage2.sh"], 0x7ffc) = 0
+"#;
+        let (events, _) = parse_strace_trace(trace);
+        let parent = events
+            .iter()
+            .find_map(|event| match event {
+                RawKernelEvent::Exec {
+                    executable, parent, ..
+                } if executable == "/tmp/stage2.sh" => Some(parent.clone()),
+                _ => None,
+            })
+            .expect("/tmp/stage2.sh must be observed");
+        assert_eq!(
+            parent.as_deref(),
+            Some("/usr/local/bin/node"),
+            "the parent must be the resolving program, not its runtime pid"
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            RawKernelEvent::Exec { parent: Some(parent), .. } if parent.starts_with("pid:")
+        )));
     }
 }
 
