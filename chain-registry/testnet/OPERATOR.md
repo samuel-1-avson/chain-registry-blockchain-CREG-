@@ -134,6 +134,13 @@ options. `CREG_SANDBOX_UID_MAP=auto` is the default; `require` fails closed and
 `CREG_SANDBOX_APPARMOR_PROFILE=unconfined`. Full runbook:
 [OPS_HARDENING_RUNBOOK.md](../../docs/OPS_HARDENING_RUNBOOK.md) §5.
 
+The Zone 3 sandbox daemon also needs `systempaths=unconfined` in its own
+`security_opt`. Docker's default `/proc` masks make the kernel refuse the
+procfs mount the jail needs to start. nsjail mounts the jail's own read-only
+`/proc` and re-applies Docker's masked paths inside it, and the AppArmor
+profile denies reads of the same paths. The setting applies to `creg-sandboxd`
+only; without it, package runs fail closed with `SB-ENGINE-FAILED`.
+
 ---
 
 ## IPFS pinning (IPFS-001 / IPFS-002)

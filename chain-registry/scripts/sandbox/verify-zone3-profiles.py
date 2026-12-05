@@ -23,6 +23,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parents[2]
 
 SECCOMP = BASE / "config" / "sandbox" / "zone3-docker-seccomp.json"
+NSJAIL_CFG = BASE / "config" / "sandbox" / "nsjail-seccomp.cfg"
 APPARMOR = BASE / "config" / "sandbox" / "zone3-apparmor.profile"
 COMPOSE_V2 = BASE / "docker-compose.validator-v2.yml"
 COMPOSE_V1 = BASE / "docker-compose.validator.yml"
@@ -62,6 +63,24 @@ FORBIDDEN_UNCONDITIONAL = {
 X86_ARCHES = {"amd64", "x86_64", "x86", "x32"}
 
 AA_REQUIRED_RULES = ("userns,", "mount,", "pivot_root,", "umount,", "capability,", "file,", "network,")
+
+# Docker's default MaskedPaths under /proc (moby daemon/oci_linux.go). The
+# jail re-applies the same list because creg-sandboxd runs with
+# systempaths=unconfined, so the container-level masks are gone.
+DOCKER_MASKED_PROC = (
+    "acpi",
+    "asound",
+    "interrupts",
+    "kcore",
+    "keys",
+    "latency_stats",
+    "sched_debug",
+    "scsi",
+    "timer_list",
+    "timer_stats",
+)
+DOCKER_MASKED_PROC_DIRS = {"acpi", "asound", "scsi"}
+SYSTEMPATHS = "systempaths=unconfined"
 
 
 def read(path: Path) -> str:
@@ -152,6 +171,135 @@ def check_seccomp() -> list[str]:
     return seccomp_errors(profile)
 
 
+def _strip_cfg_comments(text: str) -> str:
+    """Drop protobuf-text comments; no string value in this cfg has a '#'."""
+    return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+
+
+def _cfg_value(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1]
+    return value
+
+
+CFG_FIELD = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*?)\s*$", re.MULTILINE)
+CFG_MOUNT = re.compile(r"mount\s*\{([^}]*)\}", re.DOTALL)
+
+
+def parse_nsjail_mounts(text: str) -> list[dict[str, str]]:
+    """Config `mount { ... }` blocks, in file order, as raw field maps."""
+    return [
+        {key: value for key, value in CFG_FIELD.findall(body)}
+        for body in CFG_MOUNT.findall(_strip_cfg_comments(text))
+    ]
+
+
+def nsjail_proc_errors(text: str) -> list[str]:
+    """The jail must mount its own /proc explicitly and re-apply Docker's masks.
+
+    nsjail 3.4 appends its built-in procfs mount after every config and
+    command-line mount, so `mount_proc: true` would hide any mask written
+    here. With `mount_proc: false` the explicit /proc entry is the jail's only
+    procfs, and the masks that follow it survive.
+    """
+    errors: list[str] = []
+    stripped = _strip_cfg_comments(text)
+    mount_proc = re.findall(r"^\s*mount_proc\s*:\s*(\w+)", stripped, re.MULTILINE)
+    if mount_proc != ["false"]:
+        errors.append(
+            "nsjail cfg must set exactly one `mount_proc: false` "
+            "(nsjail appends its own procfs mount after all other mounts)"
+        )
+    mounts = parse_nsjail_mounts(stripped)
+    proc_index: int | None = None
+    for index, mount in enumerate(mounts):
+        if (
+            _cfg_value(mount.get("dst")) == "/proc"
+            and _cfg_value(mount.get("fstype")) == "proc"
+        ):
+            if proc_index is not None:
+                errors.append("nsjail cfg must mount /proc exactly once")
+            proc_index = index
+    if proc_index is None:
+        errors.append('nsjail cfg must mount /proc explicitly (dst "/proc", fstype "proc")')
+    else:
+        proc = mounts[proc_index]
+        if proc.get("rw") == "true":
+            errors.append("nsjail cfg must mount /proc read-only")
+        if proc.get("mandatory") == "false":
+            errors.append(
+                "nsjail cfg /proc mount must be mandatory so a host that cannot "
+                "mount it fails closed"
+            )
+
+    for name in DOCKER_MASKED_PROC:
+        dst = f"/proc/{name}"
+        found = [
+            (index, mount)
+            for index, mount in enumerate(mounts)
+            if _cfg_value(mount.get("dst")) == dst
+        ]
+        if not found:
+            errors.append(f"nsjail cfg must mask Docker's {dst} inside the jail")
+            continue
+        index, mount = found[0]
+        if proc_index is not None and index < proc_index:
+            errors.append(f"nsjail cfg {dst} mask must come after the /proc mount")
+        if mount.get("rw") == "true":
+            errors.append(f"nsjail cfg {dst} mask must be read-only")
+        if name in DOCKER_MASKED_PROC_DIRS:
+            if _cfg_value(mount.get("fstype")) != "tmpfs":
+                errors.append(f"nsjail cfg {dst} must be masked with a tmpfs")
+            if _cfg_value(mount.get("options")) == "size=0":
+                errors.append(f"nsjail cfg {dst} tmpfs must not use size=0 (that means unlimited)")
+        elif mount.get("is_bind") != "true" or _cfg_value(mount.get("src")) != "/dev/null":
+            errors.append(f"nsjail cfg {dst} must be a /dev/null bind")
+        if name == "interrupts" and mount.get("mandatory") == "false":
+            errors.append(
+                "nsjail cfg /proc/interrupts mask must be mandatory "
+                "(the file exists on every kernel)"
+            )
+    return errors
+
+
+def check_nsjail_proc() -> list[str]:
+    try:
+        text = read(NSJAIL_CFG)
+    except OSError as exc:
+        return [f"{NSJAIL_CFG.name}: {exc}"]
+    return nsjail_proc_errors(text)
+
+
+PROC_DENY_RULE = re.compile(
+    r"^\s*deny\s+@\{PROC\}/(?P<path>\S+)\s+(?P<perms>[a-z]+)\s*,",
+    re.MULTILINE,
+)
+
+
+def apparmor_proc_mask_errors(text: str) -> list[str]:
+    """Docker's masked /proc paths must also be denied at the LSM layer."""
+    errors: list[str] = []
+    rules = [
+        (match.group("path"), match.group("perms"))
+        for match in PROC_DENY_RULE.finditer(text)
+    ]
+    for name in DOCKER_MASKED_PROC:
+        if name == "kcore":
+            # Covered by the pre-existing `deny @{PROC}/kcore rwklx,` rule.
+            continue
+        covered = any(
+            "r" in perms
+            and re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", path)
+            for path, perms in rules
+        )
+        if not covered:
+            errors.append(f"AppArmor profile must deny reads of Docker's masked /proc/{name}")
+    return errors
+
+
 def check_apparmor() -> list[str]:
     errors: list[str] = []
     try:
@@ -169,6 +317,7 @@ def check_apparmor() -> list[str]:
         errors.append("AppArmor profile must not deny mount (nsjail mounts its jail rootfs)")
     if text.count("{") != text.count("}"):
         errors.append("AppArmor profile has unbalanced braces")
+    errors.extend(apparmor_proc_mask_errors(text))
     return errors
 
 
@@ -178,6 +327,48 @@ def _load_compose():
     except ImportError:
         return None
     return yaml.safe_load(read(COMPOSE_V2))
+
+
+SYSTEMPATHS_ITEM = re.compile(r"^\s*-\s*systempaths=unconfined\s*$", re.MULTILINE)
+
+
+def systempaths_yaml_errors(services: dict) -> list[str]:
+    """Only creg-sandboxd may relax Docker's masked paths."""
+    errors: list[str] = []
+    sandbox = services.get("creg-sandboxd")
+    if not isinstance(sandbox, dict):
+        return ["compose has no creg-sandboxd service"]
+    if SYSTEMPATHS not in " ".join(sandbox.get("security_opt") or []):
+        errors.append(
+            "sandboxd must set systempaths=unconfined so nsjail can mount the jail's /proc"
+        )
+    for name, service in services.items():
+        if name == "creg-sandboxd" or not isinstance(service, dict):
+            continue
+        if SYSTEMPATHS in " ".join(service.get("security_opt") or []):
+            errors.append(f"only creg-sandboxd may set {SYSTEMPATHS} (found on {name})")
+    return errors
+
+
+def systempaths_fallback_errors(text: str) -> list[str]:
+    """Dependency-free equivalent of systempaths_yaml_errors (no PyYAML)."""
+    errors: list[str] = []
+    block_match = re.search(
+        r"^  creg-sandboxd:\n(?P<body>(?:    .*\n|\n)+)", text, re.MULTILINE
+    )
+    if not block_match:
+        return ["cannot locate creg-sandboxd service"]
+    body = block_match.group("body")
+    if not SYSTEMPATHS_ITEM.search(body):
+        errors.append(
+            "sandboxd must set systempaths=unconfined so nsjail can mount the jail's /proc"
+        )
+    # A comment that mentions the option is not a list item and does not
+    # count; only a real `- systempaths=unconfined` entry matches.
+    outside = text.replace(body, "", 1)
+    if SYSTEMPATHS_ITEM.search(outside):
+        errors.append(f"only creg-sandboxd may set {SYSTEMPATHS}")
+    return errors
 
 
 def check_compose_v2() -> list[str]:
@@ -224,6 +415,7 @@ def check_compose_v2() -> list[str]:
                 errors.append(message)
         if "CREG_SANDBOX_UID_MAP" not in body or "auto" not in body:
             errors.append("sandboxd must default CREG_SANDBOX_UID_MAP to auto")
+        errors.extend(systempaths_fallback_errors(text))
         return errors
 
     services = data.get("services", {})
@@ -255,6 +447,7 @@ def check_compose_v2() -> list[str]:
     groups = [str(value) for value in (consensus.get("group_add") or [])]
     if "200000" not in groups:
         errors.append("consensusd must join the sandbox inbox group 200000")
+    errors.extend(systempaths_yaml_errors(services))
     return errors
 
 
@@ -423,6 +616,7 @@ def check_launch_scripts() -> list[str]:
 
 CHECKS = (
     ("zone3 seccomp profile", check_seccomp),
+    ("nsjail /proc mounts", check_nsjail_proc),
     ("zone3 AppArmor profile", check_apparmor),
     ("validator-v2 compose", check_compose_v2),
     ("validator-v1 compose", check_v1_compose),
