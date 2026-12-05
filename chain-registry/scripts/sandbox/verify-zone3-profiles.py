@@ -795,11 +795,9 @@ def _parse_allowed_inbound_callers(text: str):
     return matrix or None
 
 
-def check_zone_ipc() -> list[str]:
-    """Static guard for the v2 zone-IPC group, socket and peer-UID wiring."""
+def zone_ipc_dockerfile_errors(dockerfile: str) -> list[str]:
+    """The image must create the shared group and the 3770 IPC directory."""
     errors: list[str] = []
-
-    dockerfile = read(DOCKERFILE)
     for needle, message in {
         "groupadd -g 10010 creg-ipc": "Dockerfile must create the shared creg-ipc group (GID 10010)",
         "install -d -m 3770 -o 0 -g 10010 /run/creg-ipc": (
@@ -815,15 +813,16 @@ def check_zone_ipc() -> list[str]:
                 "Dockerfile must not create /run/creg-ipc with mkdir -p "
                 "(it would be root:root 0755 in the volume)"
             )
+    return errors
 
-    text = read(COMPOSE_V2)
-    data = _load_compose()
-    views = (
-        _compose_views_from_yaml(data)
-        if data is not None
-        else _compose_views_from_text(text)
-    )
 
+def zone_ipc_compose_errors(views: dict[str, dict]) -> list[str]:
+    """Each zone must join group 10010 and carry the exact peer-UID wiring.
+
+    `views` is the normalised per-service view produced by either compose
+    parser, so this runs unchanged on the PyYAML path and the fallback path.
+    """
+    errors: list[str] = []
     for name, expected in ZONE_IPC_EXPECTED.items():
         view = views.get(name)
         if view is None:
@@ -857,19 +856,37 @@ def check_zone_ipc() -> list[str]:
                 )
             if raw and "operator=" in str(raw).replace(" ", ""):
                 errors.append(f"{name} {key} must not admit the operator zone")
+    return errors
 
-    parsed_matrix = _parse_allowed_inbound_callers(read(ZONE_IPC_LIB))
+
+def zone_ipc_link_matrix_errors(parsed_matrix) -> list[str]:
+    """The script's link matrix must equal `allowed_inbound_callers` in lib.rs."""
     if parsed_matrix is None:
-        errors.append(
-            "cannot parse allowed_inbound_callers from crates/zone-ipc/src/lib.rs"
-        )
-    elif parsed_matrix != ZONE_IPC_LINK_MATRIX:
-        errors.append(
+        return ["cannot parse allowed_inbound_callers from crates/zone-ipc/src/lib.rs"]
+    if parsed_matrix != ZONE_IPC_LINK_MATRIX:
+        return [
             "zone3 profiles link matrix has drifted from zone-ipc "
             f"allowed_inbound_callers: script {ZONE_IPC_LINK_MATRIX}, "
             f"lib.rs {parsed_matrix}"
-        )
+        ]
+    return []
 
+
+def check_zone_ipc() -> list[str]:
+    """Static guard for the v2 zone-IPC group, socket and peer-UID wiring."""
+    errors = zone_ipc_dockerfile_errors(read(DOCKERFILE))
+
+    text = read(COMPOSE_V2)
+    data = _load_compose()
+    views = (
+        _compose_views_from_yaml(data)
+        if data is not None
+        else _compose_views_from_text(text)
+    )
+    errors.extend(zone_ipc_compose_errors(views))
+    errors.extend(
+        zone_ipc_link_matrix_errors(_parse_allowed_inbound_callers(read(ZONE_IPC_LIB)))
+    )
     return errors
 
 
