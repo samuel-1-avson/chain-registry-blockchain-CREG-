@@ -1,0 +1,6 @@
+Error: bind consensus Unix IPC listener at /run/creg-ipc/consensus.sock
+
+Caused by:
+    Permission denied (os error 13)
+state: exited exit=1 restarts=0
+sandboxd state: exited exit=1

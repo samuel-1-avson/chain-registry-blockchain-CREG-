@@ -68,7 +68,10 @@ RUN apk add --no-cache ca-certificates && \
 
 # P2-02: sdist builds run with --no-build-isolation, so the pinned PEP 517
 # backend must exist in the rootfs (the Python 3.12 base no longer ships it).
-RUN /usr/local/bin/python3 -m pip install --no-cache-dir --disable-pip-version-check \
+# --no-compile: pip's .pyc files embed the install-time source mtime, so every
+# clean build produced a different pip tree digest. The rootfs is read-only at
+# run time, where Python skips writing bytecode caches.
+RUN /usr/local/bin/python3 -m pip install --no-cache-dir --no-compile --disable-pip-version-check \
     setuptools==75.8.0 wheel==0.45.1 && \
     rm -rf /root/.cache/pip
 
@@ -117,74 +120,16 @@ COPY --from=rootfs-maven    / /rootfs-out/maven/
 # these chmods.
 RUN chmod -R a-w /rootfs-out/npm /rootfs-out/pip /rootfs-out/cargo /rootfs-out/rubygems /rootfs-out/maven && \
     chmod -R a+rX /rootfs-out/npm /rootfs-out/pip /rootfs-out/cargo /rootfs-out/rubygems /rootfs-out/maven
-RUN ROOTFS_DIR=/rootfs-out python3 - <<'PY'
-import hashlib, json, os, stat
-
-root = os.environ["ROOTFS_DIR"]
-ecosystems = ["npm", "pip", "cargo", "rubygems", "maven"]
-manifest = {"schema_version": 2, "ecosystems": {}}
-
-for eco in ecosystems:
-    eco_dir = os.path.join(root, eco)
-    entries = []
-    for cur, dirs, files in os.walk(eco_dir, followlinks=False):
-        rel_cur = os.path.relpath(cur, eco_dir).replace("\\", "/")
-        for d in dirs:
-            p = os.path.join(cur, d)
-            rel = d if rel_cur == "." else f"{rel_cur}/{d}"
-            entries.append((rel, p))
-        for f in files:
-            p = os.path.join(cur, f)
-            rel = f if rel_cur == "." else f"{rel_cur}/{f}"
-            entries.append((rel, p))
-    entries.sort(key=lambda x: x[0])
-    h = hashlib.sha256()
-    h.update(b"CREG-ROOTFS-TREE-V2\n")
-    reg_count = 0
-    for rel, p in entries:
-        st = os.lstat(p)
-        mode = stat.S_IMODE(st.st_mode)
-        if stat.S_ISLNK(st.st_mode):
-            target = os.readlink(p).replace("\\", "/")
-            h.update(f"l {mode:04o} {rel} {target}\n".encode("utf-8"))
-        elif stat.S_ISDIR(st.st_mode):
-            h.update(f"d {mode:04o} {rel}\n".encode("utf-8"))
-        elif stat.S_ISREG(st.st_mode):
-            reg_count += 1
-            fh = hashlib.sha256()
-            size = 0
-            with open(p, "rb") as fp:
-                while True:
-                    chunk = fp.read(65536)
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    fh.update(chunk)
-            h.update(f"f {mode:04o} {rel} {size} {fh.hexdigest()}\n".encode("utf-8"))
-        elif stat.S_ISFIFO(st.st_mode):
-            h.update(f"p {mode:04o} {rel}\n".encode("utf-8"))
-        elif stat.S_ISSOCK(st.st_mode):
-            h.update(f"s {mode:04o} {rel}\n".encode("utf-8"))
-        elif stat.S_ISCHR(st.st_mode):
-            h.update(f"c {mode:04o} {rel} {st.st_rdev}\n".encode("utf-8"))
-        elif stat.S_ISBLK(st.st_mode):
-            h.update(f"b {mode:04o} {rel} {st.st_rdev}\n".encode("utf-8"))
-    manifest["ecosystems"][eco] = {
-        "sha256": h.hexdigest(),
-        "file_count": reg_count,
-        "base_image": f"creg-rootfs-{eco}:pinned",
-    }
-
-manifest_path = os.path.join(root, "rootfs-digests.json")
-with open(manifest_path, "w", encoding="utf-8") as out:
-    json.dump(manifest, out, indent=2, sort_keys=True)
-    out.write("\n")
-os.chmod(manifest_path, 0o444)
-PY
-
-# Fail the stage if the digest manifest was not produced; this prevents an
-# incomplete cached rootfs-bundle layer from being reused by final targets.
-RUN test -s /rootfs-out/rootfs-digests.json
+# The generator is a committed script, not a RUN heredoc: the legacy
+# (non-BuildKit) builder drops heredoc bodies without an error, so
+# `python3 - <<'PY'` ran an empty program, exited 0 and wrote no manifest.
+# Keep every RUN in this file heredoc-free (verify-zone3-profiles.py checks).
+COPY config/sandbox/rootfs-digests.py /usr/local/lib/creg/rootfs-digests.py
+RUN python3 /usr/local/lib/creg/rootfs-digests.py write /rootfs-out
+# Build verification, as its own step so it reads the committed layer: fail
+# loudly unless the manifest exists, parses, pins every ecosystem and matches
+# a fresh hash of the tree.
+RUN python3 /usr/local/lib/creg/rootfs-digests.py verify /rootfs-out
 
 # ── Stage 4: Native Rust Workspace Builder (Ubuntu 24.04 + Rust 1.98.1) ──────
 FROM ubuntu:24.04@sha256:a853f94d226358a79c740cfc7bce0c289748f3fe3488d921d038ccd752c61b60 AS builder

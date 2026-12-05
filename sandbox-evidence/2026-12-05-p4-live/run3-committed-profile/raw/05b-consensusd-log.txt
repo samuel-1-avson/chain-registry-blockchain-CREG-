@@ -1,0 +1,3 @@
+2026-12-05T10:01:33.988071Z  INFO creg_consensusd: Zone 2 creg-consensusd online (INV-01 enforced) ipc=unix:///run/creg-ipc/consensus.sock node_id=validator-01
+state: running exit=0 restarts=0
+sandboxd state: running exit=0

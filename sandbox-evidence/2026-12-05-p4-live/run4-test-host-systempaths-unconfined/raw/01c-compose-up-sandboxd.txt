@@ -1,0 +1,12 @@
+time="2026-12-05T10:08:35Z" level=warning msg="The \"CREG_GATEWAY_ADMIN_TOKEN\" variable is not set. Defaulting to a blank string."
+time="2026-12-05T10:08:35Z" level=warning msg="The \"CREG_VALIDATOR_PQ_KEY\" variable is not set. Defaulting to a blank string."
+ Volume p4v_creg_zone_ipc  Creating
+ Volume p4v_creg_zone_ipc  Created
+ Volume p4v_creg_rootfs  Creating
+ Volume p4v_creg_rootfs  Created
+ Volume p4v_creg_sandbox_inbox  Creating
+ Volume p4v_creg_sandbox_inbox  Created
+ Container p4v-creg-sandboxd-1  Creating
+ Container p4v-creg-sandboxd-1  Created
+ Container p4v-creg-sandboxd-1  Starting
+ Container p4v-creg-sandboxd-1  Started

@@ -1,0 +1,30 @@
+{
+  "ecosystems": {
+    "cargo": {
+      "base_image": "creg-rootfs-cargo:pinned",
+      "file_count": 1578,
+      "sha256": "c4733638d112e6532f27122e9b9b335d194cd24f5ba8e3c823e8ebf3fcdc8ccd"
+    },
+    "maven": {
+      "base_image": "creg-rootfs-maven:pinned",
+      "file_count": 1726,
+      "sha256": "b4f0ecfe69bf211b6a484007d499ca0a3072e152771f82daa8cead7427aea310"
+    },
+    "npm": {
+      "base_image": "creg-rootfs-npm:pinned",
+      "file_count": 2673,
+      "sha256": "b744411c1c68b0d03cefb73d36958be160cd0bbb237fa20f54c7b0e4002d022a"
+    },
+    "pip": {
+      "base_image": "creg-rootfs-pip:pinned",
+      "file_count": 3768,
+      "sha256": "f97aa1d576a89c1427e4f56c6d29e897e62dc6fe8106cc023fc7c3eb3726c14d"
+    },
+    "rubygems": {
+      "base_image": "creg-rootfs-rubygems:pinned",
+      "file_count": 5032,
+      "sha256": "dcb356f58479487f175ab95c03c7a903c2c007279a742b421981610f621015d1"
+    }
+  },
+  "schema_version": 2
+}

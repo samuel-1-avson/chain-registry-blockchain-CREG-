@@ -1,0 +1,175 @@
+--- 2026-12-05T10:08:55Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:08:56Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:08:57Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:08:58Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:08:59Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:00Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:01Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:02Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:03Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:04Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:05Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:06Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:07Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:08Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:09Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:10Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:11Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:12Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:13Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:14Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:16Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:17Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:18Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:19Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:20Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:21Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:22Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:23Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:24Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:25Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:26Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:27Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:28Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:29Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:30Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:31Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:32Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:33Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:34Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:36Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:37Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:38Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:39Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:40Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:41Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:42Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:43Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:44Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:45Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:46Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:47Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:48Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:49Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:50Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:51Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:52Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:53Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+--- 2026-12-05T10:09:54Z
+PID                 USER                COMMAND             COMMAND
+456544              200000              creg-sandboxd       /app/creg-sandboxd
+sandboxd samples showing nsjail|npm|node lines: 0

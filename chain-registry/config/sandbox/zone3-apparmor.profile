@@ -50,6 +50,12 @@ profile creg-zone3-sandbox flags=(attach_disconnected,mediate_deleted) {
   deny @{PROC}/sysrq-trigger rwklx,
   deny @{PROC}/kcore rwklx,
 
+  # P4 4b: creg-sandboxd runs with systempaths=unconfined so nsjail can mount
+  # the jail's own procfs. Deny Docker's MaskedPaths at the LSM layer too;
+  # nsjail-seccomp.cfg also masks them inside the jail.
+  deny @{PROC}/{interrupts,keys,latency_stats,sched_debug,timer_list,timer_stats} rwklx,
+  deny @{PROC}/{acpi,asound,scsi}/** rwklx,
+
   deny /sys/[^f]*/** wklx,
   deny /sys/f[^s]*/** wklx,
   deny /sys/fs/[^c]*/** wklx,

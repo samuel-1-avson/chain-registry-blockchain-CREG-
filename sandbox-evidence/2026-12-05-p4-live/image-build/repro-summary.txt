@@ -1,0 +1,50 @@
+2026-12-05T06:06:17Z START host=test-box docker=29.1.3 buildx=0.30.1
+2026-12-05T06:06:17Z disk-before 14G free of 116G
+2026-12-05T06:06:32Z builder cache pruned; Images=49.35GB Containers=4.138GB Local Volumes=0B Build Cache=0B 
+2026-12-05T06:06:32Z BUILD main/buildkit begin
+2026-12-05T06:10:11Z BUILD main/buildkit exit=0
+    | #31 [rootfs-bundle 10/10] RUN test -s /rootfs-out/rootfs-digests.json
+    | #32 naming to docker.io/library/creg-rootfs-bundle:p4v-main-buildkit done
+    | -r--r--r-- 1 root root  941 Dec  5 06:07 rootfs-digests.json
+    | DIGEST-PRESENT
+    | 2d1dba7d865ecfa3b9ac119b028a634aacfeeb6f2f5f4960ea21f89e9514fa21  /rootfs-out/rootfs-digests.json
+2026-12-05T06:10:22Z CROSSVERIFY main/buildkit exit=0 ROOTFS-DIGESTS-VERIFIED /rootfs-out/rootfs-digests.json sha256=2d1dba7d865ecfa3b9ac119b028a634aacfeeb6f2f5f4960ea21f89e9514fa21 npm=b744411c1c68/2673 pip=021a3ef064ce/3768 cargo=c4733638d112/1578 ruby
+2026-12-05T06:10:25Z disk-after main/buildkit 41G free
+2026-12-05T06:10:25Z BUILD main/legacy begin
+2026-12-05T06:17:19Z BUILD main/legacy exit=1
+    | DEPRECATED: The legacy builder is deprecated and will be removed in a future release.
+    | Step 36/36 : RUN test -s /rootfs-out/rootfs-digests.json
+    | The command '/bin/sh -c test -s /rootfs-out/rootfs-digests.json' returned a non-zero code: 1
+2026-12-05T06:17:21Z disk-after main/legacy 35G free
+2026-12-05T06:17:21Z BUILD fix/buildkit begin
+2026-12-05T06:21:00Z BUILD fix/buildkit exit=0
+    | #32 7.027 ROOTFS-DIGESTS-WRITTEN /rootfs-out/rootfs-digests.json npm=b744411c1c68/2673 pip=41cf9c003542/3768 cargo=c4733638d112/1578 rubygems=dcb356f58479/5032 maven=b4f0ecfe69bf/1726
+    | #33 5.944 ROOTFS-DIGESTS-VERIFIED /rootfs-out/rootfs-digests.json sha256=393166bc836ac2a1c5688309fea8d10f34679ebb842f947b807521f9d8af6d35 npm=b744411c1c68/2673 pip=41cf9c003542/3768 cargo=c4733638d112/1578 rubygems=dcb356f58479/5032 maven=b4f0ecfe69bf/1726
+    | #34 naming to docker.io/library/creg-rootfs-bundle:p4v-fix-buildkit done
+    | -r--r--r-- 1 root root  941 Dec  5 06:18 rootfs-digests.json
+    | DIGEST-PRESENT
+    | 393166bc836ac2a1c5688309fea8d10f34679ebb842f947b807521f9d8af6d35  /rootfs-out/rootfs-digests.json
+2026-12-05T06:21:15Z CROSSVERIFY fix/buildkit exit=0 ROOTFS-DIGESTS-VERIFIED /rootfs-out/rootfs-digests.json sha256=393166bc836ac2a1c5688309fea8d10f34679ebb842f947b807521f9d8af6d35 npm=b744411c1c68/2673 pip=41cf9c003542/3768 cargo=c4733638d112/1578 ruby
+2026-12-05T06:21:17Z disk-after fix/buildkit 35G free
+2026-12-05T06:21:17Z BUILD fix/legacy begin
+2026-12-05T06:28:05Z BUILD fix/legacy exit=0
+    | DEPRECATED: The legacy builder is deprecated and will be removed in a future release.
+    | ROOTFS-DIGESTS-WRITTEN /rootfs-out/rootfs-digests.json npm=2cf3de34c038/2676 pip=a8d3ad8a78a5/3771 cargo=a18fe00eacf2/1581 rubygems=5c35ac755b01/5035 maven=6d05b04eeb0e/1729
+    | ROOTFS-DIGESTS-VERIFIED /rootfs-out/rootfs-digests.json sha256=2517b20e78763060d5463f7e6c811b6ffba396f9f78b077796c78c2a2b96225d npm=2cf3de34c038/2676 pip=a8d3ad8a78a5/3771 cargo=a18fe00eacf2/1581 rubygems=5c35ac755b01/5035 maven=6d05b04eeb0e/1729
+    | Successfully built c317b86354d2
+    | -r--r--r-- 1 root root  941 Dec  5 06:27 rootfs-digests.json
+    | DIGEST-PRESENT
+    | 2517b20e78763060d5463f7e6c811b6ffba396f9f78b077796c78c2a2b96225d  /rootfs-out/rootfs-digests.json
+2026-12-05T06:28:12Z CROSSVERIFY fix/legacy exit=0 ROOTFS-DIGESTS-VERIFIED /rootfs-out/rootfs-digests.json sha256=2517b20e78763060d5463f7e6c811b6ffba396f9f78b077796c78c2a2b96225d npm=2cf3de34c038/2676 pip=a8d3ad8a78a5/3771 cargo=a18fe00eacf2/1581 ruby
+2026-12-05T06:28:14Z disk-after fix/legacy 35G free
+2026-12-05T06:28:14Z COMPARE manifests
+2026-12-05T06:28:14Z   393166bc836ac2a1c5688309fea8d10f34679ebb842f947b807521f9d8af6d35 manifest-fix-buildkit.json
+2026-12-05T06:28:14Z   2517b20e78763060d5463f7e6c811b6ffba396f9f78b077796c78c2a2b96225d manifest-fix-legacy.json
+2026-12-05T06:28:14Z   2d1dba7d865ecfa3b9ac119b028a634aacfeeb6f2f5f4960ea21f89e9514fa21 manifest-main-buildkit.json
+2026-12-05T06:28:14Z MANIFEST main-buildkit != fix-buildkit
+21c21
+<       "sha256": "021a3ef064ceb95c6fa64c42d8ea6e6df2ec54298c33c921adea3fc089948baa"
+---
+>       "sha256": "41cf9c003542bd58141477dfdc500385132957c8ae2cb0308629607dde1b5070"
+2026-12-05T06:28:14Z MANIFEST fix-legacy != fix-buildkit
+2026-12-05T06:28:14Z END

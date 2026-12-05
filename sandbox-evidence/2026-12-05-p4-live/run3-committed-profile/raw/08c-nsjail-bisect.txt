@@ -1,0 +1,26 @@
+### variant=base extra=[] rc=255
+[W][2026-12-05T10:05:13+0000][1] mountRWIfPossible():135 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src: 'none' dstpath: '/tmp/nsjail.200000.root//proc' could not mount read-write, falling back to mounting read-only directly
+[W][2026-12-05T10:05:13+0000][1] mountPt():221 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src:'none' dstpath:'/tmp/nsjail.200000.root//proc' failed: Operation not permitted
+[W][2026-12-05T10:05:13+0000][1] mountPt():224 procfs can only be mounted if the original /proc doesn't have any other file-systems mounted on top of it (e.g. /dev/null on top of /proc/kcore): Operation not permitted
+[E][2026-12-05T10:05:13+0000][1] initCloneNs():411 Couldn't mount '/proc'
+[F][2026-12-05T10:05:13+0000][1] runChild():486 Launching child process failed
+[W][2026-12-05T10:05:13+0000][135] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-05T10:05:13+0000][135] standaloneMode():275 Couldn't launch the child process
+### variant=noproc extra=[--disable_proc] rc=0
+### variant=nocgroupns extra=[--disable_clone_newcgroup] rc=255
+[W][2026-12-05T10:05:13+0000][1] mountRWIfPossible():135 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src: 'none' dstpath: '/tmp/nsjail.200000.root//proc' could not mount read-write, falling back to mounting read-only directly
+[W][2026-12-05T10:05:13+0000][1] mountPt():221 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src:'none' dstpath:'/tmp/nsjail.200000.root//proc' failed: Operation not permitted
+[W][2026-12-05T10:05:13+0000][1] mountPt():224 procfs can only be mounted if the original /proc doesn't have any other file-systems mounted on top of it (e.g. /dev/null on top of /proc/kcore): Operation not permitted
+[E][2026-12-05T10:05:13+0000][1] initCloneNs():411 Couldn't mount '/proc'
+[F][2026-12-05T10:05:13+0000][1] runChild():486 Launching child process failed
+[W][2026-12-05T10:05:13+0000][147] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-05T10:05:13+0000][147] standaloneMode():275 Couldn't launch the child process
+### variant=nonet extra=[--disable_clone_newnet] rc=255
+[W][2026-12-05T10:05:13+0000][1] mountRWIfPossible():135 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src: 'none' dstpath: '/tmp/nsjail.200000.root//proc' could not mount read-write, falling back to mounting read-only directly
+[W][2026-12-05T10:05:13+0000][1] mountPt():221 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src:'none' dstpath:'/tmp/nsjail.200000.root//proc' failed: Operation not permitted
+[W][2026-12-05T10:05:13+0000][1] mountPt():224 procfs can only be mounted if the original /proc doesn't have any other file-systems mounted on top of it (e.g. /dev/null on top of /proc/kcore): Operation not permitted
+[E][2026-12-05T10:05:13+0000][1] initCloneNs():411 Couldn't mount '/proc'
+[F][2026-12-05T10:05:13+0000][1] runChild():486 Launching child process failed
+[W][2026-12-05T10:05:13+0000][153] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-05T10:05:13+0000][153] standaloneMode():275 Couldn't launch the child process
+### variant=noproc-nocgroupns extra=[--disable_proc --disable_clone_newcgroup] rc=0

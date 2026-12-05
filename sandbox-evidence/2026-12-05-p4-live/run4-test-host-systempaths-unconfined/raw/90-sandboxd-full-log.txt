@@ -1,0 +1,10 @@
+2026-12-05T10:08:49.890143Z  INFO validator::kernel_sandbox::nsjail: sandbox UID isolation active: sandboxd already runs as dedicated UID 200000; nsjail maps guest 99999 to it outside_uid=200000
+2026-12-05T10:08:49.890341Z  INFO creg_sandboxd: Zone 3 creg-sandboxd online (INV-01 enforced) ipc=unix:///run/creg-ipc/sandbox.sock
+2026-12-05T10:08:55.539468Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-corpus-m01-canary-net@0.1.0
+2026-12-05T10:10:13.090850Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-corpus-m01-canary-net@0.1.0
+2026-12-05T10:11:13.407020Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-corpus-m07-ci-only@0.1.0
+2026-12-05T10:11:13.786293Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-corpus-m07-ci-only@0.1.0
+2026-12-05T10:11:14.765221Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-corpus-m07-ci-only@0.1.0
+2026-12-05T10:11:15.145360Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-corpus-m07-ci-only@0.1.0
+2026-12-05T10:11:16.121445Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-corpus-m07-ci-only@0.1.0
+2026-12-05T10:11:16.489352Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-corpus-m07-ci-only@0.1.0
