@@ -298,5 +298,6 @@ Static checks cannot prove these; record evidence from each host type:
 - `backup-vm-disks.ps1` produces snapshots; a restore has been rehearsed once.
 - No "hot key from env" warnings in production service logs.
 - Cloud Armor policy attached (once quota granted).
-- Zone 3 host matrix passes on each host type; `verify-zone3-profiles.py` passes in CI.
+- Zone 3 host matrix passes on each host type; `python scripts/sandbox/verify-zone3-profiles.py`
+  and `python scripts/sandbox/test_verify_zone3_profiles.py` pass locally (no CI workflow runs them yet).
 - SEC-401 scheduled; IPFS pin check run against real packages.
