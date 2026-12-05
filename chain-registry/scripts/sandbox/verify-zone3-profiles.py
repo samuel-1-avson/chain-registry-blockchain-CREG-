@@ -302,13 +302,45 @@ DIGEST_WRITE = "RUN python3 /usr/local/lib/creg/rootfs-digests.py write /rootfs-
 DIGEST_VERIFY = "RUN python3 /usr/local/lib/creg/rootfs-digests.py verify /rootfs-out"
 
 
+def logical_instructions(dockerfile: str) -> list[tuple[int, str]]:
+    """(first line number, text) per instruction, joining `\\` continuations."""
+    out: list[tuple[int, str]] = []
+    start, parts = 0, []
+    for number, line in enumerate(dockerfile.splitlines(), start=1):
+        if not parts and (not line.strip() or line.lstrip().startswith("#")):
+            continue
+        if not parts:
+            start = number
+        stripped = line.rstrip()
+        if stripped.endswith("\\"):
+            parts.append(stripped[:-1])
+            continue
+        parts.append(stripped)
+        out.append((start, " ".join(part.strip() for part in parts)))
+        parts = []
+    if parts:
+        out.append((start, " ".join(part.strip() for part in parts)))
+    return out
+
+
 def rootfs_digest_build_errors(dockerfile: str) -> list[str]:
-    """The rootfs digest manifest must be produced and verified on any builder.
+    """The rootfs digest manifest must be produced and verified on any builder,
+    and must come out the same on every clean build.
 
     The legacy (non-BuildKit) builder drops RUN heredoc bodies silently and
     rejects wildcard COPY sources that match nothing, so neither may return.
+    A `pip install` that compiles bytecode writes .pyc files carrying the
+    install-time source mtime, so the pip tree digest, and every binary that
+    embeds the manifest, changed on each clean build.
     """
     errors: list[str] = []
+    for number, text in logical_instructions(dockerfile):
+        if re.match(r"^RUN\b", text) and re.search(r"\bpip3?\s+install\b|-m\s+pip\s+install\b", text):
+            if "--no-compile" not in text:
+                errors.append(
+                    f"Dockerfile line {number}: pip install without --no-compile "
+                    "(.pyc files embed install-time mtimes, so the rootfs digest is not reproducible)"
+                )
     for number, line in enumerate(dockerfile.splitlines(), start=1):
         if line.lstrip().startswith("#"):
             continue

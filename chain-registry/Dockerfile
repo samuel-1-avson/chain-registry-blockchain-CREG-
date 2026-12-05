@@ -68,7 +68,10 @@ RUN apk add --no-cache ca-certificates && \
 
 # P2-02: sdist builds run with --no-build-isolation, so the pinned PEP 517
 # backend must exist in the rootfs (the Python 3.12 base no longer ships it).
-RUN /usr/local/bin/python3 -m pip install --no-cache-dir --disable-pip-version-check \
+# --no-compile: pip's .pyc files embed the install-time source mtime, so every
+# clean build produced a different pip tree digest. The rootfs is read-only at
+# run time, where Python skips writing bytecode caches.
+RUN /usr/local/bin/python3 -m pip install --no-cache-dir --no-compile --disable-pip-version-check \
     setuptools==75.8.0 wheel==0.45.1 && \
     rm -rf /root/.cache/pip
 

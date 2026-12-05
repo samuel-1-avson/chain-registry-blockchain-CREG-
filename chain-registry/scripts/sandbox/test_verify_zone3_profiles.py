@@ -112,6 +112,29 @@ class Zone3ProfileTests(unittest.TestCase):
         errors = verify.rootfs_digest_build_errors(swapped)
         self.assertIn("rootfs-bundle must verify the digest manifest after writing it", errors)
 
+    def test_pip_install_must_not_compile_bytecode(self):
+        shipped = verify.read(verify.DOCKERFILE)
+        self.assertIn("--no-compile", shipped)
+        regressed = shipped.replace("--no-compile ", "")
+        self.assertNotEqual(shipped, regressed)
+        errors = verify.rootfs_digest_build_errors(regressed)
+        self.assertTrue(any("pip install without --no-compile" in error for error in errors), errors)
+
+    def test_pip_flag_on_a_continuation_line_is_accepted(self):
+        dockerfile = (
+            "FROM python:3.12-alpine AS rootfs-pip\n"
+            "# pip install in a comment is ignored\n"
+            "RUN python3 -m pip install \\\n"
+            "    --no-cache-dir --no-compile \\\n"
+            "    setuptools==75.8.0\n"
+            "RUN pip3 install wheel==0.45.1\n"
+        )
+        pip_errors = [e for e in verify.rootfs_digest_build_errors(dockerfile) if "pip install" in e]
+        self.assertEqual(pip_errors, [
+            "Dockerfile line 6: pip install without --no-compile "
+            "(.pyc files embed install-time mtimes, so the rootfs digest is not reproducible)"
+        ])
+
     def test_cap_gated_ptrace_allow_is_accepted(self):
         profile = self._base_profile()
         profile["syscalls"].append(
