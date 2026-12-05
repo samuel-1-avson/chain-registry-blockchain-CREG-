@@ -13,11 +13,18 @@
 //! - Per-link monotonic sliding replay window (128-entry bitmask, rejecting
 //!   `request_id == 0`, duplicates, and stale sequence numbers)
 //! - Unix domain socket `0600` inside `0700` dir + `SO_PEERCRED` UID allowlist
+//!   by default; `0660` chowned to the parent directory's group plus a
+//!   per-link peer-UID allowlist and sender-to-UID binding when
+//!   `CREG_ZONE_IPC_PEER_UIDS` is set
+//! - Client-side expected server UID (`CREG_ZONE_IPC_SERVER_UIDS`) checked
+//!   after `connect` and before any frame is written, refusing a squatted
+//!   socket path
 //! - Strict `ZoneId::Operator` privilege cap (`Health`, `Capabilities`, and
 //!   `AgentRunner`-only `ProbeProvider`) enforced inside `ZoneIpcServer`
 
 pub mod diagnostics;
 pub mod doctor;
+pub mod peer_uids;
 pub mod supervisor_control;
 
 use anyhow::{bail, Context, Result};
@@ -26,7 +33,7 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -47,6 +54,9 @@ pub use doctor::{
     probe_all_zones, probe_single_zone, probe_zone_with_timeout, unavailable_zone_probes,
     ValidatorZoneProbeV1, ZoneDoctorProbesV1, DEFAULT_DOCTOR_DEADLINE, DEFAULT_ZONE_PROBE_TIMEOUT,
     MAX_DOCTOR_CONCURRENCY, VALIDATOR_ZONES_ORDER,
+};
+pub use peer_uids::{
+    PeerUidPolicy, ServerUidPolicy, ZONE_IPC_PEER_UIDS_ENV, ZONE_IPC_SERVER_UIDS_ENV,
 };
 
 pub const ZONE_IPC_DOMAIN: &str = "creg-zone-ipc-v2";
@@ -887,6 +897,8 @@ pub struct ZoneIpcServer {
     listener: BoundListener,
     #[cfg(unix)]
     allowed_uids: Vec<u32>,
+    #[cfg(unix)]
+    peer_policy: Option<Arc<PeerUidPolicy>>,
 }
 
 #[cfg(unix)]
@@ -905,10 +917,32 @@ impl ZoneIpcServer {
         Self::bind_with_keyring(local_zone, endpoint, keyring).await
     }
 
+    /// Bind a zone IPC server without a peer-UID policy.
+    ///
+    /// Equivalent to [`Self::bind_with_keyring_and_peer_policy`] with
+    /// `policy = None`: Unix sockets stay `0600` and accept only the
+    /// process's own effective UID.
     pub async fn bind_with_keyring(
         local_zone: ZoneId,
         endpoint: ZoneEndpoint,
         keyring: ZoneKeyring,
+    ) -> Result<Self> {
+        Self::bind_with_keyring_and_peer_policy(local_zone, endpoint, keyring, None).await
+    }
+
+    /// Bind a zone IPC server with an optional per-link peer-UID policy.
+    ///
+    /// The policy must belong to `local_zone`; a policy on a TCP endpoint is a
+    /// startup error so nobody believes the allowlist is enforced. When the
+    /// policy admits a UID other than the server's effective UID, a Unix
+    /// socket is chowned to the parent directory's group, set to `0660`, and
+    /// re-checked fail-closed. Without such a policy the legacy `0600`
+    /// behaviour is kept.
+    pub async fn bind_with_keyring_and_peer_policy(
+        local_zone: ZoneId,
+        endpoint: ZoneEndpoint,
+        keyring: ZoneKeyring,
+        policy: Option<PeerUidPolicy>,
     ) -> Result<Self> {
         if keyring.local_zone() != local_zone {
             bail!(
@@ -916,6 +950,24 @@ impl ZoneIpcServer {
                 keyring.local_zone(),
                 local_zone
             );
+        }
+        if let Some(policy) = policy
+            .as_ref()
+            .filter(|policy| policy.local_zone() != local_zone)
+        {
+            bail!(
+                "peer-UID policy belongs to zone '{}', cannot bind server for '{}'",
+                policy.local_zone(),
+                local_zone
+            );
+        }
+        let endpoint_is_unix = match &endpoint {
+            ZoneEndpoint::Tcp(_) => false,
+            #[cfg(unix)]
+            ZoneEndpoint::Unix(_) => true,
+        };
+        if policy.is_some() && !endpoint_is_unix {
+            bail!("{ZONE_IPC_PEER_UIDS_ENV} requires a unix:// endpoint");
         }
         let listener = match endpoint {
             ZoneEndpoint::Tcp(addr) => {
@@ -926,14 +978,37 @@ impl ZoneIpcServer {
             }
             #[cfg(unix)]
             ZoneEndpoint::Unix(path) => {
-                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+                let admits_foreign = policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.admits_foreign_uid(current_euid()));
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf);
+                if let Some(parent) = &parent {
                     if !parent.exists() {
                         std::fs::DirBuilder::new()
                             .recursive(true)
                             .mode(0o700)
                             .create(parent)
                             .with_context(|| format!("create socket dir {}", parent.display()))?;
+                    }
+                    let meta = std::fs::metadata(parent)
+                        .with_context(|| format!("stat socket dir {}", parent.display()))?;
+                    let mode = meta.permissions().mode();
+                    if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+                        bail!(
+                            "Unix zone-ipc socket directory {} is world-writable without the sticky bit",
+                            parent.display()
+                        );
+                    }
+                    if admits_foreign && mode & 0o020 != 0 && mode & 0o1000 == 0 {
+                        tracing::warn!(
+                            zone = %local_zone,
+                            dir = %parent.display(),
+                            "zone-ipc socket directory is group-writable without the sticky bit; copy-up may have dropped it"
+                        );
                     }
                 }
                 if path.exists() {
@@ -946,10 +1021,52 @@ impl ZoneIpcServer {
                         path.display()
                     )
                 })?;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                let socket_gid = if admits_foreign {
+                    let gid = match &parent {
+                        Some(parent) => std::fs::metadata(parent)
+                            .with_context(|| format!("stat socket dir {}", parent.display()))?
+                            .gid(),
+                        // A bare relative socket path has no parent directory;
+                        // fall back to the process's effective group.
+                        // SAFETY: `getegid()` has no invariants or failure modes.
+                        None => unsafe { libc::getegid() },
+                    };
+                    if let Err(err) = std::os::unix::fs::chown(&path, None, Some(gid)) {
+                        let _ = std::fs::remove_file(&path);
+                        bail!(
+                            "chown Unix socket {} to group {} failed ({err}); is the zone in group {gid}?",
+                            path.display(),
+                            gid
+                        );
+                    }
+                    Some(gid)
+                } else {
+                    None
+                };
+                let mode = if socket_gid.is_some() { 0o660 } else { 0o600 };
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
                     .with_context(|| {
-                        format!("set 0600 permissions on Unix socket {}", path.display())
+                        format!(
+                            "set {mode:03o} permissions on Unix socket {}",
+                            path.display()
+                        )
                     })?;
+                if let Some(expected_gid) = socket_gid {
+                    let meta = std::fs::metadata(&path)
+                        .with_context(|| format!("stat Unix socket {}", path.display()))?;
+                    let actual_mode = meta.permissions().mode() & 0o777;
+                    let actual_gid = meta.gid();
+                    if actual_mode != 0o660 || actual_gid != expected_gid {
+                        let _ = std::fs::remove_file(&path);
+                        bail!(
+                            "Unix socket {} ended up mode {:03o} gid {} (expected 0660 gid {})",
+                            path.display(),
+                            actual_mode,
+                            actual_gid,
+                            expected_gid
+                        );
+                    }
+                }
                 BoundListener::Unix(unix, path)
             }
         };
@@ -959,6 +1076,8 @@ impl ZoneIpcServer {
             listener,
             #[cfg(unix)]
             allowed_uids: vec![current_euid()],
+            #[cfg(unix)]
+            peer_policy: policy.map(Arc::new),
         })
     }
 
@@ -988,6 +1107,8 @@ impl ZoneIpcServer {
         let replay_windows: Arc<Mutex<BTreeMap<ZoneId, ReplayWindow>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
         let local_zone = self.local_zone;
+        #[cfg(unix)]
+        let peer_policy = self.peer_policy.clone();
         loop {
             match &self.listener {
                 BoundListener::Tcp(tcp) => {
@@ -996,25 +1117,14 @@ impl ZoneIpcServer {
                     let k = Arc::clone(&keyring);
                     let rw = Arc::clone(&replay_windows);
                     tokio::spawn(async move {
-                        let _ = handle_stream(stream, local_zone, k, rw, h).await;
+                        let _ = handle_stream(stream, local_zone, k, rw, h, None, None).await;
                     });
                 }
                 #[cfg(unix)]
                 BoundListener::Unix(unix, _) => {
                     let (stream, _) = unix.accept().await?;
-                    match stream.peer_cred() {
-                        Ok(cred) => {
-                            let peer_uid = cred.uid();
-                            if !self.allowed_uids.contains(&peer_uid) {
-                                tracing::warn!(
-                                    zone = %local_zone,
-                                    peer_uid,
-                                    "rejected Unix zone-ipc connection from unauthorized UID"
-                                );
-                                drop(stream);
-                                continue;
-                            }
-                        }
+                    let peer_uid = match stream.peer_cred() {
+                        Ok(cred) => cred.uid(),
                         Err(err) => {
                             tracing::warn!(
                                 zone = %local_zone,
@@ -1024,12 +1134,27 @@ impl ZoneIpcServer {
                             drop(stream);
                             continue;
                         }
+                    };
+                    let admitted = match &peer_policy {
+                        Some(policy) => policy.admits_uid(peer_uid),
+                        None => self.allowed_uids.contains(&peer_uid),
+                    };
+                    if !admitted {
+                        tracing::warn!(
+                            zone = %local_zone,
+                            peer_uid,
+                            "rejected Unix zone-ipc connection from unauthorized UID"
+                        );
+                        drop(stream);
+                        continue;
                     }
                     let h = Arc::clone(&handler);
                     let k = Arc::clone(&keyring);
                     let rw = Arc::clone(&replay_windows);
+                    let policy = peer_policy.clone();
                     tokio::spawn(async move {
-                        let _ = handle_stream(stream, local_zone, k, rw, h).await;
+                        let _ = handle_stream(stream, local_zone, k, rw, h, Some(peer_uid), policy)
+                            .await;
                     });
                 }
             }
@@ -1056,6 +1181,8 @@ async fn handle_stream<S, F>(
     keyring: Arc<ZoneKeyring>,
     replay_windows: Arc<Mutex<BTreeMap<ZoneId, ReplayWindow>>>,
     handler: Arc<F>,
+    peer_uid: Option<u32>,
+    peer_policy: Option<Arc<PeerUidPolicy>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1065,7 +1192,23 @@ where
         + 'static,
 {
     let frame = read_frame(&mut stream).await?;
-    // 1. Lookup per-link key for declared sender & verify MAC BEFORE parsing or updating replay state.
+    // 1. Bind the frame's declared sender to the kernel-attested peer UID
+    //    before spending work on the MAC. A shared master token lets any zone
+    //    derive any link key, so the peer UID is the real boundary.
+    let sender_mismatch = peer_policy
+        .as_deref()
+        .zip(peer_uid)
+        .is_some_and(|(policy, peer_uid)| !policy.sender_bound_to(frame.sender, peer_uid));
+    if sender_mismatch {
+        tracing::warn!(
+            zone = %local_zone,
+            peer_uid = ?peer_uid,
+            sender = %frame.sender,
+            "rejected zone-ipc frame: declared sender is not bound to the peer UID"
+        );
+        return Ok(());
+    }
+    // 2. Lookup per-link key for declared sender & verify MAC BEFORE parsing or updating replay state.
     let link_key = keyring
         .inbound_key(frame.sender)
         .with_context(|| {
@@ -1077,7 +1220,7 @@ where
         .clone();
     frame.verify_with_link_key(&link_key, local_zone)?;
 
-    // 2. Enforce per-link monotonic request_id replay window.
+    // 3. Enforce per-link monotonic request_id replay window.
     {
         let mut windows = replay_windows
             .lock()
@@ -1088,7 +1231,7 @@ where
             .check_and_record(frame.request_id)?;
     }
 
-    // 3. Parse request and enforce ZoneId::Operator read-only privilege boundary.
+    // 4. Parse request and enforce ZoneId::Operator read-only privilege boundary.
     let resp = match serde_json::from_str::<ZoneRequest>(&frame.payload) {
         Ok(req) => {
             if frame.sender == ZoneId::Operator && !is_operator_request_allowed(local_zone, &req) {
@@ -1125,6 +1268,7 @@ pub struct ZoneIpcClient {
     target: ZoneId,
     endpoint: ZoneEndpoint,
     link_key: ZoneLinkKey,
+    expected_server_uids: Option<BTreeSet<u32>>,
 }
 
 impl ZoneIpcClient {
@@ -1149,7 +1293,30 @@ impl ZoneIpcClient {
             target,
             endpoint,
             link_key,
+            expected_server_uids: None,
         }
+    }
+
+    /// Require the Unix listener at this client's endpoint to be owned by one
+    /// of `uids`.
+    ///
+    /// The check runs after `connect` and before any frame is written, so a
+    /// socket bound at the target's path by a different zone is refused. An
+    /// expected set combined with a TCP endpoint is a call-time error.
+    pub fn with_expected_server_uids(mut self, uids: BTreeSet<u32>) -> Self {
+        self.expected_server_uids = Some(uids);
+        self
+    }
+
+    /// Apply the [`ServerUidPolicy`] entry for this client's target zone.
+    ///
+    /// This is a no-op when `policy` is `None` or does not list the target.
+    /// See [`Self::with_expected_server_uids`] for the enforcement details.
+    pub fn with_server_uid_policy(mut self, policy: Option<&ServerUidPolicy>) -> Self {
+        if let Some(uids) = policy.and_then(|policy| policy.uids_for(self.target)) {
+            self.expected_server_uids = Some(uids.clone());
+        }
+        self
     }
 
     pub async fn call(&self, request_id: u64, request: &ZoneRequest) -> Result<ZoneResponse> {
@@ -1163,6 +1330,9 @@ impl ZoneIpcClient {
         )?;
         match &self.endpoint {
             ZoneEndpoint::Tcp(addr) => {
+                if self.expected_server_uids.is_some() {
+                    bail!("{ZONE_IPC_SERVER_UIDS_ENV} requires a unix:// endpoint");
+                }
                 let mut stream = TcpStream::connect(addr)
                     .await
                     .with_context(|| format!("connect TCP zone endpoint {addr}"))?;
@@ -1170,9 +1340,25 @@ impl ZoneIpcClient {
             }
             #[cfg(unix)]
             ZoneEndpoint::Unix(path) => {
-                let mut stream = tokio::net::UnixStream::connect(path)
+                let stream = tokio::net::UnixStream::connect(path)
                     .await
                     .with_context(|| format!("connect Unix zone endpoint {}", path.display()))?;
+                if let Some(expected) = &self.expected_server_uids {
+                    let cred = stream.peer_cred().with_context(|| {
+                        format!(
+                            "read peer credentials of Unix zone endpoint {}",
+                            path.display()
+                        )
+                    })?;
+                    if !expected.contains(&cred.uid()) {
+                        bail!(
+                            "zone IPC server UID mismatch at {}: expected {expected:?}, got {}",
+                            path.display(),
+                            cred.uid()
+                        );
+                    }
+                }
+                let mut stream = stream;
                 send_and_recv(&mut stream, &frame, &self.link_key, self.sender, request_id).await
             }
         }
@@ -1603,6 +1789,295 @@ mod tests {
             token,
         );
         assert!(client.call(1, &ZoneRequest::Health {}).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn peer_policy_socket_uses_parent_group_and_0660() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("ipc").join("sandbox.sock");
+        let token = ZoneIpcToken::from_bytes([7u8; 32]);
+        let policy = PeerUidPolicy::parse(ZoneId::Sandbox, "consensus=4242").unwrap();
+        let _server = ZoneIpcServer::bind_with_keyring_and_peer_policy(
+            ZoneId::Sandbox,
+            ZoneEndpoint::Unix(sock_path.clone()),
+            ZoneKeyring::from_master_token(ZoneId::Sandbox, &token),
+            Some(policy),
+        )
+        .await
+        .unwrap();
+
+        let meta = std::fs::metadata(&sock_path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o660);
+        let parent_gid = std::fs::metadata(sock_path.parent().unwrap())
+            .unwrap()
+            .gid();
+        assert_eq!(meta.gid(), parent_gid);
+    }
+
+    #[tokio::test]
+    async fn peer_policy_on_tcp_endpoint_is_a_bind_error() {
+        let token = ZoneIpcToken::from_bytes([8u8; 32]);
+        let policy = PeerUidPolicy::parse(ZoneId::Consensus, "gateway=10001").unwrap();
+        let err = match ZoneIpcServer::bind_with_keyring_and_peer_policy(
+            ZoneId::Consensus,
+            ZoneEndpoint::Tcp("127.0.0.1:0".parse().unwrap()),
+            ZoneKeyring::from_master_token(ZoneId::Consensus, &token),
+            Some(policy),
+        )
+        .await
+        {
+            Ok(_) => panic!("a peer policy on a TCP endpoint must fail to bind"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("unix://"), "{err}");
+    }
+
+    #[cfg(unix)]
+    fn non_root_test_uid() -> Option<u32> {
+        let uid = current_euid();
+        if uid == 0 {
+            eprintln!(
+                "skipping peer-UID policy test: the test process runs as root and UID 0 is rejected by policy"
+            );
+            return None;
+        }
+        Some(uid)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn peer_policy_allows_bound_sender_roundtrip() {
+        let Some(own_uid) = non_root_test_uid() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("sandbox.sock");
+        let token = ZoneIpcToken::from_bytes([9u8; 32]);
+        let policy =
+            PeerUidPolicy::parse(ZoneId::Sandbox, &format!("consensus={own_uid}")).unwrap();
+        let server = ZoneIpcServer::bind_with_keyring_and_peer_policy(
+            ZoneId::Sandbox,
+            ZoneEndpoint::Unix(sock_path.clone()),
+            ZoneKeyring::from_master_token(ZoneId::Sandbox, &token),
+            Some(policy),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(server.serve(|sender, _req| {
+            Box::pin(async move {
+                if sender != ZoneId::Consensus {
+                    return ZoneResponse::Error {
+                        code: 403,
+                        message: format!("unexpected sender '{sender}'"),
+                    };
+                }
+                ZoneResponse::Health {
+                    zone: ZoneId::Sandbox,
+                    status: "ok".into(),
+                }
+            })
+        }));
+
+        let client = ZoneIpcClient::new(
+            ZoneId::Consensus,
+            ZoneId::Sandbox,
+            ZoneEndpoint::Unix(sock_path),
+            token,
+        );
+        assert_eq!(
+            client.call(1, &ZoneRequest::Health {}).await.unwrap(),
+            ZoneResponse::Health {
+                zone: ZoneId::Sandbox,
+                status: "ok".into(),
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn peer_policy_drops_valid_mac_when_declared_sender_is_not_bound_to_uid() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let Some(own_uid) = non_root_test_uid() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("sandbox.sock");
+        let token = ZoneIpcToken::from_bytes([10u8; 32]);
+        let policy = PeerUidPolicy::parse(
+            ZoneId::Sandbox,
+            &format!("consensus=4242,agent_runner={own_uid}"),
+        )
+        .unwrap();
+        let server = ZoneIpcServer::bind_with_keyring_and_peer_policy(
+            ZoneId::Sandbox,
+            ZoneEndpoint::Unix(sock_path.clone()),
+            ZoneKeyring::from_master_token(ZoneId::Sandbox, &token),
+            Some(policy),
+        )
+        .await
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        tokio::spawn(server.serve(move |_sender, _req| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                ZoneResponse::Health {
+                    zone: ZoneId::Sandbox,
+                    status: "unexpected".into(),
+                }
+            })
+        }));
+
+        // A valid Consensus->Sandbox link key, but this process connects as
+        // its own UID, which the policy does not bind to `consensus`.
+        let client = ZoneIpcClient::new(
+            ZoneId::Consensus,
+            ZoneId::Sandbox,
+            ZoneEndpoint::Unix(sock_path),
+            token,
+        );
+        assert!(client.call(1, &ZoneRequest::Health {}).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn peer_policy_drops_uid_outside_the_allowlist_before_handler() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("sandbox.sock");
+        let token = ZoneIpcToken::from_bytes([11u8; 32]);
+        let policy = PeerUidPolicy::parse(ZoneId::Sandbox, "consensus=4242").unwrap();
+        let server = ZoneIpcServer::bind_with_keyring_and_peer_policy(
+            ZoneId::Sandbox,
+            ZoneEndpoint::Unix(sock_path.clone()),
+            ZoneKeyring::from_master_token(ZoneId::Sandbox, &token),
+            Some(policy),
+        )
+        .await
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        tokio::spawn(server.serve(move |_sender, _req| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                ZoneResponse::Health {
+                    zone: ZoneId::Sandbox,
+                    status: "unexpected".into(),
+                }
+            })
+        }));
+
+        let client = ZoneIpcClient::new(
+            ZoneId::Consensus,
+            ZoneId::Sandbox,
+            ZoneEndpoint::Unix(sock_path),
+            token,
+        );
+        assert!(client.call(1, &ZoneRequest::Health {}).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn world_writable_non_sticky_socket_dir_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sock_dir = dir.path().join("ipc");
+        std::fs::create_dir(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let token = ZoneIpcToken::from_bytes([12u8; 32]);
+
+        let err = match ZoneIpcServer::bind(
+            ZoneId::Consensus,
+            ZoneEndpoint::Unix(sock_dir.join("consensus.sock")),
+            token.clone(),
+        )
+        .await
+        {
+            Ok(_) => panic!("a world-writable non-sticky directory must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("world-writable"), "{err}");
+
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let _server = ZoneIpcServer::bind(
+            ZoneId::Consensus,
+            ZoneEndpoint::Unix(sock_dir.join("consensus.sock")),
+            token,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn client_expected_server_uid_accepts_match_and_refuses_mismatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("sandbox.sock");
+        let token = ZoneIpcToken::from_bytes([13u8; 32]);
+        let server = ZoneIpcServer::bind(
+            ZoneId::Sandbox,
+            ZoneEndpoint::Unix(sock_path.clone()),
+            token.clone(),
+        )
+        .await
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        tokio::spawn(server.serve(move |_sender, _req| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                ZoneResponse::Health {
+                    zone: ZoneId::Sandbox,
+                    status: "ok".into(),
+                }
+            })
+        }));
+
+        let client = ZoneIpcClient::new(
+            ZoneId::Consensus,
+            ZoneId::Sandbox,
+            ZoneEndpoint::Unix(sock_path.clone()),
+            token.clone(),
+        )
+        .with_expected_server_uids(BTreeSet::from([current_euid()]));
+        assert_eq!(
+            client.call(1, &ZoneRequest::Health {}).await.unwrap(),
+            ZoneResponse::Health {
+                zone: ZoneId::Sandbox,
+                status: "ok".into(),
+            }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let squatted = ZoneIpcClient::new(
+            ZoneId::Consensus,
+            ZoneId::Sandbox,
+            ZoneEndpoint::Unix(sock_path),
+            token,
+        )
+        .with_expected_server_uids(BTreeSet::from([4242]));
+        let err = squatted.call(2, &ZoneRequest::Health {}).await.unwrap_err();
+        assert!(err.to_string().contains("UID mismatch"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn expected_server_uid_on_tcp_endpoint_is_an_error() {
+        let token = ZoneIpcToken::from_bytes([14u8; 32]);
+        let client = ZoneIpcClient::new(
+            ZoneId::Consensus,
+            ZoneId::Sandbox,
+            ZoneEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+            token,
+        )
+        .with_expected_server_uids(BTreeSet::from([4242]));
+        let err = client.call(1, &ZoneRequest::Health {}).await.unwrap_err();
+        assert!(err.to_string().contains("unix://"), "{err}");
     }
 
     #[tokio::test]
