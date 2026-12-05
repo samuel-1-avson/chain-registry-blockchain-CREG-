@@ -33,6 +33,13 @@ if ! command -v docker >/dev/null 2>&1; then
   apt-get install -y -q docker.io docker-buildx curl jq
   systemctl enable --now docker
 fi
+# Without the buildx plugin `docker build` falls back to the legacy builder,
+# which silently drops RUN heredoc bodies and fails wildcard COPYs that match
+# nothing. Image builds on this box must use BuildKit.
+if ! docker buildx version >/dev/null 2>&1; then
+  apt-get update -q
+  apt-get install -y -q docker-buildx
+fi
 
 # Ubuntu >= 23.10 restricts unprivileged user namespaces via AppArmor, which
 # breaks nsjail (measured 2026-12-01, plan P4-03). On this single-purpose box
@@ -76,6 +83,7 @@ free_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
 [ "${free_gb:-0}" -ge 80 ] && check disk ok "${free_gb} GiB free" || check disk fail "${free_gb} GiB free (< 80)"
 [ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" = cgroup2fs ] && check cgroup ok v2 || check cgroup fail "not v2"
 docker info >/dev/null 2>&1 && check docker ok "$(docker version --format '{{.Server.Version}}')" || check docker fail "daemon unreachable"
+docker buildx version >/dev/null 2>&1 && check buildkit ok "$(docker buildx version | awk '{print $2}')" || check buildkit fail "docker buildx missing; docker build would use the legacy builder"
 if unshare -Ur true 2>/dev/null; then check userns ok "unprivileged user namespace works"; else check userns fail "unshare -Ur failed"; fi
 [ -e /dev/kvm ] && echo "NOTE kvm present (M5 substrate comparison possible)" || echo "NOTE kvm absent (fine until M5)"
 

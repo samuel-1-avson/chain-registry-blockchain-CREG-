@@ -76,6 +76,42 @@ class Zone3ProfileTests(unittest.TestCase):
         errors = verify.seccomp_errors(profile)
         self.assertTrue(any("dangerous syscalls" in error and "ptrace" in error for error in errors), errors)
 
+    def test_dockerfile_heredoc_is_rejected(self):
+        shipped = verify.read(verify.DOCKERFILE)
+        regressed = shipped.replace(
+            verify.DIGEST_WRITE,
+            "RUN ROOTFS_DIR=/rootfs-out python3 - <<'PY'\nimport json\nPY",
+        )
+        errors = verify.rootfs_digest_build_errors(regressed)
+        self.assertTrue(any("heredoc" in error for error in errors), errors)
+        self.assertTrue(any("write and verify" in error for error in errors), errors)
+
+    def test_unquoted_and_dash_heredocs_are_rejected(self):
+        for opener in ("RUN cat > /x <<EOF", "RUN sh <<-SCRIPT", 'RUN python3 - <<"PY"'):
+            with self.subTest(opener=opener):
+                self.assertTrue(verify.HEREDOC_OPENER.search(opener), opener)
+        self.assertIsNone(verify.HEREDOC_OPENER.search("RUN echo $((1 << 2))"))
+
+    def test_optional_wildcard_provenance_copy_is_rejected(self):
+        shipped = verify.read(verify.DOCKERFILE)
+        regressed = shipped.replace(
+            "COPY BUILD-SOURCE-MANIFEST.json BUILD-SOURCE-FILES.sha256 ./",
+            "COPY BUILD-SOURCE-MANIFEST.json* BUILD-SOURCE-FILES.sha256* ./",
+        )
+        self.assertNotEqual(shipped, regressed)
+        errors = verify.rootfs_digest_build_errors(regressed)
+        self.assertTrue(any("wildcard COPY" in error for error in errors), errors)
+
+    def test_verify_step_must_follow_write(self):
+        shipped = verify.read(verify.DOCKERFILE)
+        swapped = (
+            shipped.replace(verify.DIGEST_WRITE, "@@WRITE@@")
+            .replace(verify.DIGEST_VERIFY, verify.DIGEST_WRITE)
+            .replace("@@WRITE@@", verify.DIGEST_VERIFY)
+        )
+        errors = verify.rootfs_digest_build_errors(swapped)
+        self.assertIn("rootfs-bundle must verify the digest manifest after writing it", errors)
+
     def test_cap_gated_ptrace_allow_is_accepted(self):
         profile = self._base_profile()
         profile["syscalls"].append(

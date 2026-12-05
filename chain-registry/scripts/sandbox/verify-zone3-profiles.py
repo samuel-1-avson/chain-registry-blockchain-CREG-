@@ -28,6 +28,8 @@ COMPOSE_V2 = BASE / "docker-compose.validator-v2.yml"
 COMPOSE_V1 = BASE / "docker-compose.validator.yml"
 FIRECRACKER_OVERRIDE = BASE / "docker-compose.validator-v2.firecracker.yml"
 DOCKERFILE = BASE / "Dockerfile"
+ROOTFS_DIGESTS = BASE / "config" / "sandbox" / "rootfs-digests.py"
+NSJAIL_RS = BASE / "crates" / "validator" / "src" / "kernel_sandbox" / "nsjail.rs"
 LAUNCH_SH = BASE / "testnet" / "start-external-validator.sh"
 LAUNCH_PS1 = BASE / "testnet" / "start-external-validator.ps1"
 
@@ -294,6 +296,64 @@ def check_dockerfile() -> list[str]:
     return errors
 
 
+# A Dockerfile heredoc opener at the end of a line (`<<EOF`, `<<-'PY'`, ...).
+HEREDOC_OPENER = re.compile(r"<<-?\s*([\"']?)[A-Za-z_][A-Za-z0-9_]*\1\s*$")
+DIGEST_WRITE = "RUN python3 /usr/local/lib/creg/rootfs-digests.py write /rootfs-out"
+DIGEST_VERIFY = "RUN python3 /usr/local/lib/creg/rootfs-digests.py verify /rootfs-out"
+
+
+def rootfs_digest_build_errors(dockerfile: str) -> list[str]:
+    """The rootfs digest manifest must be produced and verified on any builder.
+
+    The legacy (non-BuildKit) builder drops RUN heredoc bodies silently and
+    rejects wildcard COPY sources that match nothing, so neither may return.
+    """
+    errors: list[str] = []
+    for number, line in enumerate(dockerfile.splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue
+        if HEREDOC_OPENER.search(line):
+            errors.append(
+                f"Dockerfile line {number}: heredoc in a build step "
+                "(the legacy builder drops its body without an error)"
+            )
+        if re.match(r"^\s*COPY\b", line) and re.search(r"BUILD-SOURCE-\S*\*", line):
+            errors.append(
+                f"Dockerfile line {number}: optional wildcard COPY of build provenance "
+                "(the legacy builder fails when nothing matches)"
+            )
+    if "COPY config/sandbox/rootfs-digests.py /usr/local/lib/creg/rootfs-digests.py" not in dockerfile:
+        errors.append("rootfs-bundle must copy the committed digest generator")
+    lines = [line.strip() for line in dockerfile.splitlines()]
+    try:
+        write_at = lines.index(DIGEST_WRITE)
+        verify_at = lines.index(DIGEST_VERIFY)
+    except ValueError:
+        errors.append(
+            "rootfs-bundle must run the digest generator's write and verify steps "
+            "as separate RUN instructions"
+        )
+    else:
+        if verify_at <= write_at:
+            errors.append("rootfs-bundle must verify the digest manifest after writing it")
+    return errors
+
+
+def check_rootfs_digest_build() -> list[str]:
+    errors = rootfs_digest_build_errors(read(DOCKERFILE))
+    try:
+        generator = read(ROOTFS_DIGESTS)
+    except OSError as exc:
+        return errors + [f"missing digest generator: {exc}"]
+    # The generator and the runtime verifier must hash the same tree format.
+    header = "CREG-ROOTFS-TREE-V2"
+    if header not in generator:
+        errors.append(f"{ROOTFS_DIGESTS.name} must hash {header}")
+    if header not in read(NSJAIL_RS):
+        errors.append(f"{NSJAIL_RS.name} no longer verifies {header}")
+    return errors
+
+
 def check_launch_scripts() -> list[str]:
     errors: list[str] = []
     ps1 = read(LAUNCH_PS1)
@@ -335,6 +395,7 @@ CHECKS = (
     ("validator-v2 compose", check_compose_v2),
     ("validator-v1 compose", check_v1_compose),
     ("sandboxd Dockerfile", check_dockerfile),
+    ("rootfs digest build", check_rootfs_digest_build),
     ("launch scripts", check_launch_scripts),
 )
 
