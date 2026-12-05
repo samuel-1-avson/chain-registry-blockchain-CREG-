@@ -23,9 +23,9 @@ use tokio::net::TcpListener;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 use zone_ipc::{
-    decode_b64, encode_b64, enforce_zone_forbidden_env, ZoneCapabilitiesV1, ZoneCapabilityReportV1,
-    ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneIpcServer, ZoneIpcToken, ZoneKeyring, ZoneRequest,
-    ZoneResponse, GATEWAY_FORBIDDEN_ENV,
+    decode_b64, encode_b64, enforce_zone_forbidden_env, PeerUidPolicy, ServerUidPolicy,
+    ZoneCapabilitiesV1, ZoneCapabilityReportV1, ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneIpcServer,
+    ZoneIpcToken, ZoneKeyring, ZoneRequest, ZoneResponse, GATEWAY_FORBIDDEN_ENV,
 };
 
 pub const PUBLIC_BODY_LIMIT_BYTES: usize = 1024 * 1024;
@@ -418,12 +418,14 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| ZoneIpcToken::generate().to_hex());
 
     let shared_request_id = Arc::new(AtomicU64::new(1));
+    let server_uids = ServerUidPolicy::from_env(ZoneId::Gateway)?;
     let client = ZoneIpcClient::with_link_key(
         ZoneId::Gateway,
         ZoneId::Consensus,
         endpoint,
         consensus_link_key,
-    );
+    )
+    .with_server_uid_policy(server_uids.as_ref());
     let rate_limit_max = std::env::var("CREG_GATEWAY_RATE_LIMIT_MAX")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -450,8 +452,14 @@ async fn main() -> Result<()> {
         consensus_client: client,
         next_request_id: shared_request_id,
     };
-    let ipc_server =
-        ZoneIpcServer::bind_with_keyring(ZoneId::Gateway, gateway_ipc_ep, keyring).await?;
+    let peer_policy = PeerUidPolicy::from_env(ZoneId::Gateway)?;
+    let ipc_server = ZoneIpcServer::bind_with_keyring_and_peer_policy(
+        ZoneId::Gateway,
+        gateway_ipc_ep,
+        keyring,
+        peer_policy,
+    )
+    .await?;
 
     let public_app = public_router(Arc::clone(&state));
     let admin_app = admin_router(state);

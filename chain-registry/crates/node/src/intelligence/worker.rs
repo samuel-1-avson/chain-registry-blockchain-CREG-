@@ -11,7 +11,9 @@ use anyhow::{bail, Context};
 use common::{ChainRecord, IntelligenceStatus, PackageIntelligenceReport};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
-use zone_ipc::{ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneKeyring, ZoneRequest, ZoneResponse};
+use zone_ipc::{
+    ServerUidPolicy, ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneKeyring, ZoneRequest, ZoneResponse,
+};
 
 use super::IntelligenceStore;
 
@@ -106,12 +108,11 @@ pub fn agent_runner_client() -> anyhow::Result<ZoneIpcClient> {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_AGENT_IPC_ADDR.to_string());
     let endpoint = ZoneEndpoint::parse(&addr)?;
-    Ok(ZoneIpcClient::with_link_key(
-        ZoneId::Consensus,
-        ZoneId::AgentRunner,
-        endpoint,
-        link_key,
-    ))
+    let server_uids = ServerUidPolicy::from_env(ZoneId::Consensus)?;
+    Ok(
+        ZoneIpcClient::with_link_key(ZoneId::Consensus, ZoneId::AgentRunner, endpoint, link_key)
+            .with_server_uid_policy(server_uids.as_ref()),
+    )
 }
 
 /// Ask Zone 4 for a report on `record` and accept it only when it describes

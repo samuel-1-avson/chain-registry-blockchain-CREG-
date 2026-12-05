@@ -11,9 +11,9 @@ use std::time::Duration;
 use validator::kernel_sandbox::TriggerSpecV1;
 use validator::sandbox::{run_with_config, SandboxConfig};
 use zone_ipc::{
-    decode_b64, enforce_zone_forbidden_env, ZoneCapabilitiesV1, ZoneCapabilityReportV1,
-    ZoneEndpoint, ZoneId, ZoneIpcServer, ZoneKeyring, ZoneRequest, ZoneResponse,
-    SANDBOX_FORBIDDEN_ENV,
+    decode_b64, enforce_zone_forbidden_env, PeerUidPolicy, ZoneCapabilitiesV1,
+    ZoneCapabilityReportV1, ZoneEndpoint, ZoneId, ZoneIpcServer, ZoneKeyring, ZoneRequest,
+    ZoneResponse, SANDBOX_FORBIDDEN_ENV,
 };
 
 pub fn parse_package_canonical(raw: &str) -> Result<PackageId> {
@@ -344,7 +344,14 @@ async fn main() -> Result<()> {
     let bind_addr =
         std::env::var("CREG_SANDBOX_IPC_ADDR").unwrap_or_else(|_| "127.0.0.1:19003".into());
     let endpoint = ZoneEndpoint::parse(&bind_addr)?;
-    let server = ZoneIpcServer::bind_with_keyring(ZoneId::Sandbox, endpoint, keyring).await?;
+    let peer_policy = PeerUidPolicy::from_env(ZoneId::Sandbox)?;
+    let server = ZoneIpcServer::bind_with_keyring_and_peer_policy(
+        ZoneId::Sandbox,
+        endpoint,
+        keyring,
+        peer_policy,
+    )
+    .await?;
 
     tracing::info!(ipc = %bind_addr, "Zone 3 creg-sandboxd online (INV-01 enforced)");
     server
