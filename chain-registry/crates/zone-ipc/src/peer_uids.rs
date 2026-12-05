@@ -167,13 +167,25 @@ impl PeerUidPolicy {
     /// A value that is not valid UTF-8 is a fatal startup error rather than a
     /// silently disabled check.
     pub fn from_env(local_zone: ZoneId) -> Result<Option<Self>> {
-        match std::env::var(ZONE_IPC_PEER_UIDS_ENV) {
-            Ok(raw) => Self::from_env_value(local_zone, Some(&raw)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
+        let raw = match std::env::var(ZONE_IPC_PEER_UIDS_ENV) {
+            Ok(raw) => Some(raw),
+            Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(_)) => {
                 bail!("{ZONE_IPC_PEER_UIDS_ENV} is not valid UTF-8")
             }
+        };
+        let policy = Self::from_env_value(local_zone, raw.as_deref())?;
+        if policy.is_none() {
+            // An unset or blank value is a supported, documented mode, but a
+            // typo in the variable name would silently land here too. Say so
+            // once at startup instead of leaving the boundary invisible.
+            tracing::info!(
+                zone = %local_zone,
+                env = ZONE_IPC_PEER_UIDS_ENV,
+                "zone IPC peer-UID allowlist is unset or blank; any declared sender is accepted"
+            );
         }
+        Ok(policy)
     }
 
     /// The server zone this policy was parsed for.
@@ -251,13 +263,24 @@ impl ServerUidPolicy {
     /// A value that is not valid UTF-8 is a fatal startup error rather than a
     /// silently disabled check.
     pub fn from_env(local_zone: ZoneId) -> Result<Option<Self>> {
-        match std::env::var(ZONE_IPC_SERVER_UIDS_ENV) {
-            Ok(raw) => Self::from_env_value(local_zone, Some(&raw)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
+        let raw = match std::env::var(ZONE_IPC_SERVER_UIDS_ENV) {
+            Ok(raw) => Some(raw),
+            Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(_)) => {
                 bail!("{ZONE_IPC_SERVER_UIDS_ENV} is not valid UTF-8")
             }
+        };
+        let policy = Self::from_env_value(local_zone, raw.as_deref())?;
+        if policy.is_none() {
+            // Unset means "do not pin the server UID" (the single-UID and v1
+            // deployments), including when the variable name was mistyped.
+            tracing::info!(
+                zone = %local_zone,
+                env = ZONE_IPC_SERVER_UIDS_ENV,
+                "zone IPC server-UID pinning is unset or blank; the listening socket's UID is not checked"
+            );
         }
+        Ok(policy)
     }
 
     /// The client zone this policy was parsed for.
