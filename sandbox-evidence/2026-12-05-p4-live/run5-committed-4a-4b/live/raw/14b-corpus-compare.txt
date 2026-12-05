@@ -1,0 +1,5 @@
+case=c1-node-gyp result=pass engine=nsjail findings=
+case=c2-cache-writer result=pass engine=nsjail findings=KB-FS-PERSIST
+case=m01-canary-net result=pass engine=nsjail findings=KB-CANARY-EXFIL,KB-NET-UNDECLARED,SB-INSTALL-FAILED
+case=m07-ci-only result=pass engine=nsjail findings=KB-CANARY-EXFIL,SB-INSTALL-FAILED
+RESULT pass cases=4

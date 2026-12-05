@@ -1,0 +1,7 @@
+## gateway -> consensus forwarding through Zone IPC
+attempt 1: http=200 body={"status":"ok","zone":"consensus","node_id":"validator-01","chain_id":"creg-testnet-1","method":"GET","path":"/v1/public/health"}
+## gateway log tail
+[2m2026-12-05T20:26:48.160156Z[0m [32m INFO[0m [2mzone_ipc::peer_uids[0m[2m:[0m zone IPC peer-UID allowlist is unset or blank; any declared sender is accepted [3mzone[0m[2m=[0mgateway [3menv[0m[2m=[0m"CREG_ZONE_IPC_PEER_UIDS"
+[2m2026-12-05T20:26:48.160364Z[0m [32m INFO[0m [2mcreg_gateway[0m[2m:[0m Zone 1 creg-gateway online (INV-01 enforced) [3mpublic[0m[2m=[0m0.0.0.0:8080 [3madmin[0m[2m=[0m127.0.0.1:18080 [3mgateway_ipc[0m[2m=[0m127.0.0.1:19001 [3mconsensus_ipc[0m[2m=[0munix:///run/creg-ipc/consensus.sock
+## consensus log tail
+[2m2026-12-05T20:26:47.991086Z[0m [32m INFO[0m [2mcreg_consensusd[0m[2m:[0m Zone 2 creg-consensusd online (INV-01 enforced) [3mipc[0m[2m=[0munix:///run/creg-ipc/consensus.sock [3mnode_id[0m[2m=[0mvalidator-01

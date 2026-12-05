@@ -1,0 +1,3 @@
+apparmor_parser rc=0
+creg-zone3-sandbox (enforce)
+profile deny-rule count: 1

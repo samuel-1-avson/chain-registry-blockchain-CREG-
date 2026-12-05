@@ -1,0 +1,9 @@
+## without systempaths=unconfined: expect SB-ENGINE-FAILED / SB-NOT-EXECUTED
+SB-ENGINE-FAILED
+SB-NOT-EXECUTED
+"result": "pass"
+MaskedPaths=[/proc/acpi /proc/asound /proc/interrupts /proc/kcore /proc/keys /proc/latency_stats /proc/sched_debug /proc/scsi /proc/timer_list /proc/timer_stats /sys/devices/virtual/powercap /sys/firmware]
+[2m2026-12-05T20:31:21.028604Z[0m [31mERROR[0m [2mvalidator::kernel_sandbox::nsjail[0m[2m:[0m Tier 2 nsjail could not run phase 'postinstall' for npm:creg-corpus-m01-canary-net@0.1.0: runChild():486 Launching child process failed (package not executed)
+[2m2026-12-05T20:31:21.037151Z[0m [31mERROR[0m [2mvalidator::kernel_sandbox::nsjail[0m[2m:[0m Tier 2 nsjail could not run phase 'import' for npm:creg-corpus-m01-canary-net@0.1.0: runChild():486 Launching child process failed (package not executed)
+[2m2026-12-05T20:31:21.045694Z[0m [31mERROR[0m [2mvalidator::kernel_sandbox::nsjail[0m[2m:[0m Tier 2 nsjail could not run phase 'install-ci' for npm:creg-corpus-m01-canary-net@0.1.0: runChild():486 Launching child process failed (package not executed)
+[2m2026-12-05T20:31:21.053721Z[0m [31mERROR[0m [2mvalidator::kernel_sandbox::nsjail[0m[2m:[0m Tier 2 nsjail could not run phase 'install-time-shift' for npm:creg-corpus-m01-canary-net@0.1.0: runChild():486 Launching child process failed (package not executed)
