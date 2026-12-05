@@ -614,11 +614,271 @@ def check_launch_scripts() -> list[str]:
     return errors
 
 
+ZONE_IPC_LIB = BASE / "crates" / "zone-ipc" / "src" / "lib.rs"
+
+ZONE_IPC_SERVICES = (
+    "creg-gateway",
+    "creg-consensusd",
+    "creg-sandboxd",
+    "creg-agent-runner",
+)
+
+# Canonical inbound links, kept in sync with allowed_inbound_callers() in
+# crates/zone-ipc/src/lib.rs by check_zone_ipc() itself.
+ZONE_IPC_LINK_MATRIX = {
+    "gateway": {"operator"},
+    "consensus": {"gateway", "operator"},
+    "sandbox": {"agent_runner", "consensus", "operator"},
+    "agent_runner": {"consensus", "operator"},
+    "operator": set(),
+}
+
+# Exact compose wiring from the approved zone-IPC design (section 3.6).
+ZONE_IPC_EXPECTED = {
+    "creg-gateway": {
+        "group_add": {"10010"},
+        "peer_uids": None,
+        "server_uids": {"consensus": {"10002"}},
+    },
+    "creg-consensusd": {
+        "group_add": {"200000", "10010"},
+        "peer_uids": {"gateway": {"10001"}},
+        "server_uids": {
+            "sandbox": {"${CREG_SANDBOX_UID:-200000}"},
+            "agent_runner": {"10004"},
+        },
+    },
+    "creg-sandboxd": {
+        "group_add": {"200000", "10010"},
+        "peer_uids": {"consensus": {"10002"}, "agent_runner": {"10004"}},
+        "server_uids": None,
+    },
+    "creg-agent-runner": {
+        "group_add": {"10010"},
+        "peer_uids": {"consensus": {"10002"}},
+        "server_uids": {"sandbox": {"${CREG_SANDBOX_UID:-200000}"}},
+    },
+}
+
+
+def _zone_uid_pairs(raw: object, label: str, errors: list[str]):
+    """Parse `<zone>=<uid>[|<uid>...]` into {zone: set(uid strings)}.
+
+    UID strings are compared literally, so `${CREG_SANDBOX_UID:-200000}` in
+    compose matches the documented rollback contract without interpolation.
+    """
+    if raw is None or not str(raw).strip():
+        return None
+    parsed: dict[str, set[str]] = {}
+    for entry in str(raw).split(","):
+        entry = entry.strip()
+        if not entry:
+            errors.append(f"{label}: empty entry")
+            continue
+        zone, separator, uids = entry.partition("=")
+        zone = zone.strip()
+        if not separator:
+            errors.append(f"{label}: entry {entry!r} is missing '='")
+            continue
+        if zone in parsed:
+            errors.append(f"{label}: zone {zone!r} is listed twice")
+        values = {uid.strip() for uid in uids.split("|") if uid.strip()}
+        if not values:
+            errors.append(f"{label}: empty UID list for {zone!r}")
+        parsed[zone] = values
+    return parsed
+
+
+def _service_block(text: str, name: str):
+    match = re.search(
+        rf"^  {re.escape(name)}:\n(?P<body>(?:    .*\n|\n)+)", text, re.MULTILINE
+    )
+    return match.group("body") if match else None
+
+
+def _block_list(block: str, key: str) -> list[str]:
+    match = re.search(
+        rf"^    {re.escape(key)}:\n(?P<body>(?:      - .*\n)+)", block, re.MULTILINE
+    )
+    if not match:
+        return []
+    return [
+        line.split("- ", 1)[1].strip().strip("\"'")
+        for line in match.group("body").splitlines()
+    ]
+
+
+def _block_scalar(block: str, key: str) -> str:
+    match = re.search(rf"^    {re.escape(key)}:\s*(.+)$", block, re.MULTILINE)
+    return match.group(1).strip().strip("\"'") if match else ""
+
+
+def _block_environment(block: str) -> dict[str, str]:
+    match = re.search(
+        r"^    environment:\n(?P<body>(?:      .*\n)+)", block, re.MULTILINE
+    )
+    if not match:
+        return {}
+    environment: dict[str, str] = {}
+    for line in match.group("body").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key, _, value = stripped.partition(":")
+        environment[key.strip()] = value.strip().strip("\"'")
+    return environment
+
+
+def _compose_views_from_text(text: str) -> dict[str, dict]:
+    views: dict[str, dict] = {}
+    for name in ZONE_IPC_SERVICES:
+        block = _service_block(text, name)
+        if block is None:
+            continue
+        views[name] = {
+            "group_add": set(_block_list(block, "group_add")),
+            "user": _block_scalar(block, "user"),
+            "volumes": _block_list(block, "volumes"),
+            "environment": _block_environment(block),
+        }
+    return views
+
+
+def _compose_views_from_yaml(data: dict) -> dict[str, dict]:
+    views: dict[str, dict] = {}
+    services = data.get("services") or {}
+    for name in ZONE_IPC_SERVICES:
+        service = services.get(name)
+        if not isinstance(service, dict):
+            continue
+        views[name] = {
+            "group_add": {str(value) for value in (service.get("group_add") or [])},
+            "user": str(service.get("user") or ""),
+            "volumes": [str(value) for value in (service.get("volumes") or [])],
+            "environment": {
+                str(key): str(value)
+                for key, value in (service.get("environment") or {}).items()
+            },
+        }
+    return views
+
+
+def _non_root_user(user: str) -> bool:
+    user = user.strip().strip("\"'")
+    if not user:
+        return False
+    uid = user.split(":", 1)[0].strip()
+    return uid not in {"", "0", "root"}
+
+
+def _parse_allowed_inbound_callers(text: str):
+    """Extract {zone: {callers}} from `allowed_inbound_callers` in lib.rs."""
+    match = re.search(
+        r"pub const fn allowed_inbound_callers\(zone: ZoneId\) -> &'static \[ZoneId\] \{"
+        r"(?P<body>.*?)\n\}",
+        text,
+        re.DOTALL,
+    )
+    if not match:
+        return None
+
+    def snake(name: str) -> str:
+        return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+    matrix: dict[str, set[str]] = {}
+    for arm in re.finditer(
+        r"ZoneId::(\w+)\s*=>\s*&\[(.*?)\]", match.group("body"), re.DOTALL
+    ):
+        matrix[snake(arm.group(1))] = {
+            snake(name) for name in re.findall(r"ZoneId::(\w+)", arm.group(2))
+        }
+    return matrix or None
+
+
+def check_zone_ipc() -> list[str]:
+    """Static guard for the v2 zone-IPC group, socket and peer-UID wiring."""
+    errors: list[str] = []
+
+    dockerfile = read(DOCKERFILE)
+    for needle, message in {
+        "groupadd -g 10010 creg-ipc": "Dockerfile must create the shared creg-ipc group (GID 10010)",
+        "install -d -m 3770 -o 0 -g 10010 /run/creg-ipc": (
+            "Dockerfile must create /run/creg-ipc as root:creg-ipc mode 3770 "
+            "so Docker copy-up does the right thing on a clean host"
+        ),
+    }.items():
+        if needle not in dockerfile:
+            errors.append(message)
+    for line in dockerfile.splitlines():
+        if "mkdir -p" in line and "/run/creg-ipc" in line:
+            errors.append(
+                "Dockerfile must not create /run/creg-ipc with mkdir -p "
+                "(it would be root:root 0755 in the volume)"
+            )
+
+    text = read(COMPOSE_V2)
+    data = _load_compose()
+    views = (
+        _compose_views_from_yaml(data)
+        if data is not None
+        else _compose_views_from_text(text)
+    )
+
+    for name, expected in ZONE_IPC_EXPECTED.items():
+        view = views.get(name)
+        if view is None:
+            errors.append(f"compose has no {name} service")
+            continue
+        if "10010" not in view["group_add"]:
+            errors.append(f"{name} must join the shared creg-ipc group 10010")
+        if view["group_add"] != expected["group_add"]:
+            errors.append(
+                f"{name} group_add must be {sorted(expected['group_add'])}, "
+                f"got {sorted(view['group_add'])}"
+            )
+        if not _non_root_user(view["user"]):
+            errors.append(f"{name} must run as a non-root user, got {view['user']!r}")
+        if not any(
+            volume.startswith("creg_zone_ipc:") and "/run/creg-ipc" in volume
+            for volume in view["volumes"]
+        ):
+            errors.append(f"{name} must mount creg_zone_ipc at /run/creg-ipc")
+
+        environment = view["environment"]
+        for key, expected_key in (
+            ("CREG_ZONE_IPC_PEER_UIDS", "peer_uids"),
+            ("CREG_ZONE_IPC_SERVER_UIDS", "server_uids"),
+        ):
+            raw = environment.get(key)
+            parsed = _zone_uid_pairs(raw, f"{name} {key}", errors)
+            if parsed != expected[expected_key]:
+                errors.append(
+                    f"{name} {key} must be {expected[expected_key]}, got {parsed}"
+                )
+            if raw and "operator=" in str(raw).replace(" ", ""):
+                errors.append(f"{name} {key} must not admit the operator zone")
+
+    parsed_matrix = _parse_allowed_inbound_callers(read(ZONE_IPC_LIB))
+    if parsed_matrix is None:
+        errors.append(
+            "cannot parse allowed_inbound_callers from crates/zone-ipc/src/lib.rs"
+        )
+    elif parsed_matrix != ZONE_IPC_LINK_MATRIX:
+        errors.append(
+            "zone3 profiles link matrix has drifted from zone-ipc "
+            f"allowed_inbound_callers: script {ZONE_IPC_LINK_MATRIX}, "
+            f"lib.rs {parsed_matrix}"
+        )
+
+    return errors
+
+
 CHECKS = (
     ("zone3 seccomp profile", check_seccomp),
     ("nsjail /proc mounts", check_nsjail_proc),
     ("zone3 AppArmor profile", check_apparmor),
     ("validator-v2 compose", check_compose_v2),
+    ("validator-v2 zone IPC", check_zone_ipc),
     ("validator-v1 compose", check_v1_compose),
     ("sandboxd Dockerfile", check_dockerfile),
     ("rootfs digest build", check_rootfs_digest_build),
