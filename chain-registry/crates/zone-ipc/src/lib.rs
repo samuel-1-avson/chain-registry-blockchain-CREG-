@@ -1175,6 +1175,22 @@ fn is_operator_request_allowed(local_zone: ZoneId, req: &ZoneRequest) -> bool {
     }
 }
 
+/// Whether a frame's declared sender must be refused because it is not bound to
+/// the kernel-attested peer UID.
+///
+/// Fails closed: a policy that cannot be evaluated (no peer UID) rejects the
+/// frame instead of skipping the check. Without a policy the legacy behaviour
+/// applies and the caller's UID allowlist has already decided admission.
+fn sender_not_bound(policy: Option<&PeerUidPolicy>, peer_uid: Option<u32>, sender: ZoneId) -> bool {
+    let Some(policy) = policy else {
+        return false;
+    };
+    match peer_uid {
+        Some(uid) => !policy.sender_bound_to(sender, uid),
+        None => true,
+    }
+}
+
 async fn handle_stream<S, F>(
     mut stream: S,
     local_zone: ZoneId,
@@ -1195,11 +1211,7 @@ where
     // 1. Bind the frame's declared sender to the kernel-attested peer UID
     //    before spending work on the MAC. A shared master token lets any zone
     //    derive any link key, so the peer UID is the real boundary.
-    let sender_mismatch = peer_policy
-        .as_deref()
-        .zip(peer_uid)
-        .is_some_and(|(policy, peer_uid)| !policy.sender_bound_to(frame.sender, peer_uid));
-    if sender_mismatch {
+    if sender_not_bound(peer_policy.as_deref(), peer_uid, frame.sender) {
         tracing::warn!(
             zone = %local_zone,
             peer_uid = ?peer_uid,
@@ -1789,6 +1801,32 @@ mod tests {
             token,
         );
         assert!(client.call(1, &ZoneRequest::Health {}).await.is_err());
+    }
+
+    #[test]
+    fn sender_binding_fails_closed_without_a_peer_uid() {
+        let policy = PeerUidPolicy::parse(ZoneId::Sandbox, "consensus=10002").unwrap();
+        assert!(!sender_not_bound(
+            Some(&policy),
+            Some(10_002),
+            ZoneId::Consensus
+        ));
+        assert!(sender_not_bound(
+            Some(&policy),
+            Some(10_004),
+            ZoneId::Consensus
+        ));
+        assert!(sender_not_bound(
+            Some(&policy),
+            Some(10_002),
+            ZoneId::AgentRunner
+        ));
+        // A policy that cannot be evaluated must refuse the frame, not skip it.
+        assert!(sender_not_bound(Some(&policy), None, ZoneId::Consensus));
+        // Without a policy the pre-4a behaviour stands; admission was already
+        // decided by the accept-time UID allowlist.
+        assert!(!sender_not_bound(None, None, ZoneId::Consensus));
+        assert!(!sender_not_bound(None, Some(10_004), ZoneId::Consensus));
     }
 
     #[cfg(unix)]
