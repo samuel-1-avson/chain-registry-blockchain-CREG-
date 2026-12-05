@@ -21,9 +21,9 @@ use validator::ai_agent::{
 use validator::kernel_sandbox::{KernelBehaviorGraphV1, TriggerSpecV1};
 use validator::sandbox::{SandboxConfig, SandboxResult};
 use zone_ipc::{
-    decode_b64, encode_b64, enforce_zone_forbidden_env, ProviderProbeEntryV1,
-    ProviderProbeReportV1, ZoneCapabilitiesV1, ZoneCapabilityReportV1, ZoneEndpoint, ZoneId,
-    ZoneIpcClient, ZoneIpcServer, ZoneKeyring, ZoneRequest, ZoneResponse,
+    decode_b64, encode_b64, enforce_zone_forbidden_env, PeerUidPolicy, ProviderProbeEntryV1,
+    ProviderProbeReportV1, ServerUidPolicy, ZoneCapabilitiesV1, ZoneCapabilityReportV1,
+    ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneIpcServer, ZoneKeyring, ZoneRequest, ZoneResponse,
     AGENT_RUNNER_FORBIDDEN_ENV,
 };
 
@@ -542,16 +542,25 @@ async fn main() -> Result<()> {
 
     let ai_cfg = load_ai_config_with_identity()?;
     let proxy = Arc::new(LlmProxy::new_http(ai_cfg));
+    let server_uids = ServerUidPolicy::from_env(ZoneId::AgentRunner)?;
     let sandbox_client = ZoneIpcClient::with_link_key(
         ZoneId::AgentRunner,
         ZoneId::Sandbox,
         sandbox_ep,
         sandbox_link_key,
-    );
+    )
+    .with_server_uid_policy(server_uids.as_ref());
     let replay_exec = Arc::new(ZoneIpcReplayExecutor::new(sandbox_client));
     let runner = Arc::new(AgentRunner::with_replay_executor(proxy, replay_exec));
 
-    let server = ZoneIpcServer::bind_with_keyring(ZoneId::AgentRunner, endpoint, keyring).await?;
+    let peer_policy = PeerUidPolicy::from_env(ZoneId::AgentRunner)?;
+    let server = ZoneIpcServer::bind_with_keyring_and_peer_policy(
+        ZoneId::AgentRunner,
+        endpoint,
+        keyring,
+        peer_policy,
+    )
+    .await?;
     tracing::info!(
         ipc = %bind_addr,
         sandbox_ipc = %sandbox_addr,

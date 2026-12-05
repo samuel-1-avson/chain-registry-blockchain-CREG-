@@ -7,8 +7,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use zone_ipc::{
-    encode_b64, ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneIpcToken, ZoneLinkKey, ZoneRequest,
-    ZoneResponse,
+    encode_b64, ServerUidPolicy, ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneIpcToken, ZoneLinkKey,
+    ZoneRequest, ZoneResponse,
 };
 
 use super::tools::SandboxReplayExecutor;
@@ -110,10 +110,8 @@ pub fn from_env() -> Result<ZoneIpcReplayExecutor> {
             master.derive_link_key(ZoneId::Consensus, ZoneId::Sandbox)
         }
     };
-    Ok(ZoneIpcReplayExecutor::new(ZoneIpcClient::with_link_key(
-        ZoneId::Consensus,
-        ZoneId::Sandbox,
-        endpoint,
-        link_key,
-    )))
+    Ok(ZoneIpcReplayExecutor::new(
+        ZoneIpcClient::with_link_key(ZoneId::Consensus, ZoneId::Sandbox, endpoint, link_key)
+            .with_server_uid_policy(ServerUidPolicy::from_env(ZoneId::Consensus)?.as_ref()),
+    ))
 }

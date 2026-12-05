@@ -43,7 +43,8 @@ use tokio::sync::Mutex;
 use validator::kernel_sandbox::TriggerSpecV1;
 use validator::sandbox::SandboxResult;
 use zone_ipc::{
-    ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneIpcToken, ZoneLinkKey, ZoneRequest, ZoneResponse,
+    ServerUidPolicy, ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneIpcToken, ZoneLinkKey, ZoneRequest,
+    ZoneResponse,
 };
 
 /// Environment switch for the feature. Unset (the default) means off.
@@ -200,8 +201,10 @@ impl Zone3WitnessReplayBackend {
         };
         let inbox = std::env::var("CREG_SANDBOX_INBOX_DIR")
             .unwrap_or_else(|_| "/var/lib/creg-sandbox/inbox".into());
+        let server_uids = ServerUidPolicy::from_env(ZoneId::Consensus)?;
         Ok(Self::new(
-            ZoneIpcClient::with_link_key(ZoneId::Consensus, ZoneId::Sandbox, endpoint, link_key),
+            ZoneIpcClient::with_link_key(ZoneId::Consensus, ZoneId::Sandbox, endpoint, link_key)
+                .with_server_uid_policy(server_uids.as_ref()),
             inbox,
         ))
     }
