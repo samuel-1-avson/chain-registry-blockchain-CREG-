@@ -110,6 +110,11 @@ services:
       # profile plus the user namespace.
       - seccomp=${CREG_SANDBOX_DOCKER_SECCOMP:-./config/sandbox/zone3-docker-seccomp.json}
       - apparmor=${CREG_SANDBOX_APPARMOR_PROFILE:-creg-zone3-sandbox}
+      # P4 4b: lets nsjail mount the jail's own procfs (the kernel refuses it
+      # under Docker's /proc masks). nsjail-seccomp.cfg re-applies the masks
+      # inside the jail and zone3-apparmor.profile denies the same paths.
+      # Never add this to another service.
+      - systempaths=unconfined
     # Resource backstops; the jail's own rlimits/cgroup scope remain primary.
     pids_limit: 512
     mem_limit: 2g
