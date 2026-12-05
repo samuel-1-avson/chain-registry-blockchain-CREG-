@@ -1012,7 +1012,20 @@ impl ZoneIpcServer {
                     }
                 }
                 if path.exists() {
-                    let _ = std::fs::remove_file(&path);
+                    if let Err(err) = std::fs::remove_file(&path) {
+                        // A sticky socket directory stops one zone unlinking
+                        // another zone's socket. That is the point of the bit,
+                        // but it also means a socket left by a previous UID
+                        // (the documented CREG_SANDBOX_UID rollback) cannot be
+                        // replaced here. Say so instead of letting bind() report
+                        // a bare EADDRINUSE.
+                        bail!(
+                            "cannot replace stale Unix socket {} ({err}); if it belongs to \
+                             another UID (a CREG_SANDBOX_UID change), remove the IPC volume \
+                             or the socket file first",
+                            path.display()
+                        );
+                    }
                 }
                 let unix = tokio::net::UnixListener::bind(&path).with_context(|| {
                     format!(
