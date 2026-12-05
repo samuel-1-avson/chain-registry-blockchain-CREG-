@@ -144,14 +144,20 @@ only; without it, package runs fail closed with `SB-ENGINE-FAILED`.
 The four v2 zones share the `creg_zone_ipc` volume, and its directory is
 `3770 root:creg-ipc` (sticky). A sticky directory deliberately stops one zone
 unlinking another zone's socket, so **changing `CREG_SANDBOX_UID` (including the
-documented rollback to 10003) requires removing that volume first**:
+documented rollback to 10003) requires removing that volume first**, then
+starting all four zones with the new value (consensusd and the agent runner pin
+sandboxd's UID):
 
 ```bash
-docker compose -p <project> down -v      # or: docker volume rm <project>_creg_zone_ipc
+docker compose -p <project> down                 # containers only; keeps every volume
+docker volume rm <project>_creg_zone_ipc         # the IPC socket volume only
 ```
 
-Without it, sandboxd refuses to start and says why (`cannot replace stale Unix
-socket …`). The same applies after a rollback when returning to the default UID.
+Do not use `down -v`: it also deletes the chain data, rootfs and sandbox inbox
+volumes. Without the volume removal, sandboxd refuses to start and says why
+(`cannot replace stale Unix socket …`). The same applies after a rollback when
+returning to the default UID. Full sequence:
+[OPS_HARDENING_RUNBOOK.md](../../docs/OPS_HARDENING_RUNBOOK.md) 5.
 
 ---
 

@@ -157,9 +157,10 @@ P2P/REST rate limiting.
 
 ## 5. Zone 3 sandbox deployment hardening (P4-03 / P4-04)
 
-The two-container validator deployment runs `creg-consensusd` (Zone 2) and
-`creg-sandboxd` (Zone 3) from `docker-compose.validator-v2.yml`. Zone 3 is
-unprivileged and is the only service that executes package code.
+The four-zone validator deployment, `docker-compose.validator-v2.yml`, runs
+`creg-gateway` (Zone 1), `creg-consensusd` (Zone 2), `creg-sandboxd` (Zone 3)
+and `creg-agent-runner` (Zone 4). Zone 3 is unprivileged and is the only service
+that executes package code.
 
 ### Host prerequisites
 
@@ -200,7 +201,7 @@ are unrestricted by default on 22.04) or deploy on Ubuntu 24.04 / AppArmor 4.x.
 `verify-host-matrix.sh` reports this as an `apparmor-parser` failure rather
 than letting the container fail at start.
 
-### Start the two-container deployment
+### Start the four-zone deployment
 
 ```bash
 cd chain-registry
@@ -236,14 +237,29 @@ needs; `bpf`, `keyctl`, `io_uring` and module syscalls remain blocked.
 | `require` (`1`/`true`) | Fail startup if the dedicated mapping cannot be established | public validators |
 | `off` (`0`/`false`) | Run the jail as the daemon UID (rollback) | incident rollback / incompatible host |
 
-Rollback without changing files:
+Rollback without changing files. The zones' Unix sockets live on the shared
+`creg_zone_ipc` volume, whose directory is sticky (`3770 root:creg-ipc`), and
+consensusd and the agent runner pin sandboxd's UID through
+`CREG_ZONE_IPC_SERVER_UIDS=sandbox=${CREG_SANDBOX_UID}`. A UID change therefore
+restarts all four zones on a fresh IPC volume. Recreating only `creg-sandboxd`
+fails: sandboxd refuses to replace the old UID's socket, and the other zones
+would still expect UID 200000.
 
 ```bash
+docker compose -f docker-compose.validator-v2.yml down   # containers only; volumes are kept
+docker volume rm <project>_creg_zone_ipc                  # the IPC socket volume only
 # Disable newuidmap policy and return the daemon to UID 10003 (the image's
 # original sandbox principal); the inbox group is retained in compose.
 CREG_SANDBOX_UID_MAP=off CREG_SANDBOX_UID=10003 CREG_SANDBOX_GID=10003 \
-  docker compose -f docker-compose.validator-v2.yml up -d creg-sandboxd
+  docker compose -f docker-compose.validator-v2.yml up -d
 ```
+
+`<project>` is the compose project name (`docker compose ls`). Do not use
+`down -v` here: it also deletes `creg_chain_data`, `creg_rootfs` and
+`creg_sandbox_inbox`. Return to the default UID with the same three commands
+without the variables. P4 run 5 checked the outcome on a disposable host:
+sandboxd up as UID 10003, consensusd pinning `sandbox=10003`, and every socket
+re-created (`sandbox-evidence/2026-12-05-p4-live/run5-committed-4a-4b/`).
 
 To use the optional `newuidmap` path instead of the high-UID container, run
 sandboxd as `10003`, add `cap_add: [SETUID, SETGID]`, set
@@ -257,14 +273,19 @@ docker compose -f docker-compose.validator-v2.yml config >/tmp/creg-compose.yml
 grep -A8 'creg-sandboxd:' /tmp/creg-compose.yml
 SANDBOX_ID="$(docker compose -f docker-compose.validator-v2.yml ps -q creg-sandboxd)"
 docker inspect "$SANDBOX_ID" --format \
-  '{{.HostConfig.Privileged}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.Config.SecurityOpt}}'
+  '{{.HostConfig.Privileged}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{.HostConfig.MaskedPaths}}'
 docker logs "$SANDBOX_ID" --tail 50 | grep -E 'sandbox UID isolation|network'
 ```
 
-Expected: `false true [ALL] [no-new-privileges:true seccomp=... apparmor=...]`, an
-`sandbox UID isolation` line naming UID 200000, and no package/AI keys in the
-sandboxd environment (`docker inspect --format '{{json .Config.Env}}'` must not
-contain `CREG_VALIDATOR_KEY`, LLM keys or the master IPC token).
+Expected: `false true [ALL] [no-new-privileges:true seccomp=... apparmor=...] []`.
+The empty `MaskedPaths` comes from `systempaths=unconfined`, which only
+`creg-sandboxd` may set (P4 4b); every other service keeps Docker's masks. Also
+expect a `sandbox UID isolation` line naming UID 200000, and no validator, Vault
+or LLM keys in the sandboxd environment (`docker inspect --format '{{json .Config.Env}}'`
+must not contain `CREG_VALIDATOR_KEY`, `VAULT_TOKEN` or LLM API keys; sandboxd
+refuses to start if it does). sandboxd does receive the shared
+`CREG_ZONE_IPC_TOKEN`, as every zone does today, which is why the kernel-attested
+peer UID rather than the token separates the zones.
 
 ### Still requires a live host
 
@@ -276,9 +297,16 @@ Static checks cannot prove these; record evidence from each host type:
   Desktop/WSL2, the GCP image and stock Ubuntu 24.04.
 - The shared inbox volume ownership (`10002:200000`, mode `2770`) survives
   volume creation and upgrades from an older deployment.
-- Zone IPC peer-UID authorization between the four containers (current
-  `zone-ipc` defaults to the server's own euid; the v2 compose needs a live
-  two-container replay to confirm the deployment's authorized UID list).
+- Zone IPC peer-UID authorization between the four containers. Each server
+  admits only the caller UIDs in `CREG_ZONE_IPC_PEER_UIDS`, and each client pins
+  the server's UID through `CREG_ZONE_IPC_SERVER_UIDS`. Verified once on a
+  disposable Ubuntu 24.04 host
+  (`sandbox-evidence/2026-12-05-p4-live/run5-committed-4a-4b/`); Docker
+  Desktop/WSL2 and the GCP image still need a run, and the `#[cfg(unix)]` socket
+  tests in `crates/zone-ipc` have not yet run on Linux.
+- The jail cannot read sandboxd's environment (including `CREG_ZONE_IPC_TOKEN`)
+  or see its processes. Not yet shown: the run-5 in-jail probe listed no PIDs
+  at all, so its negative environment check is not conclusive.
 - `/dev/kvm` access if Firecracker Tier 1 is enabled.
 
 ---
