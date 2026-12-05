@@ -9,9 +9,9 @@ use common::ChainSpec;
 use node::normalized_validator_key;
 use std::path::Path;
 use zone_ipc::{
-    encode_b64, enforce_zone_forbidden_env, ZoneCapabilitiesV1, ZoneCapabilityReportV1,
-    ZoneEndpoint, ZoneId, ZoneIpcServer, ZoneKeyring, ZoneRequest, ZoneResponse,
-    CONSENSUS_FORBIDDEN_ENV,
+    encode_b64, enforce_zone_forbidden_env, PeerUidPolicy, ZoneCapabilitiesV1,
+    ZoneCapabilityReportV1, ZoneEndpoint, ZoneId, ZoneIpcServer, ZoneKeyring, ZoneRequest,
+    ZoneResponse, CONSENSUS_FORBIDDEN_ENV,
 };
 
 #[derive(Clone)]
@@ -194,7 +194,14 @@ async fn main() -> Result<()> {
         std::env::var("CREG_CONSENSUS_IPC_ADDR").unwrap_or_else(|_| "127.0.0.1:19002".into());
     let endpoint = ZoneEndpoint::parse(&bind_addr)?;
     let info = ConsensusDaemonInfo::from_env();
-    let server = ZoneIpcServer::bind_with_keyring(ZoneId::Consensus, endpoint, keyring).await?;
+    let peer_policy = PeerUidPolicy::from_env(ZoneId::Consensus)?;
+    let server = ZoneIpcServer::bind_with_keyring_and_peer_policy(
+        ZoneId::Consensus,
+        endpoint,
+        keyring,
+        peer_policy,
+    )
+    .await?;
 
     tracing::info!(
         ipc = %bind_addr,

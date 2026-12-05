@@ -3018,7 +3018,13 @@ mod tests {
     #[test]
     fn shipped_config_keeps_tmp_bounded_and_proc_mounted() {
         let cfg = shipped_policy();
-        assert!(cfg.contains("mount_proc: true"));
+        // nsjail 3.4 appends its built-in procfs mount after every other
+        // mount, which would cover the masks; the jail's own procfs is
+        // mounted explicitly instead (P4 blocker 4b).
+        assert!(cfg.contains("mount_proc: false"));
+        assert!(cfg.contains("dst: \"/proc\""));
+        assert!(cfg.contains("fstype: \"proc\""));
+        assert!(cfg.contains("dst: \"/proc/interrupts\""));
         assert!(cfg.contains("size=256m"));
     }
 
@@ -3365,6 +3371,10 @@ mod tests {
         assert!(
             !apparmor.lines().any(|line| line.trim() == "deny mount,"),
             "the sandbox profile must not inherit docker-default's deny mount"
+        );
+        assert!(
+            apparmor.contains("deny @{PROC}/{interrupts"),
+            "the sandbox profile must deny Docker's masked /proc files inside the jail"
         );
     }
 }

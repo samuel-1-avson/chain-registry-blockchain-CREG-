@@ -1,0 +1,2 @@
+2026-12-05T10:00:28.576747Z  INFO validator::kernel_sandbox::nsjail: sandbox UID isolation active: sandboxd already runs as dedicated UID 200000; nsjail maps guest 99999 to it outside_uid=200000
+2026-12-05T10:00:31.211349Z ERROR validator::sandbox: Tier 2 nsjail is installed but its self-test failed; packages will not execute: runChild():486 Launching child process failed

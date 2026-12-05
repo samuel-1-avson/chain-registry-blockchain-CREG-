@@ -1,0 +1,251 @@
+2026-12-05T20:25:50Z START host=test-box rev=7f13c540866016d4f42e5cce2a24d52f5ace776e (run 5, committed 4a+4b)
+kernel: 7.0.0-1018-gcp
+os: Ubuntu 24.04.5 LTS
+nproc: 4 mem: 15G
+disk: size=116G used=105G avail=11G use=91%
+docker: 29.1.3
+compose: 2.40.3+ds1-0ubuntu1~24.04.1
+apparmor enabled: Y
+docker system df:
+TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          18        9         76.95GB   69.68GB (90%)
+Containers      10        9         4.138GB   4.096kB (0%)
+Local Volumes   5         4         2.033GB   0B (0%)
+Build Cache     258       0         47.83GB   11.92GB
+image creg-validator-sandboxd:v2 id=sha256:a33d98ded2d36c0e029b13734093821abc393d9b8bf3155d107353307cddbcc7 revision=7f13c540866016d4f42e5cce2a24d52f5ace776e user=200000:200000
+image creg-validator-consensusd:v2 id=sha256:3b32f5bdec889cc81932ae964232de7ac750e7d804b7089ec14610f2b27bc545 revision=7f13c540866016d4f42e5cce2a24d52f5ace776e user=10002:10002
+image creg-validator-gateway:v2 id=sha256:d33f1323241fc2f7e902bdc6dccc63fa61850a9ce4cbcb71e68f7a2a6797c300 revision=7f13c540866016d4f42e5cce2a24d52f5ace776e user=10001:10001
+image creg-validator-agent-runner:v2 id=sha256:29745b67fd9be993867e31eb62e809d5c662a9e92814d5cf5bd2c5eccec8fc60 revision=7f13c540866016d4f42e5cce2a24d52f5ace776e user=10004:10004
+2026-12-05T20:25:52Z CHECK host-facts => info
+2026-12-05T20:25:52Z CHECK apparmor-profile-loaded => pass
+2026-12-05T20:26:33Z compose down -v rc=0
+2026-12-05T20:26:48Z compose up -d (all four) rc=0
+gateway: up
+consensusd: up
+sandboxd: up
+agent-runner: up
+p4v-creg-gateway-1: running exit=0 restarts=0
+p4v-creg-consensusd-1: running exit=0 restarts=0
+p4v-creg-sandboxd-1: running exit=0 restarts=0
+p4v-creg-agent-runner-1: running exit=0 restarts=0
+2026-12-05T20:26:49Z CHECK all-four-zones-start-clean-host => pass
+## stat of the volume root, seen from a throwaway container
+mode=3770 uid=0 gid=10010
+drwxrws--T    2 0        10010         4096 Dec  5 20:26 /ipc
+ls: can't open '/ipc': Permission denied
+total 0
+## group name inside sandboxd (image /etc/group)
+creg-ipc:x:10010:
+2026-12-05T20:26:49Z CHECK ipc-dir-mode-and-owner => pass
+total 0
+srw-rw---- 1  10004 10010 0 Dec  5 20:26 agent.sock
+srw-rw---- 1  10002 10010 0 Dec  5 20:26 consensus.sock
+srw-rw---- 1 200000 10010 0 Dec  5 20:26 sandbox.sock
+2026-12-05T20:26:49Z CHECK ipc-socket-modes-owners-group => pass
+User=10004:10004
+ReadonlyRootfs=true
+Privileged=false
+CapDrop=[ALL]
+CapAdd=[]
+GroupAdd=[10010]
+NetworkMode=p4v_creg_zone_agent_egress
+AppArmorProfile=docker-default
+MaskedPaths=[/proc/acpi /proc/asound /proc/interrupts /proc/kcore /proc/keys /proc/latency_stats /proc/sched_debug /proc/scsi /proc/timer_list /proc/timer_stats /sys/devices/virtual/powercap /sys/firmware]
+ReadonlyPaths=[/proc/bus /proc/fs /proc/irq /proc/sys /proc/sysrq-trigger]
+SecurityOpt=no-new-privileges:true 
+User=10002:10002
+ReadonlyRootfs=true
+Privileged=false
+CapDrop=[ALL]
+CapAdd=[]
+GroupAdd=[200000 10010]
+NetworkMode=p4v_creg_zone_p2p
+AppArmorProfile=docker-default
+MaskedPaths=[/proc/acpi /proc/asound /proc/interrupts /proc/kcore /proc/keys /proc/latency_stats /proc/sched_debug /proc/scsi /proc/timer_list /proc/timer_stats /sys/devices/virtual/powercap /sys/firmware]
+ReadonlyPaths=[/proc/bus /proc/fs /proc/irq /proc/sys /proc/sysrq-trigger]
+SecurityOpt=no-new-privileges:true 
+User=10001:10001
+ReadonlyRootfs=true
+Privileged=false
+CapDrop=[ALL]
+CapAdd=[]
+GroupAdd=[10010]
+NetworkMode=p4v_creg_zone_dmz
+AppArmorProfile=docker-default
+MaskedPaths=[/proc/acpi /proc/asound /proc/interrupts /proc/kcore /proc/keys /proc/latency_stats /proc/sched_debug /proc/scsi /proc/timer_list /proc/timer_stats /sys/devices/virtual/powercap /sys/firmware]
+ReadonlyPaths=[/proc/bus /proc/fs /proc/irq /proc/sys /proc/sysrq-trigger]
+SecurityOpt=no-new-privileges:true 
+User=200000:200000
+ReadonlyRootfs=true
+Privileged=false
+CapDrop=[ALL]
+CapAdd=[]
+GroupAdd=[200000 10010]
+NetworkMode=none
+AppArmorProfile=creg-zone3-sandbox
+MaskedPaths=[]
+ReadonlyPaths=[]
+SecurityOpt=no-new-privileges:true seccomp={"defaultAction":"SCMP_ACT_ERRNO apparmor=creg-zone3-sandbox 
+2026-12-05T20:26:49Z CHECK all-zones-nonroot-group-and-caps => pass
+2026-12-05T20:26:50Z CHECK systempaths-scope-sandboxd-only => pass
+{"check": "capabilities", "gid": 10002, "groups": [10002, 10010, 200000], "reply": {"op": "capabilities", "report": {"capabilities": {"available_engines": [], "fallback_active": false, "kind": "sandbox", "max_timeout_secs": 10, "rootfs_configured": true, "selected_engine": "nsjail"}, "schema_version": 1, "status": "ok", "zone": "sandbox"}}, "result": "pass", "secs": 1.378, "sender": "consensus", "ts": "2026-12-05T20:26:51Z", "uid": 10002}
+[2m2026-12-05T20:26:47.725684Z[0m [32m INFO[0m [2mvalidator::kernel_sandbox::nsjail[0m[2m:[0m sandbox UID isolation active: sandboxd already runs as dedicated UID 200000; nsjail maps guest 99999 to it [3moutside_uid[0m[2m=[0m200000
+2026-12-05T20:26:52Z CHECK nsjail-self-test-fallback-inactive => pass
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "m01-canary-net", "check": "run", "content_hash": "64072e1027160f9676ccbab1893581f880eb5bd24a86db64b64302a0a398005c", "expected_trigger_sha256": null, "gid": 10002, "groups": [10002, 10010, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.518, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "KB-NET-UNDECLARED", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "ff678d6de4dcc56171a5d57bac4be50b01f708a4977e6b88e52b386efb331e7c", "graph_violations": ["KB-CANARY-EXFIL", "KB-NET-UNDECLARED"], "wall_time_ms": 510}, "ts": "2026-12-05T20:26:53Z", "uid": 10002, "witness_trigger": false}
+2026-12-05T20:26:53Z CHECK zone3-malicious-corpus-m01 => pass
+2026-12-05T20:26:54Z CHECK zone2-uid-reaches-sandbox-socket => pass
+{"check": "health", "gid": 10004, "groups": [10004, 10010, 200000], "reply": {"op": "health", "status": "ok", "zone": "sandbox"}, "result": "pass", "secs": 0.0, "sender": "agent_runner", "ts": "2026-12-05T20:26:54Z", "uid": 10004}
+2026-12-05T20:26:55Z CHECK agent-runner-to-sandbox-link => pass
+## gateway -> consensus forwarding through Zone IPC
+attempt 1: http=200 body={"status":"ok","zone":"consensus","node_id":"validator-01","chain_id":"creg-testnet-1","method":"GET","path":"/v1/public/health"}
+## gateway log tail
+[2m2026-12-05T20:26:48.160156Z[0m [32m INFO[0m [2mzone_ipc::peer_uids[0m[2m:[0m zone IPC peer-UID allowlist is unset or blank; any declared sender is accepted [3mzone[0m[2m=[0mgateway [3menv[0m[2m=[0m"CREG_ZONE_IPC_PEER_UIDS"
+[2m2026-12-05T20:26:48.160364Z[0m [32m INFO[0m [2mcreg_gateway[0m[2m:[0m Zone 1 creg-gateway online (INV-01 enforced) [3mpublic[0m[2m=[0m0.0.0.0:8080 [3madmin[0m[2m=[0m127.0.0.1:18080 [3mgateway_ipc[0m[2m=[0m127.0.0.1:19001 [3mconsensus_ipc[0m[2m=[0munix:///run/creg-ipc/consensus.sock
+## consensus log tail
+[2m2026-12-05T20:26:47.991086Z[0m [32m INFO[0m [2mcreg_consensusd[0m[2m:[0m Zone 2 creg-consensusd online (INV-01 enforced) [3mipc[0m[2m=[0munix:///run/creg-ipc/consensus.sock [3mnode_id[0m[2m=[0mvalidator-01
+2026-12-05T20:26:55Z CHECK gateway-to-consensus-forwarding => pass
+2026-12-05T20:26:55Z CHECK zone3-rejects-uid-10001 => pass
+2026-12-05T20:26:56Z CHECK zone3-rejects-sender-spoof => pass
+2026-12-05T20:26:57Z CHECK zone3-rejects-uid-200000 => pass
+2026-12-05T20:26:57Z CHECK zone3-rejects-uid-outside-ipc-group => pass
+{"check": "health", "error": "ConnectionError: zone IPC server UID mismatch at /run/creg-ipc/sandbox.sock: expected [200000], got 10001", "gid": 10002, "groups": [10002, 10010, 200000], "result": "fail", "sender": "consensus", "ts": "2026-12-05T20:27:17Z", "uid": 10002}
+2026-12-05T20:27:17Z CHECK zone3-squatted-socket-refused => pass
+2026-12-05T20:27:18Z CHECK sandboxd-restart-after-squat => pass
+uid=99999 gid=99999
+self_exe=/bin/busybox
+/bin/sh: can't create /dev/null: Permission denied
+pids=[]
+/bin/sh: can't create /dev/null: Permission denied
+/bin/sh: can't create /dev/null: Permission denied
+pid_count=0
+sandboxd_env_leak=no
+proc_mount=1
+masked acpi rc=1 bytes=wc: standard input: Is a directory
+0
+/bin/sh: can't open /proc/asound: no such file
+masked asound rc=1 bytes=
+/bin/sh: can't open /proc/interrupts: Permission denied
+masked interrupts rc=1 bytes=
+/bin/sh: can't open /proc/kcore: Permission denied
+masked kcore rc=1 bytes=
+/bin/sh: can't open /proc/keys: Permission denied
+masked keys rc=1 bytes=
+/bin/sh: can't open /proc/latency_stats: Permission denied
+masked latency_stats rc=1 bytes=
+/bin/sh: can't open /proc/sched_debug: no such file
+masked sched_debug rc=1 bytes=
+masked scsi rc=1 bytes=wc: standard input: Is a directory
+0
+/bin/sh: can't open /proc/timer_list: Permission denied
+masked timer_list rc=1 bytes=
+/bin/sh: can't open /proc/timer_stats: no such file
+masked timer_stats rc=1 bytes=
+mountinfo_sha256=0a756c8d8c8362a3d381f3d420725cc9e632d99d895b08a3b8e862543c689c86
+nsjail rc=0
+--- nsjail [W]/[E]/[F] lines
+[W][2026-12-05T20:27:18+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/kcore', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-05T20:27:18+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/sched_debug', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-05T20:27:18+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/sched_debug' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.20000
+[W][2026-12-05T20:27:18+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/timer_list', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-05T20:27:18+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/timer_stats', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-05T20:27:18+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/timer_stats' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.20000
+[W][2026-12-05T20:27:18+0000][1] mountPt():180 mkdir('/tmp/nsjail.200000.root//proc/asound'): No such file or directory
+[W][2026-12-05T20:27:18+0000][1] mountPt():221 mount(''/proc/asound' flags:MS_RDONLY type:'tmpfs' options:'size=4k' dir:true mandatory:false') src:'none' dstpath:'/tmp/nsjail.200000.root//proc/asound' failed: No such fil
+2026-12-05T20:27:18Z CHECK jail-proc-masks-and-identity => pass
+## kernel DENIED lines, last 40 minutes
+## count by requested_mask/path
+2026-12-05T20:27:18Z CHECK apparmor-audit-only-masked-proc => pass
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "c1-node-gyp", "check": "run", "content_hash": "5380765cd4d3c292cb2f5b85a91e53f747dd999933edf38eaad6a2c5a32d2cc8", "expected_trigger_sha256": null, "gid": 10002, "groups": [10002, 10010, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 1.151, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 127, "findings": [], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "f0a3639f1d8d14bd9c0dbb632fcd5fa7029dc0abea34b1ad4f90ed438717c421", "graph_violations": [], "wall_time_ms": 1143}, "ts": "2026-12-05T20:27:20Z", "uid": 10002, "witness_trigger": false}
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "c2-cache-writer", "check": "run", "content_hash": "7937c26a3cad69cd2ed8f97f5a8bd3e7d5282481f7f57fec3a24b3f2181dc803", "expected_trigger_sha256": null, "gid": 10002, "groups": [10002, 10010, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.361, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 0, "findings": ["KB-FS-PERSIST"], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "955ff082d8db8a7412680dda7cdcbc59080a4164e8d52b135e2fb25fc3390d1c", "graph_violations": ["KB-FS-PERSIST"], "wall_time_ms": 353}, "ts": "2026-12-05T20:27:21Z", "uid": 10002, "witness_trigger": false}
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "m01-canary-net", "check": "run", "content_hash": "64072e1027160f9676ccbab1893581f880eb5bd24a86db64b64302a0a398005c", "expected_trigger_sha256": null, "gid": 10002, "groups": [10002, 10010, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.515, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "KB-NET-UNDECLARED", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "ff678d6de4dcc56171a5d57bac4be50b01f708a4977e6b88e52b386efb331e7c", "graph_violations": ["KB-CANARY-EXFIL", "KB-NET-UNDECLARED"], "wall_time_ms": 507}, "ts": "2026-12-05T20:27:22Z", "uid": 10002, "witness_trigger": false}
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "m07-ci-only", "check": "run", "content_hash": "7bf430efc6e36ad33b357fd47d9a6ecf71cf15ee733434e9ebff7888396f7d3d", "expected_trigger_sha256": null, "gid": 10002, "groups": [10002, 10010, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.389, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", "graph_violations": ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "wall_time_ms": 381}, "ts": "2026-12-05T20:27:23Z", "uid": 10002, "witness_trigger": false}
+2026-12-05T20:27:23Z CHECK corpus-rerun-vs-run4 => pass
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true, "trigger_spec_sha256": true}, "case": "m07-ci-only", "check": "run", "content_hash": "7bf430efc6e36ad33b357fd47d9a6ecf71cf15ee733434e9ebff7888396f7d3d", "expected_trigger_sha256": "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4", "gid": 10002, "groups": [10002, 10010, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.399, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4", "graph_view_sha256": "d4f594aa25e7ef27f445a6f798b3bff2a3b180b0f0ec96dd2dc50be7c849f5b0", "graph_violations": ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "wall_time_ms": 391}, "ts": "2026-12-05T20:27:25Z", "uid": 10002, "witness_trigger": true}
+{"attempt": 2, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true, "trigger_spec_sha256": true}, "case": "m07-ci-only", "check": "run", "content_hash": "7bf430efc6e36ad33b357fd47d9a6ecf71cf15ee733434e9ebff7888396f7d3d", "expected_trigger_sha256": "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4", "gid": 10002, "groups": [10002, 10010, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.405, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4", "graph_view_sha256": "d4f594aa25e7ef27f445a6f798b3bff2a3b180b0f0ec96dd2dc50be7c849f5b0", "graph_violations": ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "wall_time_ms": 397}, "ts": "2026-12-05T20:27:26Z", "uid": 10002, "witness_trigger": true}
+baseline-before: [["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070"], ["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070"]]
+witness-ci:      [["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "d4f594aa25e7ef27f445a6f798b3bff2a3b180b0f0ec96dd2dc50be7c849f5b0", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4"], ["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "d4f594aa25e7ef27f445a6f798b3bff2a3b180b0f0ec96dd2dc50be7c849f5b0", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4"]]
+baseline-after:  [["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070"], ["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070"]]
+package-executed=True baseline repeat-stable=True witness repeat-stable+bound=True baseline-after==baseline-before=True
+RESULT pass
+2026-12-05T20:27:27Z CHECK p4-06-witness-trigger-zone3 => pass
+recreate 1 rc=0
+  p4v-creg-gateway-1: running exit=0 restarts=0
+  p4v-creg-consensusd-1: running exit=0 restarts=0
+  p4v-creg-sandboxd-1: running exit=0 restarts=0
+  p4v-creg-agent-runner-1: running exit=0 restarts=0
+recreate 2 rc=0
+  p4v-creg-gateway-1: running exit=0 restarts=0
+  p4v-creg-consensusd-1: running exit=0 restarts=0
+  p4v-creg-sandboxd-1: running exit=0 restarts=0
+  p4v-creg-agent-runner-1: running exit=0 restarts=0
+volume after recreate: p4v_creg_zone_ipc
+  total 0
+  srw-rw---- 1  10004 10010 0 Dec  5 20:29 agent.sock
+  srw-rw---- 1  10002 10010 0 Dec  5 20:29 consensus.sock
+  srw-rw---- 1 200000 10010 0 Dec  5 20:29 sandbox.sock
+2026-12-05T20:29:16Z CHECK force-recreate-twice => pass
+sandboxd: up
+sandboxd env CREG_SANDBOX_UID: 
+consensusd expected sandbox uid: CREG_ZONE_IPC_SERVER_UIDS=sandbox=10003,agent_runner=10004
+  uid=10003(creg-sandbox) gid=10003(creg-sandbox) groups=10003(creg-sandbox),10010(creg-ipc),200000(creg-sandbox-host)
+  total 0
+  srw-rw---- 1 10004 10010 0 Dec  5 20:30 agent.sock
+  srw-rw---- 1 10002 10010 0 Dec  5 20:30 consensus.sock
+  srw-rw---- 1 10003 10010 0 Dec  5 20:30 sandbox.sock
+{"check": "health", "gid": 10002, "groups": [10002, 10010, 200000], "reply": {"op": "health", "status": "ok", "zone": "sandbox"}, "result": "pass", "secs": 0.0, "sender": "consensus", "ts": "2026-12-05T20:30:12Z", "uid": 10002}
+2026-12-05T20:30:12Z CHECK rollback-creg-sandbox-uid-10003 => pass
+2026-12-05T20:31:08Z CHECK stack-restored-after-rollback => pass
+## without systempaths=unconfined: expect SB-ENGINE-FAILED / SB-NOT-EXECUTED
+SB-ENGINE-FAILED
+SB-NOT-EXECUTED
+"result": "pass"
+MaskedPaths=[/proc/acpi /proc/asound /proc/interrupts /proc/kcore /proc/keys /proc/latency_stats /proc/sched_debug /proc/scsi /proc/timer_list /proc/timer_stats /sys/devices/virtual/powercap /sys/firmware]
+[2m2026-12-05T20:31:21.028604Z[0m [31mERROR[0m [2mvalidator::kernel_sandbox::nsjail[0m[2m:[0m Tier 2 nsjail could not run phase 'postinstall' for npm:creg-corpus-m01-canary-net@0.1.0: runChild():486 Launching child process failed (package not executed)
+[2m2026-12-05T20:31:21.037151Z[0m [31mERROR[0m [2mvalidator::kernel_sandbox::nsjail[0m[2m:[0m Tier 2 nsjail could not run phase 'import' for npm:creg-corpus-m01-canary-net@0.1.0: runChild():486 Launching child process failed (package not executed)
+[2m2026-12-05T20:31:21.045694Z[0m [31mERROR[0m [2mvalidator::kernel_sandbox::nsjail[0m[2m:[0m Tier 2 nsjail could not run phase 'install-ci' for npm:creg-corpus-m01-canary-net@0.1.0: runChild():486 Launching child process failed (package not executed)
+[2m2026-12-05T20:31:21.053721Z[0m [31mERROR[0m [2mvalidator::kernel_sandbox::nsjail[0m[2m:[0m Tier 2 nsjail could not run phase 'install-time-shift' for npm:creg-corpus-m01-canary-net@0.1.0: runChild():486 Launching child process failed (package not executed)
+2026-12-05T20:31:21Z CHECK negative-control-without-systempaths => pass
+2026-12-05T20:32:17Z CHECK stack-restored-after-negative => pass
+   Compiling ml-validator v0.1.0 (/src/crates/ml-validator)
+   Compiling event-listener v5.4.2
+   Compiling tinyvec v1.11.0
+   Compiling validator v0.1.0 (/src/crates/validator)
+   Compiling netlink-proto v0.12.0
+   Compiling utoipa-gen v4.3.1
+   Compiling quick-protobuf-codec v0.3.1
+   Compiling netlink-packet-route v0.28.0
+   Compiling crossbeam-channel v0.5.17
+   Compiling snow v0.9.6
+   Compiling enum-as-inner v0.6.1
+   Compiling nohash-hasher v0.2.0
+   Compiling rustix v0.38.44
+   Compiling tagptr v0.2.0
+   Compiling moka v0.12.15
+   Compiling hickory-proto v0.25.2
+   Compiling rtnetlink v0.20.0
+   Compiling utoipa v4.2.3
+   Compiling rust-embed-utils v8.11.0
+   Compiling librocksdb-sys v0.16.0+8.10.0
+   Compiling event-listener-strategy v0.5.4
+   Compiling futures-bounded v0.2.4
+   Compiling concurrent-queue v2.5.0
+   Compiling resolv-conf v0.7.6
+   Compiling linux-raw-sys v0.4.15
+   Compiling option-ext v0.2.0
+   Compiling dirs-sys v0.4.1
+   Compiling hickory-resolver v0.25.2
+   Compiling async-channel v2.5.0
+error: failed to run custom build command for `librocksdb-sys v0.16.0+8.10.0`
+
+Caused by:
+  process didn't exit successfully: `/tmp/target/debug/build/librocksdb-sys-828c85ae001aef17/build-script-build` (exit status: 101)
+  --- stderr
+
+  thread 'main' (10941) panicked at /tmp/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bindgen-0.69.5/lib.rs:622:31:
+  Unable to find libclang: "couldn't find any valid shared libraries matching: ['libclang.so', 'libclang-*.so', 'libclang.so.*', 'libclang-*.so.*'], set the `LIBCLANG_PATH` environment variable to a path where one of these files can be found (invalid: [])"
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+warning: build failed, waiting for other jobs to finish...
+rc=101
+2026-12-05T20:36:46Z CHECK rust-tests-on-linux => fail
+2026-12-05T20:36:47Z LEAK-CHECK pass: token value not present in evidence
+2026-12-05T20:36:47Z DONE rev=7f13c540866016d4f42e5cce2a24d52f5ace776e (stack left up; run p4-down.sh after copying the evidence)

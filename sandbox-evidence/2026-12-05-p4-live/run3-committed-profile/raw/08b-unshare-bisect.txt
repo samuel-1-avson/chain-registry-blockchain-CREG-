@@ -1,0 +1,8 @@
+unshare -U true                                      OK
+unshare -Ur true                                     OK
+unshare -Urm true                                    OK
+unshare -Urn true                                    OK
+unshare -UrC true                                    OK
+unshare -Urp -f true                                 OK
+unshare -Urmp -f --mount-proc true                   FAIL: unshare: mount /proc failed: Operation not permitted
+unshare -Urm sh -c mount -t tmpfs none /tmp && echo tmpfs-ok OK

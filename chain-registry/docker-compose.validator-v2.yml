@@ -4,6 +4,21 @@
 #   - Zone 2 (`creg-consensusd`): UID 10002, P2P + PBFT consensus + signing identity
 #   - Zone 3 (`creg-sandboxd`): UID 200000 (dedicated subuid range), `network_mode: none`, nsjail by default / KVM microVM via opt-in override
 #   - Zone 4 (`creg-agent-runner`): UID 10004, LLM API egress + Zone 3 IPC replay only
+#
+# Zone IPC: all four zones join the shared `creg-ipc` group (GID 10010) and
+# mount the `creg_zone_ipc` volume at /run/creg-ipc (image mode 3770,
+# root:creg-ipc, copied into an empty volume on first use). Each server accepts
+# only the caller UIDs listed in CREG_ZONE_IPC_PEER_UIDS and binds the frame's
+# declared sender to the kernel-attested peer UID; each client pins the server
+# UID through CREG_ZONE_IPC_SERVER_UIDS. Every zone still runs non-root with
+# cap_drop: ALL.
+#
+# Upgrade note: a creg_zone_ipc volume that already contains files (stale
+# sockets or a test marker) keeps its old owner and mode. Remove it before
+# recreating the stack: docker volume rm <project>_creg_zone_ipc
+# A CREG_SANDBOX_UID change (the documented rollback to 10003) needs the same
+# removal: the sticky directory stops the new UID from replacing the old zone's
+# socket, and sandboxd refuses to start rather than bind over it.
 
 services:
   creg-gateway:
@@ -12,6 +27,8 @@ services:
       target: creg-gateway
     image: creg-validator-gateway:v2
     user: "10001:10001"
+    group_add:
+      - "10010"
     read_only: true
     cap_drop:
       - ALL
@@ -28,6 +45,7 @@ services:
       CREG_GATEWAY_ADMIN_LISTEN: 127.0.0.1:18080
       CREG_GATEWAY_ADMIN_TOKEN: ${CREG_GATEWAY_ADMIN_TOKEN}
       CREG_CONSENSUS_IPC_ADDR: unix:///run/creg-ipc/consensus.sock
+      CREG_ZONE_IPC_SERVER_UIDS: "consensus=10002"
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
     volumes:
       - creg_zone_ipc:/run/creg-ipc:rw
@@ -44,8 +62,10 @@ services:
     user: "10002:10002"
     # P4-03: share the sandbox inbox group with sandboxd (200000) without
     # granting either service a privileged UID.
+    # Zone IPC: 10010 allows socket creation in /run/creg-ipc.
     group_add:
       - "200000"
+      - "10010"
     read_only: true
     cap_drop:
       - ALL
@@ -66,6 +86,8 @@ services:
       CREG_SANDBOX_BACKEND: zone3
       CREG_SANDBOX_INBOX_DIR: /var/lib/creg-sandbox/inbox
       CREG_AGENT_IPC_ADDR: unix:///run/creg-ipc/agent.sock
+      CREG_ZONE_IPC_PEER_UIDS: "gateway=10001"
+      CREG_ZONE_IPC_SERVER_UIDS: "sandbox=${CREG_SANDBOX_UID:-200000},agent_runner=10004"
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       # The node reads CREG_VALIDATOR_KEY; CREG_VALIDATOR_PRIVKEY is the old
       # name in this file and is accepted as a fallback.
@@ -96,8 +118,10 @@ services:
     # no setuid newuidmap is needed and cap_drop/no-new-privileges stay intact.
     user: "${CREG_SANDBOX_UID:-200000}:${CREG_SANDBOX_GID:-200000}"
     # Keep the inbox group even when rolling the daemon back to UID 10003.
+    # Zone IPC: 10010 allows socket creation in /run/creg-ipc.
     group_add:
       - "200000"
+      - "10010"
     read_only: true
     network_mode: none
     cap_drop:
@@ -110,6 +134,11 @@ services:
       # profile plus the user namespace.
       - seccomp=${CREG_SANDBOX_DOCKER_SECCOMP:-./config/sandbox/zone3-docker-seccomp.json}
       - apparmor=${CREG_SANDBOX_APPARMOR_PROFILE:-creg-zone3-sandbox}
+      # P4 4b: lets nsjail mount the jail's own procfs (the kernel refuses it
+      # under Docker's /proc masks). nsjail-seccomp.cfg re-applies the masks
+      # inside the jail and zone3-apparmor.profile denies the same paths.
+      # Never add this to another service.
+      - systempaths=unconfined
     # Resource backstops; the jail's own rlimits/cgroup scope remain primary.
     pids_limit: 512
     mem_limit: 2g
@@ -124,6 +153,7 @@ services:
     environment:
       RUST_LOG: ${RUST_LOG:-info}
       CREG_SANDBOX_IPC_ADDR: unix:///run/creg-ipc/sandbox.sock
+      CREG_ZONE_IPC_PEER_UIDS: "consensus=10002,agent_runner=10004"
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       CREG_SANDBOX_ROOTFS: /var/lib/creg-rootfs
       CREG_SANDBOX_ENGINE: ${CREG_SANDBOX_ENGINE:-nsjail}
@@ -145,6 +175,8 @@ services:
       target: creg-agent-runner
     image: creg-validator-agent-runner:v2
     user: "10004:10004"
+    group_add:
+      - "10010"
     read_only: true
     cap_drop:
       - ALL
@@ -156,6 +188,8 @@ services:
       RUST_LOG: ${RUST_LOG:-info}
       CREG_AGENT_IPC_ADDR: unix:///run/creg-ipc/agent.sock
       CREG_SANDBOX_IPC_ADDR: unix:///run/creg-ipc/sandbox.sock
+      CREG_ZONE_IPC_PEER_UIDS: "consensus=10002"
+      CREG_ZONE_IPC_SERVER_UIDS: "sandbox=${CREG_SANDBOX_UID:-200000}"
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       CREG_AI_CONFIG: ${CREG_AI_CONFIG:-/etc/creg/validator-ai.toml}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}

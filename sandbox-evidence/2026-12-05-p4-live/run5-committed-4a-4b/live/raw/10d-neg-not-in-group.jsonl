@@ -1,0 +1,2 @@
+{"check": "health", "error": "PermissionError: [Errno 13] Permission denied", "gid": 10005, "groups": [10005, 200000], "result": "fail", "sender": "consensus", "ts": "2026-12-05T20:26:57Z", "uid": 10005}
+exit=1 expected=EACCES (uid outside group 10010) pass=1

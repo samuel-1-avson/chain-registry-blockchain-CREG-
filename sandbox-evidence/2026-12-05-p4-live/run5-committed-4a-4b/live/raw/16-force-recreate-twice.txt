@@ -1,0 +1,15 @@
+recreate 1 rc=0
+  p4v-creg-gateway-1: running exit=0 restarts=0
+  p4v-creg-consensusd-1: running exit=0 restarts=0
+  p4v-creg-sandboxd-1: running exit=0 restarts=0
+  p4v-creg-agent-runner-1: running exit=0 restarts=0
+recreate 2 rc=0
+  p4v-creg-gateway-1: running exit=0 restarts=0
+  p4v-creg-consensusd-1: running exit=0 restarts=0
+  p4v-creg-sandboxd-1: running exit=0 restarts=0
+  p4v-creg-agent-runner-1: running exit=0 restarts=0
+volume after recreate: p4v_creg_zone_ipc
+  total 0
+  srw-rw---- 1  10004 10010 0 Dec  5 20:29 agent.sock
+  srw-rw---- 1  10002 10010 0 Dec  5 20:29 consensus.sock
+  srw-rw---- 1 200000 10010 0 Dec  5 20:29 sandbox.sock

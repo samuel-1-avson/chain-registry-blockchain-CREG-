@@ -1,0 +1,10 @@
+User=10002:10002 GroupAdd=[200000] ReadonlyRootfs=true CapDrop=[ALL] NetworkMode=p4v_creg_zone_p2p AppArmorProfile=docker-default
+id: uid=10002(creg-consensus) gid=10002(creg-consensus) groups=10002(creg-consensus),200000(creg-sandbox-host)
+CapEff:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+drwxrws--T 2 root           creg-sandbox-host 4096 Dec  5 10:01 /run/creg-ipc
+drwxrws--- 2 creg-consensus creg-sandbox-host 4096 Dec  5 06:28 /var/lib/creg-sandbox/inbox
+total 0
+srw------- 1 creg-consensus creg-sandbox-host 0 Dec  5 10:01 consensus.sock
+srw------- 1         200000 creg-sandbox-host 0 Dec  5 10:00 sandbox.sock

@@ -1,0 +1,8 @@
+gateway: up
+consensusd: up
+sandboxd: up
+agent-runner: up
+p4v-creg-gateway-1: running exit=0 restarts=0
+p4v-creg-consensusd-1: running exit=0 restarts=0
+p4v-creg-sandboxd-1: running exit=0 restarts=0
+p4v-creg-agent-runner-1: running exit=0 restarts=0

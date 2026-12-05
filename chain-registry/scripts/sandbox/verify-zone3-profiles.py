@@ -23,11 +23,14 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parents[2]
 
 SECCOMP = BASE / "config" / "sandbox" / "zone3-docker-seccomp.json"
+NSJAIL_CFG = BASE / "config" / "sandbox" / "nsjail-seccomp.cfg"
 APPARMOR = BASE / "config" / "sandbox" / "zone3-apparmor.profile"
 COMPOSE_V2 = BASE / "docker-compose.validator-v2.yml"
 COMPOSE_V1 = BASE / "docker-compose.validator.yml"
 FIRECRACKER_OVERRIDE = BASE / "docker-compose.validator-v2.firecracker.yml"
 DOCKERFILE = BASE / "Dockerfile"
+ROOTFS_DIGESTS = BASE / "config" / "sandbox" / "rootfs-digests.py"
+NSJAIL_RS = BASE / "crates" / "validator" / "src" / "kernel_sandbox" / "nsjail.rs"
 LAUNCH_SH = BASE / "testnet" / "start-external-validator.sh"
 LAUNCH_PS1 = BASE / "testnet" / "start-external-validator.ps1"
 
@@ -60,6 +63,24 @@ FORBIDDEN_UNCONDITIONAL = {
 X86_ARCHES = {"amd64", "x86_64", "x86", "x32"}
 
 AA_REQUIRED_RULES = ("userns,", "mount,", "pivot_root,", "umount,", "capability,", "file,", "network,")
+
+# Docker's default MaskedPaths under /proc (moby daemon/oci_linux.go). The
+# jail re-applies the same list because creg-sandboxd runs with
+# systempaths=unconfined, so the container-level masks are gone.
+DOCKER_MASKED_PROC = (
+    "acpi",
+    "asound",
+    "interrupts",
+    "kcore",
+    "keys",
+    "latency_stats",
+    "sched_debug",
+    "scsi",
+    "timer_list",
+    "timer_stats",
+)
+DOCKER_MASKED_PROC_DIRS = {"acpi", "asound", "scsi"}
+SYSTEMPATHS = "systempaths=unconfined"
 
 
 def read(path: Path) -> str:
@@ -150,6 +171,135 @@ def check_seccomp() -> list[str]:
     return seccomp_errors(profile)
 
 
+def _strip_cfg_comments(text: str) -> str:
+    """Drop protobuf-text comments; no string value in this cfg has a '#'."""
+    return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+
+
+def _cfg_value(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1]
+    return value
+
+
+CFG_FIELD = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*?)\s*$", re.MULTILINE)
+CFG_MOUNT = re.compile(r"mount\s*\{([^}]*)\}", re.DOTALL)
+
+
+def parse_nsjail_mounts(text: str) -> list[dict[str, str]]:
+    """Config `mount { ... }` blocks, in file order, as raw field maps."""
+    return [
+        {key: value for key, value in CFG_FIELD.findall(body)}
+        for body in CFG_MOUNT.findall(_strip_cfg_comments(text))
+    ]
+
+
+def nsjail_proc_errors(text: str) -> list[str]:
+    """The jail must mount its own /proc explicitly and re-apply Docker's masks.
+
+    nsjail 3.4 appends its built-in procfs mount after every config and
+    command-line mount, so `mount_proc: true` would hide any mask written
+    here. With `mount_proc: false` the explicit /proc entry is the jail's only
+    procfs, and the masks that follow it survive.
+    """
+    errors: list[str] = []
+    stripped = _strip_cfg_comments(text)
+    mount_proc = re.findall(r"^\s*mount_proc\s*:\s*(\w+)", stripped, re.MULTILINE)
+    if mount_proc != ["false"]:
+        errors.append(
+            "nsjail cfg must set exactly one `mount_proc: false` "
+            "(nsjail appends its own procfs mount after all other mounts)"
+        )
+    mounts = parse_nsjail_mounts(stripped)
+    proc_index: int | None = None
+    for index, mount in enumerate(mounts):
+        if (
+            _cfg_value(mount.get("dst")) == "/proc"
+            and _cfg_value(mount.get("fstype")) == "proc"
+        ):
+            if proc_index is not None:
+                errors.append("nsjail cfg must mount /proc exactly once")
+            proc_index = index
+    if proc_index is None:
+        errors.append('nsjail cfg must mount /proc explicitly (dst "/proc", fstype "proc")')
+    else:
+        proc = mounts[proc_index]
+        if proc.get("rw") == "true":
+            errors.append("nsjail cfg must mount /proc read-only")
+        if proc.get("mandatory") == "false":
+            errors.append(
+                "nsjail cfg /proc mount must be mandatory so a host that cannot "
+                "mount it fails closed"
+            )
+
+    for name in DOCKER_MASKED_PROC:
+        dst = f"/proc/{name}"
+        found = [
+            (index, mount)
+            for index, mount in enumerate(mounts)
+            if _cfg_value(mount.get("dst")) == dst
+        ]
+        if not found:
+            errors.append(f"nsjail cfg must mask Docker's {dst} inside the jail")
+            continue
+        index, mount = found[0]
+        if proc_index is not None and index < proc_index:
+            errors.append(f"nsjail cfg {dst} mask must come after the /proc mount")
+        if mount.get("rw") == "true":
+            errors.append(f"nsjail cfg {dst} mask must be read-only")
+        if name in DOCKER_MASKED_PROC_DIRS:
+            if _cfg_value(mount.get("fstype")) != "tmpfs":
+                errors.append(f"nsjail cfg {dst} must be masked with a tmpfs")
+            if _cfg_value(mount.get("options")) == "size=0":
+                errors.append(f"nsjail cfg {dst} tmpfs must not use size=0 (that means unlimited)")
+        elif mount.get("is_bind") != "true" or _cfg_value(mount.get("src")) != "/dev/null":
+            errors.append(f"nsjail cfg {dst} must be a /dev/null bind")
+        if name == "interrupts" and mount.get("mandatory") == "false":
+            errors.append(
+                "nsjail cfg /proc/interrupts mask must be mandatory "
+                "(the file exists on every kernel)"
+            )
+    return errors
+
+
+def check_nsjail_proc() -> list[str]:
+    try:
+        text = read(NSJAIL_CFG)
+    except OSError as exc:
+        return [f"{NSJAIL_CFG.name}: {exc}"]
+    return nsjail_proc_errors(text)
+
+
+PROC_DENY_RULE = re.compile(
+    r"^\s*deny\s+@\{PROC\}/(?P<path>\S+)\s+(?P<perms>[a-z]+)\s*,",
+    re.MULTILINE,
+)
+
+
+def apparmor_proc_mask_errors(text: str) -> list[str]:
+    """Docker's masked /proc paths must also be denied at the LSM layer."""
+    errors: list[str] = []
+    rules = [
+        (match.group("path"), match.group("perms"))
+        for match in PROC_DENY_RULE.finditer(text)
+    ]
+    for name in DOCKER_MASKED_PROC:
+        if name == "kcore":
+            # Covered by the pre-existing `deny @{PROC}/kcore rwklx,` rule.
+            continue
+        covered = any(
+            "r" in perms
+            and re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", path)
+            for path, perms in rules
+        )
+        if not covered:
+            errors.append(f"AppArmor profile must deny reads of Docker's masked /proc/{name}")
+    return errors
+
+
 def check_apparmor() -> list[str]:
     errors: list[str] = []
     try:
@@ -167,6 +317,7 @@ def check_apparmor() -> list[str]:
         errors.append("AppArmor profile must not deny mount (nsjail mounts its jail rootfs)")
     if text.count("{") != text.count("}"):
         errors.append("AppArmor profile has unbalanced braces")
+    errors.extend(apparmor_proc_mask_errors(text))
     return errors
 
 
@@ -176,6 +327,48 @@ def _load_compose():
     except ImportError:
         return None
     return yaml.safe_load(read(COMPOSE_V2))
+
+
+SYSTEMPATHS_ITEM = re.compile(r"^\s*-\s*systempaths=unconfined\s*$", re.MULTILINE)
+
+
+def systempaths_yaml_errors(services: dict) -> list[str]:
+    """Only creg-sandboxd may relax Docker's masked paths."""
+    errors: list[str] = []
+    sandbox = services.get("creg-sandboxd")
+    if not isinstance(sandbox, dict):
+        return ["compose has no creg-sandboxd service"]
+    if SYSTEMPATHS not in " ".join(sandbox.get("security_opt") or []):
+        errors.append(
+            "sandboxd must set systempaths=unconfined so nsjail can mount the jail's /proc"
+        )
+    for name, service in services.items():
+        if name == "creg-sandboxd" or not isinstance(service, dict):
+            continue
+        if SYSTEMPATHS in " ".join(service.get("security_opt") or []):
+            errors.append(f"only creg-sandboxd may set {SYSTEMPATHS} (found on {name})")
+    return errors
+
+
+def systempaths_fallback_errors(text: str) -> list[str]:
+    """Dependency-free equivalent of systempaths_yaml_errors (no PyYAML)."""
+    errors: list[str] = []
+    block_match = re.search(
+        r"^  creg-sandboxd:\n(?P<body>(?:    .*\n|\n)+)", text, re.MULTILINE
+    )
+    if not block_match:
+        return ["cannot locate creg-sandboxd service"]
+    body = block_match.group("body")
+    if not SYSTEMPATHS_ITEM.search(body):
+        errors.append(
+            "sandboxd must set systempaths=unconfined so nsjail can mount the jail's /proc"
+        )
+    # A comment that mentions the option is not a list item and does not
+    # count; only a real `- systempaths=unconfined` entry matches.
+    outside = text.replace(body, "", 1)
+    if SYSTEMPATHS_ITEM.search(outside):
+        errors.append(f"only creg-sandboxd may set {SYSTEMPATHS}")
+    return errors
 
 
 def check_compose_v2() -> list[str]:
@@ -222,6 +415,7 @@ def check_compose_v2() -> list[str]:
                 errors.append(message)
         if "CREG_SANDBOX_UID_MAP" not in body or "auto" not in body:
             errors.append("sandboxd must default CREG_SANDBOX_UID_MAP to auto")
+        errors.extend(systempaths_fallback_errors(text))
         return errors
 
     services = data.get("services", {})
@@ -253,6 +447,7 @@ def check_compose_v2() -> list[str]:
     groups = [str(value) for value in (consensus.get("group_add") or [])]
     if "200000" not in groups:
         errors.append("consensusd must join the sandbox inbox group 200000")
+    errors.extend(systempaths_yaml_errors(services))
     return errors
 
 
@@ -294,6 +489,96 @@ def check_dockerfile() -> list[str]:
     return errors
 
 
+# A Dockerfile heredoc opener at the end of a line (`<<EOF`, `<<-'PY'`, ...).
+HEREDOC_OPENER = re.compile(r"<<-?\s*([\"']?)[A-Za-z_][A-Za-z0-9_]*\1\s*$")
+DIGEST_WRITE = "RUN python3 /usr/local/lib/creg/rootfs-digests.py write /rootfs-out"
+DIGEST_VERIFY = "RUN python3 /usr/local/lib/creg/rootfs-digests.py verify /rootfs-out"
+
+
+def logical_instructions(dockerfile: str) -> list[tuple[int, str]]:
+    """(first line number, text) per instruction, joining `\\` continuations."""
+    out: list[tuple[int, str]] = []
+    start, parts = 0, []
+    for number, line in enumerate(dockerfile.splitlines(), start=1):
+        if not parts and (not line.strip() or line.lstrip().startswith("#")):
+            continue
+        if not parts:
+            start = number
+        stripped = line.rstrip()
+        if stripped.endswith("\\"):
+            parts.append(stripped[:-1])
+            continue
+        parts.append(stripped)
+        out.append((start, " ".join(part.strip() for part in parts)))
+        parts = []
+    if parts:
+        out.append((start, " ".join(part.strip() for part in parts)))
+    return out
+
+
+def rootfs_digest_build_errors(dockerfile: str) -> list[str]:
+    """The rootfs digest manifest must be produced and verified on any builder,
+    and must come out the same on every clean build.
+
+    The legacy (non-BuildKit) builder drops RUN heredoc bodies silently and
+    rejects wildcard COPY sources that match nothing, so neither may return.
+    A `pip install` that compiles bytecode writes .pyc files carrying the
+    install-time source mtime, so the pip tree digest, and every binary that
+    embeds the manifest, changed on each clean build.
+    """
+    errors: list[str] = []
+    for number, text in logical_instructions(dockerfile):
+        if re.match(r"^RUN\b", text) and re.search(r"\bpip3?\s+install\b|-m\s+pip\s+install\b", text):
+            if "--no-compile" not in text:
+                errors.append(
+                    f"Dockerfile line {number}: pip install without --no-compile "
+                    "(.pyc files embed install-time mtimes, so the rootfs digest is not reproducible)"
+                )
+    for number, line in enumerate(dockerfile.splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue
+        if HEREDOC_OPENER.search(line):
+            errors.append(
+                f"Dockerfile line {number}: heredoc in a build step "
+                "(the legacy builder drops its body without an error)"
+            )
+        if re.match(r"^\s*COPY\b", line) and re.search(r"BUILD-SOURCE-\S*\*", line):
+            errors.append(
+                f"Dockerfile line {number}: optional wildcard COPY of build provenance "
+                "(the legacy builder fails when nothing matches)"
+            )
+    if "COPY config/sandbox/rootfs-digests.py /usr/local/lib/creg/rootfs-digests.py" not in dockerfile:
+        errors.append("rootfs-bundle must copy the committed digest generator")
+    lines = [line.strip() for line in dockerfile.splitlines()]
+    try:
+        write_at = lines.index(DIGEST_WRITE)
+        verify_at = lines.index(DIGEST_VERIFY)
+    except ValueError:
+        errors.append(
+            "rootfs-bundle must run the digest generator's write and verify steps "
+            "as separate RUN instructions"
+        )
+    else:
+        if verify_at <= write_at:
+            errors.append("rootfs-bundle must verify the digest manifest after writing it")
+    return errors
+
+
+def check_rootfs_digest_build() -> list[str]:
+    errors = rootfs_digest_build_errors(read(DOCKERFILE))
+    try:
+        generator = read(ROOTFS_DIGESTS)
+    except OSError as exc:
+        return errors + [f"missing digest generator: {exc}"]
+    # The generator and the runtime verifier must hash the same tree format.
+    header = "CREG-ROOTFS-TREE-V2"
+    if header not in generator:
+        errors.append(f"{ROOTFS_DIGESTS.name} must hash {header}")
+    if header not in read(NSJAIL_RS):
+        errors.append(f"{NSJAIL_RS.name} no longer verifies {header}")
+    return errors
+
+
 def check_launch_scripts() -> list[str]:
     errors: list[str] = []
     ps1 = read(LAUNCH_PS1)
@@ -329,12 +614,291 @@ def check_launch_scripts() -> list[str]:
     return errors
 
 
+ZONE_IPC_LIB = BASE / "crates" / "zone-ipc" / "src" / "lib.rs"
+
+ZONE_IPC_SERVICES = (
+    "creg-gateway",
+    "creg-consensusd",
+    "creg-sandboxd",
+    "creg-agent-runner",
+)
+
+# Canonical inbound links, kept in sync with allowed_inbound_callers() in
+# crates/zone-ipc/src/lib.rs by check_zone_ipc() itself.
+ZONE_IPC_LINK_MATRIX = {
+    "gateway": {"operator"},
+    "consensus": {"gateway", "operator"},
+    "sandbox": {"agent_runner", "consensus", "operator"},
+    "agent_runner": {"consensus", "operator"},
+    "operator": set(),
+}
+
+# Exact compose wiring from the approved zone-IPC design (section 3.6).
+ZONE_IPC_EXPECTED = {
+    "creg-gateway": {
+        "group_add": {"10010"},
+        "peer_uids": None,
+        "server_uids": {"consensus": {"10002"}},
+    },
+    "creg-consensusd": {
+        "group_add": {"200000", "10010"},
+        "peer_uids": {"gateway": {"10001"}},
+        "server_uids": {
+            "sandbox": {"${CREG_SANDBOX_UID:-200000}"},
+            "agent_runner": {"10004"},
+        },
+    },
+    "creg-sandboxd": {
+        "group_add": {"200000", "10010"},
+        "peer_uids": {"consensus": {"10002"}, "agent_runner": {"10004"}},
+        "server_uids": None,
+    },
+    "creg-agent-runner": {
+        "group_add": {"10010"},
+        "peer_uids": {"consensus": {"10002"}},
+        "server_uids": {"sandbox": {"${CREG_SANDBOX_UID:-200000}"}},
+    },
+}
+
+
+def _zone_uid_pairs(raw: object, label: str, errors: list[str]):
+    """Parse `<zone>=<uid>[|<uid>...]` into {zone: set(uid strings)}.
+
+    UID strings are compared literally, so `${CREG_SANDBOX_UID:-200000}` in
+    compose matches the documented rollback contract without interpolation.
+    """
+    if raw is None or not str(raw).strip():
+        return None
+    parsed: dict[str, set[str]] = {}
+    for entry in str(raw).split(","):
+        entry = entry.strip()
+        if not entry:
+            errors.append(f"{label}: empty entry")
+            continue
+        zone, separator, uids = entry.partition("=")
+        zone = zone.strip()
+        if not separator:
+            errors.append(f"{label}: entry {entry!r} is missing '='")
+            continue
+        if zone in parsed:
+            errors.append(f"{label}: zone {zone!r} is listed twice")
+        values = {uid.strip() for uid in uids.split("|") if uid.strip()}
+        if not values:
+            errors.append(f"{label}: empty UID list for {zone!r}")
+        parsed[zone] = values
+    return parsed
+
+
+def _service_block(text: str, name: str):
+    match = re.search(
+        rf"^  {re.escape(name)}:\n(?P<body>(?:    .*\n|\n)+)", text, re.MULTILINE
+    )
+    return match.group("body") if match else None
+
+
+def _block_list(block: str, key: str) -> list[str]:
+    match = re.search(
+        rf"^    {re.escape(key)}:\n(?P<body>(?:      - .*\n)+)", block, re.MULTILINE
+    )
+    if not match:
+        return []
+    return [
+        line.split("- ", 1)[1].strip().strip("\"'")
+        for line in match.group("body").splitlines()
+    ]
+
+
+def _block_scalar(block: str, key: str) -> str:
+    match = re.search(rf"^    {re.escape(key)}:\s*(.+)$", block, re.MULTILINE)
+    return match.group(1).strip().strip("\"'") if match else ""
+
+
+def _block_environment(block: str) -> dict[str, str]:
+    match = re.search(
+        r"^    environment:\n(?P<body>(?:      .*\n)+)", block, re.MULTILINE
+    )
+    if not match:
+        return {}
+    environment: dict[str, str] = {}
+    for line in match.group("body").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key, _, value = stripped.partition(":")
+        environment[key.strip()] = value.strip().strip("\"'")
+    return environment
+
+
+def _compose_views_from_text(text: str) -> dict[str, dict]:
+    views: dict[str, dict] = {}
+    for name in ZONE_IPC_SERVICES:
+        block = _service_block(text, name)
+        if block is None:
+            continue
+        views[name] = {
+            "group_add": set(_block_list(block, "group_add")),
+            "user": _block_scalar(block, "user"),
+            "volumes": _block_list(block, "volumes"),
+            "environment": _block_environment(block),
+        }
+    return views
+
+
+def _compose_views_from_yaml(data: dict) -> dict[str, dict]:
+    views: dict[str, dict] = {}
+    services = data.get("services") or {}
+    for name in ZONE_IPC_SERVICES:
+        service = services.get(name)
+        if not isinstance(service, dict):
+            continue
+        views[name] = {
+            "group_add": {str(value) for value in (service.get("group_add") or [])},
+            "user": str(service.get("user") or ""),
+            "volumes": [str(value) for value in (service.get("volumes") or [])],
+            "environment": {
+                str(key): str(value)
+                for key, value in (service.get("environment") or {}).items()
+            },
+        }
+    return views
+
+
+def _non_root_user(user: str) -> bool:
+    user = user.strip().strip("\"'")
+    if not user:
+        return False
+    uid = user.split(":", 1)[0].strip()
+    return uid not in {"", "0", "root"}
+
+
+def _parse_allowed_inbound_callers(text: str):
+    """Extract {zone: {callers}} from `allowed_inbound_callers` in lib.rs."""
+    match = re.search(
+        r"pub const fn allowed_inbound_callers\(zone: ZoneId\) -> &'static \[ZoneId\] \{"
+        r"(?P<body>.*?)\n\}",
+        text,
+        re.DOTALL,
+    )
+    if not match:
+        return None
+
+    def snake(name: str) -> str:
+        return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+    matrix: dict[str, set[str]] = {}
+    for arm in re.finditer(
+        r"ZoneId::(\w+)\s*=>\s*&\[(.*?)\]", match.group("body"), re.DOTALL
+    ):
+        matrix[snake(arm.group(1))] = {
+            snake(name) for name in re.findall(r"ZoneId::(\w+)", arm.group(2))
+        }
+    return matrix or None
+
+
+def zone_ipc_dockerfile_errors(dockerfile: str) -> list[str]:
+    """The image must create the shared group and the 3770 IPC directory."""
+    errors: list[str] = []
+    for needle, message in {
+        "groupadd -g 10010 creg-ipc": "Dockerfile must create the shared creg-ipc group (GID 10010)",
+        "install -d -m 3770 -o 0 -g 10010 /run/creg-ipc": (
+            "Dockerfile must create /run/creg-ipc as root:creg-ipc mode 3770 "
+            "so Docker copy-up does the right thing on a clean host"
+        ),
+    }.items():
+        if needle not in dockerfile:
+            errors.append(message)
+    for line in dockerfile.splitlines():
+        if "mkdir -p" in line and "/run/creg-ipc" in line:
+            errors.append(
+                "Dockerfile must not create /run/creg-ipc with mkdir -p "
+                "(it would be root:root 0755 in the volume)"
+            )
+    return errors
+
+
+def zone_ipc_compose_errors(views: dict[str, dict]) -> list[str]:
+    """Each zone must join group 10010 and carry the exact peer-UID wiring.
+
+    `views` is the normalised per-service view produced by either compose
+    parser, so this runs unchanged on the PyYAML path and the fallback path.
+    """
+    errors: list[str] = []
+    for name, expected in ZONE_IPC_EXPECTED.items():
+        view = views.get(name)
+        if view is None:
+            errors.append(f"compose has no {name} service")
+            continue
+        if "10010" not in view["group_add"]:
+            errors.append(f"{name} must join the shared creg-ipc group 10010")
+        if view["group_add"] != expected["group_add"]:
+            errors.append(
+                f"{name} group_add must be {sorted(expected['group_add'])}, "
+                f"got {sorted(view['group_add'])}"
+            )
+        if not _non_root_user(view["user"]):
+            errors.append(f"{name} must run as a non-root user, got {view['user']!r}")
+        if not any(
+            volume.startswith("creg_zone_ipc:") and "/run/creg-ipc" in volume
+            for volume in view["volumes"]
+        ):
+            errors.append(f"{name} must mount creg_zone_ipc at /run/creg-ipc")
+
+        environment = view["environment"]
+        for key, expected_key in (
+            ("CREG_ZONE_IPC_PEER_UIDS", "peer_uids"),
+            ("CREG_ZONE_IPC_SERVER_UIDS", "server_uids"),
+        ):
+            raw = environment.get(key)
+            parsed = _zone_uid_pairs(raw, f"{name} {key}", errors)
+            if parsed != expected[expected_key]:
+                errors.append(
+                    f"{name} {key} must be {expected[expected_key]}, got {parsed}"
+                )
+            if raw and "operator=" in str(raw).replace(" ", ""):
+                errors.append(f"{name} {key} must not admit the operator zone")
+    return errors
+
+
+def zone_ipc_link_matrix_errors(parsed_matrix) -> list[str]:
+    """The script's link matrix must equal `allowed_inbound_callers` in lib.rs."""
+    if parsed_matrix is None:
+        return ["cannot parse allowed_inbound_callers from crates/zone-ipc/src/lib.rs"]
+    if parsed_matrix != ZONE_IPC_LINK_MATRIX:
+        return [
+            "zone3 profiles link matrix has drifted from zone-ipc "
+            f"allowed_inbound_callers: script {ZONE_IPC_LINK_MATRIX}, "
+            f"lib.rs {parsed_matrix}"
+        ]
+    return []
+
+
+def check_zone_ipc() -> list[str]:
+    """Static guard for the v2 zone-IPC group, socket and peer-UID wiring."""
+    errors = zone_ipc_dockerfile_errors(read(DOCKERFILE))
+
+    text = read(COMPOSE_V2)
+    data = _load_compose()
+    views = (
+        _compose_views_from_yaml(data)
+        if data is not None
+        else _compose_views_from_text(text)
+    )
+    errors.extend(zone_ipc_compose_errors(views))
+    errors.extend(
+        zone_ipc_link_matrix_errors(_parse_allowed_inbound_callers(read(ZONE_IPC_LIB)))
+    )
+    return errors
+
+
 CHECKS = (
     ("zone3 seccomp profile", check_seccomp),
+    ("nsjail /proc mounts", check_nsjail_proc),
     ("zone3 AppArmor profile", check_apparmor),
     ("validator-v2 compose", check_compose_v2),
+    ("validator-v2 zone IPC", check_zone_ipc),
     ("validator-v1 compose", check_v1_compose),
     ("sandboxd Dockerfile", check_dockerfile),
+    ("rootfs digest build", check_rootfs_digest_build),
     ("launch scripts", check_launch_scripts),
 )
 

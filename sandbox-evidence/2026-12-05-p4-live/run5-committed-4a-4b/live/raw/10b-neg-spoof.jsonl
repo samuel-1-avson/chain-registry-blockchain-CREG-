@@ -1,0 +1,2 @@
+{"check": "health", "error": "ConnectionError: socket closed mid-frame", "gid": 10002, "groups": [10002, 10010, 200000], "result": "fail", "sender": "agent_runner", "ts": "2026-12-05T20:26:56Z", "uid": 10002}
+exit=1 expected=10002 declaring agent_runner on sandbox.sock pass=1

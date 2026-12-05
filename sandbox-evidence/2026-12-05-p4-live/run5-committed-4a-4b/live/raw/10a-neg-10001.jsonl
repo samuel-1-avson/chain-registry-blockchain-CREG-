@@ -1,0 +1,2 @@
+{"check": "health", "error": "ConnectionResetError: [Errno 104] Connection reset by peer", "gid": 10001, "groups": [10001, 10010, 200000], "result": "fail", "sender": "consensus", "ts": "2026-12-05T20:26:55Z", "uid": 10001}
+exit=1 expected=UID 10001 -> sandbox.sock pass=1

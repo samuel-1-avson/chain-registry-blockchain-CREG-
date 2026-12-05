@@ -1,0 +1,122 @@
+## cargo test in rust:1.98.1-slim-bookworm
+   Compiling rand_core v0.5.1
+   Compiling inventory v0.3.25
+   Compiling libbz2-rs-sys v0.2.2
+   Compiling num-conv v0.2.1
+   Compiling intaglio v1.15.1
+   Compiling daachorse v5.1.0
+   Compiling base64 v0.23.1
+   Compiling time-core v0.1.8
+   Compiling bzip2 v0.6.1
+   Compiling time v0.3.47
+   Compiling x448 v0.6.0
+   Compiling sha3 v0.10.8
+   Compiling tracing-subscriber v0.3.23
+   Compiling aes v0.9.4
+   Compiling statrs v0.16.1
+   Compiling argon2 v0.5.3
+   Compiling rsa v0.9.10
+   Compiling pbkdf2 v0.13.0
+   Compiling zstd v0.14.4
+   Compiling derive_builder v0.20.2
+   Compiling rayon v1.11.0
+   Compiling eax v0.5.0
+   Compiling toml v0.8.23
+   Compiling dsa v0.6.3
+   Compiling creg-unpack v0.1.0 (/src/crates/unpack)
+   Compiling p256 v0.13.2
+   Compiling p384 v0.13.1
+   Compiling p521 v0.13.3
+   Compiling lzma-rust2 v0.23.0
+   Compiling nom v7.1.3
+   Compiling aes-kw v0.2.1
+   Compiling ocb3 v0.1.0
+   Compiling zopfli v0.8.3
+   Compiling cfb-mode v0.8.2
+   Compiling cast5 v0.11.1
+   Compiling des v0.8.1
+   Compiling camellia v0.1.0
+   Compiling blowfish v0.9.1
+   Compiling twofish v0.7.1
+   Compiling idea v0.5.1
+   Compiling sha1-checked v0.10.0
+   Compiling arc-swap v1.9.1
+   Compiling md-5 v0.10.6
+   Compiling ripemd v0.1.3
+   Compiling block-padding v0.3.3
+   Compiling lru v0.19.1
+   Compiling buffer-redux v1.1.0
+   Compiling iter-read v1.1.0
+   Compiling deflate64 v0.1.12
+   Compiling typed-path v0.13.0
+   Compiling xxhash-rust v0.8.21
+   Compiling bitfield v0.14.0
+   Compiling ppmd-rust v1.5.2
+   Compiling pgp v0.14.2
+   Compiling ai-config v0.1.0 (/src/crates/ai-config)
+   Compiling zip v9.1.2
+   Compiling wasm-sandbox v0.1.0 (/src/crates/wasm-sandbox)
+   Compiling chain-registry-secrets v0.1.0 (/src/crates/secrets)
+   Compiling glob v0.3.3
+   Compiling clang-sys v1.8.1
+   Compiling rand_core v0.9.5
+   Compiling proc-macro-error-attr v1.0.4
+   Compiling rand_chacha v0.9.0
+   Compiling hashlink v0.10.0
+   Compiling libp2p-swarm-derive v0.35.1
+   Compiling proc-macro-error v1.0.4
+   Compiling cfg_aliases v0.2.1
+   Compiling libp2p-swarm v0.47.1
+   Compiling nix v0.30.1
+   Compiling rand v0.9.5
+   Compiling netlink-packet-core v0.8.1
+   Compiling asynchronous-codec v0.7.0
+   Compiling libloading v0.8.9
+   Compiling bindgen v0.69.5
+   Compiling cexpr v0.6.0
+   Compiling itertools v0.12.1
+   Compiling netlink-sys v0.8.8
+   Compiling lazycell v1.3.0
+   Compiling tinyvec_macros v0.1.1
+   Compiling zip v1.3.1
+   Compiling parking v2.2.1
+   Compiling ml-validator v0.1.0 (/src/crates/ml-validator)
+   Compiling event-listener v5.4.2
+   Compiling tinyvec v1.11.0
+   Compiling validator v0.1.0 (/src/crates/validator)
+   Compiling netlink-proto v0.12.0
+   Compiling utoipa-gen v4.3.1
+   Compiling quick-protobuf-codec v0.3.1
+   Compiling netlink-packet-route v0.28.0
+   Compiling crossbeam-channel v0.5.17
+   Compiling snow v0.9.6
+   Compiling enum-as-inner v0.6.1
+   Compiling nohash-hasher v0.2.0
+   Compiling rustix v0.38.44
+   Compiling tagptr v0.2.0
+   Compiling moka v0.12.15
+   Compiling hickory-proto v0.25.2
+   Compiling rtnetlink v0.20.0
+   Compiling utoipa v4.2.3
+   Compiling rust-embed-utils v8.11.0
+   Compiling librocksdb-sys v0.16.0+8.10.0
+   Compiling event-listener-strategy v0.5.4
+   Compiling futures-bounded v0.2.4
+   Compiling concurrent-queue v2.5.0
+   Compiling resolv-conf v0.7.6
+   Compiling linux-raw-sys v0.4.15
+   Compiling option-ext v0.2.0
+   Compiling dirs-sys v0.4.1
+   Compiling hickory-resolver v0.25.2
+   Compiling async-channel v2.5.0
+error: failed to run custom build command for `librocksdb-sys v0.16.0+8.10.0`
+
+Caused by:
+  process didn't exit successfully: `/tmp/target/debug/build/librocksdb-sys-828c85ae001aef17/build-script-build` (exit status: 101)
+  --- stderr
+
+  thread 'main' (10941) panicked at /tmp/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/bindgen-0.69.5/lib.rs:622:31:
+  Unable to find libclang: "couldn't find any valid shared libraries matching: ['libclang.so', 'libclang-*.so', 'libclang.so.*', 'libclang-*.so.*'], set the `LIBCLANG_PATH` environment variable to a path where one of these files can be found (invalid: [])"
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+warning: build failed, waiting for other jobs to finish...
+rc=101

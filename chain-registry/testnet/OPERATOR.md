@@ -134,6 +134,25 @@ options. `CREG_SANDBOX_UID_MAP=auto` is the default; `require` fails closed and
 `CREG_SANDBOX_APPARMOR_PROFILE=unconfined`. Full runbook:
 [OPS_HARDENING_RUNBOOK.md](../../docs/OPS_HARDENING_RUNBOOK.md) §5.
 
+The Zone 3 sandbox daemon also needs `systempaths=unconfined` in its own
+`security_opt`. Docker's default `/proc` masks make the kernel refuse the
+procfs mount the jail needs to start. nsjail mounts the jail's own read-only
+`/proc` and re-applies Docker's masked paths inside it, and the AppArmor
+profile denies reads of the same paths. The setting applies to `creg-sandboxd`
+only; without it, package runs fail closed with `SB-ENGINE-FAILED`.
+
+The four v2 zones share the `creg_zone_ipc` volume, and its directory is
+`3770 root:creg-ipc` (sticky). A sticky directory deliberately stops one zone
+unlinking another zone's socket, so **changing `CREG_SANDBOX_UID` (including the
+documented rollback to 10003) requires removing that volume first**:
+
+```bash
+docker compose -p <project> down -v      # or: docker volume rm <project>_creg_zone_ipc
+```
+
+Without it, sandboxd refuses to start and says why (`cannot replace stale Unix
+socket …`). The same applies after a rollback when returning to the default UID.
+
 ---
 
 ## IPFS pinning (IPFS-001 / IPFS-002)

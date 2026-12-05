@@ -22,7 +22,7 @@ max_concurrent_requests = 2
 timeout_secs = 25
 
 [providers.local_vllm]
-kind = "vllm"                    # Also supports "llama_cpp" | "sglang" | "lm_studio" | "openai_compatible"
+kind = "vllm"                    # Also supports "llama_cpp" | "sglang" | "lm_studio" | "open_ai_compatible"
 base_url = "http://127.0.0.1:8000/v1"
 model = "Qwen/Qwen2.5-Coder-32B-Instruct-AWQ"
 model_family = "qwen"
@@ -50,7 +50,7 @@ cost_per_1k_input_usd = 0.003
 cost_per_1k_output_usd = 0.015
 
 [providers.openai_api]
-kind = "openai"
+kind = "open_ai"
 model = "gpt-4o"
 model_family = "openai"
 api_key_secret_ref = "vault:secret/data/creg/llm#openai_api_key"

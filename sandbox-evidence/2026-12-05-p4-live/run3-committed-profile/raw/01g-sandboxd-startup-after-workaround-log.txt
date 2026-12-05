@@ -1,0 +1,3 @@
+2026-12-05T10:00:28.576747Z  INFO validator::kernel_sandbox::nsjail: sandbox UID isolation active: sandboxd already runs as dedicated UID 200000; nsjail maps guest 99999 to it outside_uid=200000
+2026-12-05T10:00:28.576894Z  INFO creg_sandboxd: Zone 3 creg-sandboxd online (INV-01 enforced) ipc=unix:///run/creg-ipc/sandbox.sock
+state: running exit=0 restarts=0

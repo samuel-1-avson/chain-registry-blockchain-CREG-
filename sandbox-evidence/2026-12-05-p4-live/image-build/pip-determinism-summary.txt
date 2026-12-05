@@ -1,0 +1,32 @@
+started: 2026-12-05T10:12:16Z
+docker: 29.1.3 buildx: github.com/docker/buildx 0.30.1 0.30.1-0ubuntu1~24.04.1
+b33e9f20a762ad7440cf511b7ca5b9a84ab80beeba579762847334261ced5c84  ~/p4v/fix-src/chain-registry/Dockerfile
+4ce28849e41780fe20ed8d1a713e0a46360a4ab8e5e0ab0b03bf4433e846fedc  /tmp/Dockerfile.nocompile
+ec9dba25156262fd1019170762736cf3ddfa902c26adfaebffa197bfc32a8cae  ~/p4v/fix-src/chain-registry/config/sandbox/rootfs-digests.py
+git blob ids: old=64afe6e3eb5017b228f1e8e545dc95d2619a4481 new=ab829fb2414df79cd70ac71d9b95f4dc9ae5d47d
+pip install lines:
+~/p4v/fix-src/chain-registry/Dockerfile:71:RUN /usr/local/bin/python3 -m pip install --no-cache-dir --disable-pip-version-check \
+~/p4v/fix-src/chain-registry/Dockerfile-72-    setuptools==75.8.0 wheel==0.45.1 && \
+--
+/tmp/Dockerfile.nocompile:74:RUN /usr/local/bin/python3 -m pip install --no-cache-dir --no-compile --disable-pip-version-check \
+/tmp/Dockerfile.nocompile-75-    setuptools==75.8.0 wheel==0.45.1 && \
+build old-1 rc=0 secs=8
+build old-2 rc=0 secs=6
+build new-1 rc=0 secs=5
+build new-2 rc=0 secs=6
+old-1: CREG-ROOTFS-TREE-V2 sha256=0e5214e9babccfe5801d1c0a7b316ecc6c739479fee18e86f6d9768126447ca4 files=3768 pyc_total=846 pyc_in_site_packages=687
+old-2: CREG-ROOTFS-TREE-V2 sha256=68ccbc182941c7f244b1c98e83d724b4c668fd00cbc94bedd30c98c4e6b8bd5e files=3768 pyc_total=846 pyc_in_site_packages=687
+new-1: CREG-ROOTFS-TREE-V2 sha256=be6325e745ed2bf39efba448f2198d61a887634e62bc9a4f1a641c38e0dc9222 files=3391 pyc_total=469 pyc_in_site_packages=310
+new-2: CREG-ROOTFS-TREE-V2 sha256=be6325e745ed2bf39efba448f2198d61a887634e62bc9a4f1a641c38e0dc9222 files=3391 pyc_total=469 pyc_in_site_packages=310
+old: two clean builds identical=False differing_files=377
+  differs: usr/local/lib/python3.12/site-packages/_distutils_hack/__pycache__/__init__.cpython-312.pyc
+  differs: usr/local/lib/python3.12/site-packages/_distutils_hack/__pycache__/override.cpython-312.pyc
+  differs: usr/local/lib/python3.12/site-packages/pkg_resources/__pycache__/__init__.cpython-312.pyc
+  differs: usr/local/lib/python3.12/site-packages/pkg_resources/tests/__pycache__/__init__.cpython-312.pyc
+  differs: usr/local/lib/python3.12/site-packages/pkg_resources/tests/__pycache__/test_find_distributions.cpython-312.pyc
+  differs: usr/local/lib/python3.12/site-packages/pkg_resources/tests/__pycache__/test_integration_zope_interface.cpython-312.pyc
+  differs: usr/local/lib/python3.12/site-packages/pkg_resources/tests/__pycache__/test_markers.cpython-312.pyc
+  differs: usr/local/lib/python3.12/site-packages/pkg_resources/tests/__pycache__/test_pkg_resources.cpython-312.pyc
+new: two clean builds identical=True differing_files=0
+files only in the old tree: 377 (all .pyc: True)
+finished: 2026-12-05T10:12:44Z

@@ -1,0 +1,5 @@
+baseline-before: [["pass", [], null, [], null], ["pass", [], null, [], null]]
+witness-ci:      [["pass", [], null, [], null], ["pass", [], null, [], null]]
+baseline-after:  [["pass", [], null, [], null], ["pass", [], null, [], null]]
+baseline repeat-stable=True witness repeat-stable+bound=False baseline-after==baseline-before=True witness-differs-from-baseline=False
+RESULT fail

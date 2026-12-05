@@ -1,0 +1,7 @@
+2026-12-05T10:08:48.619590Z  INFO validator::kernel_sandbox::nsjail: sandbox UID isolation active: sandboxd already runs as dedicated UID 200000; nsjail maps guest 99999 to it outside_uid=200000
+Error: bind sandbox Unix IPC listener at /run/creg-ipc/sandbox.sock
+
+Caused by:
+    Permission denied (os error 13)
+state: exited exit=1 restarts=0
+drwxr-xr-x    2 0        0             4096 Dec  5 06:28 /ipc

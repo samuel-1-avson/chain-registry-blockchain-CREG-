@@ -1,0 +1,22 @@
+## host sysctls
+kernel.apparmor_restrict_unprivileged_userns = 0
+kernel.apparmor_restrict_unprivileged_unconfined = 0
+user.max_user_namespaces = 58127
+kernel.unprivileged_userns_clone = 1
+## docker masked/readonly paths of p4v-creg-sandboxd-1
+MaskedPaths=[/proc/acpi /proc/asound /proc/interrupts /proc/kcore /proc/keys /proc/latency_stats /proc/sched_debug /proc/scsi /proc/timer_list /proc/timer_stats /sys/devices/virtual/powercap /sys/firmware]
+ReadonlyPaths=[/proc/bus /proc/fs /proc/irq /proc/sys /proc/sysrq-trigger]
+## container /proc mounts
+/proc proc
+/proc/bus proc
+/proc/fs proc
+/proc/irq proc
+/proc/sys proc
+/proc/sysrq-trigger proc
+/proc/acpi tmpfs
+/proc/interrupts tmpfs
+/proc/kcore tmpfs
+/proc/keys tmpfs
+/proc/latency_stats tmpfs
+/proc/scsi tmpfs
+/proc/timer_list tmpfs

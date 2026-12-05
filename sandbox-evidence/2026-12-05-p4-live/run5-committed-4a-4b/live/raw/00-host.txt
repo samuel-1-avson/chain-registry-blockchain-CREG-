@@ -1,0 +1,17 @@
+kernel: 7.0.0-1018-gcp
+os: Ubuntu 24.04.5 LTS
+nproc: 4 mem: 15G
+disk: size=116G used=105G avail=11G use=91%
+docker: 29.1.3
+compose: 2.40.3+ds1-0ubuntu1~24.04.1
+apparmor enabled: Y
+docker system df:
+TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          18        9         76.95GB   69.68GB (90%)
+Containers      10        9         4.138GB   4.096kB (0%)
+Local Volumes   5         4         2.033GB   0B (0%)
+Build Cache     258       0         47.83GB   11.92GB
+image creg-validator-sandboxd:v2 id=sha256:a33d98ded2d36c0e029b13734093821abc393d9b8bf3155d107353307cddbcc7 revision=7f13c540866016d4f42e5cce2a24d52f5ace776e user=200000:200000
+image creg-validator-consensusd:v2 id=sha256:3b32f5bdec889cc81932ae964232de7ac750e7d804b7089ec14610f2b27bc545 revision=7f13c540866016d4f42e5cce2a24d52f5ace776e user=10002:10002
+image creg-validator-gateway:v2 id=sha256:d33f1323241fc2f7e902bdc6dccc63fa61850a9ce4cbcb71e68f7a2a6797c300 revision=7f13c540866016d4f42e5cce2a24d52f5ace776e user=10001:10001
+image creg-validator-agent-runner:v2 id=sha256:29745b67fd9be993867e31eb62e809d5c662a9e92814d5cf5bd2c5eccec8fc60 revision=7f13c540866016d4f42e5cce2a24d52f5ace776e user=10004:10004

@@ -1,0 +1,1 @@
+{"check": "health", "error": "ConnectionError: zone IPC server UID mismatch at /run/creg-ipc/sandbox.sock: expected [200000], got 10001", "gid": 10002, "groups": [10002, 10010, 200000], "result": "fail", "sender": "consensus", "ts": "2026-12-05T20:27:17Z", "uid": 10002}

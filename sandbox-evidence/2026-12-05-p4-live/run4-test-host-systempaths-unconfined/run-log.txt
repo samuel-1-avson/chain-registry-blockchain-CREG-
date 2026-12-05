@@ -1,0 +1,103 @@
+2026-12-05T10:08:33Z START host=test-box rev=07ff4ffbfb069221fe7c07ef5a1ed6042bd3b466
+kernel: 7.0.0-1018-gcp
+os: Ubuntu 24.04.5 LTS
+nproc: 4 mem: 15G disk-free: 6.4G
+docker: 29.1.3
+compose: 2.40.3+ds1-0ubuntu1~24.04.1
+apparmor enabled: Y
+image creg-validator-sandboxd:v2 id=sha256:52e3313af8679c8ad9f1775a707b09b40a48642ce3db70a9f9b588368f222534 revision=07ff4ffbfb069221fe7c07ef5a1ed6042bd3b466 user=200000:200000
+image creg-validator-consensusd:v2 id=sha256:a2d55bce9c9ce9007e9acc04cfabb67a8352c92690826c37c6726407e4444900 revision=07ff4ffbfb069221fe7c07ef5a1ed6042bd3b466 user=10002:10002
+port 9000 listeners: 0
+2026-12-05T10:08:34Z CHECK host-facts => info
+2026-12-05T10:08:34Z run configuration: committed compose profile + TEST-HOST-ONLY systempaths=unconfined on creg-sandboxd
+2026-12-05T10:08:34Z test-only zone token at ~/p4v/secret/zone.env (mode 600, not printed)
+2026-12-05T10:08:34Z CHECK apparmor-profile-loaded => pass
+2026-12-05T10:08:48Z compose up sandboxd rc=0
+2026-12-05T10:08:49Z CHECK sandboxd-start => fail
+2026-12-05T10:08:49Z CHECK test-host-workaround-ipc-dir => applied
+2026-12-05T10:08:50Z CHECK sandboxd-start-after-workaround => pass
+2026-12-05T10:08:50Z workaround in effect: ipc-volume-root chown 0:200000 chmod 3770 + marker file
+User=200000:200000
+ReadonlyRootfs=true
+Privileged=false
+CapDrop=[ALL]
+CapAdd=<no value>
+SecurityOpt=no-new-privileges:true seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet": apparmor=creg-zone3-sandbox 
+NetworkMode=none
+AppArmorProfile=creg-zone3-sandbox
+GroupAdd=[200000]
+PidsLimit=512 Memory=2147483648 NanoCpus=2000000000
+Tmpfs=map[/tmp:rw,nosuid,nodev,size=512m]
+MaskedPaths=[]
+ReadonlyPaths=[]
+Mounts=/run/creg-ipc:rw:rw=true /var/lib/creg-rootfs:ro:rw=false /var/lib/creg-sandbox/inbox:rw:rw=true 
+seccomp-opt-sha256 38141d7ea33b96c25c47605e315840d51a1fca9e97b563e1c138dd93d73daf91  -
+committed-profile-file-sha256 900d326b2d9a349ab12251d412870387161e070c7c337d3d5cd5e3f9b79d3bcd  ~/p4v/fix-src/chain-registry/config/sandbox/zone3-docker-seccomp.json
+committed-profile-compact-sha256 2a41119ef0f44148beea9af5ba3e370a69b56b95d0be61c7dd7e1e3cf92909c6
+2026-12-05T10:08:50Z CHECK sandboxd-docker-inspect => pass
+id: uid=200000 gid=200000(creg-sandbox-host) groups=200000(creg-sandbox-host)
+Uid:	200000	200000	200000	200000
+Gid:	200000	200000	200000	200000
+Groups:	200000 200000 
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	1
+apparmor(pid1): creg-zone3-sandbox (enforce)
+
+net ifaces: lo 
+rootfs write: denied
+drwxrws--T 2 root           creg-sandbox-host 4096 Dec  5 10:08 /run/creg-ipc
+drwxr-xr-x 7 creg-sandbox   creg-sandbox      4096 Dec  5 10:08 /var/lib/creg-rootfs
+drwxrws--- 2 creg-consensus creg-sandbox-host 4096 Dec  5 06:28 /var/lib/creg-sandbox/inbox
+total 0
+srw------- 1 200000 creg-sandbox-host 0 Dec  5 10:08 sandbox.sock
+host-side /proc/456544 (container pid 1):
+  host: Name:	creg-sandboxd
+  host: Uid:	200000	200000	200000	200000
+  host: Gid:	200000	200000	200000	200000
+  host: Groups:	200000 200000 
+  host: CapPrm:	0000000000000000
+  host: CapEff:	0000000000000000
+  host: CapBnd:	0000000000000000
+  host: NoNewPrivs:	1
+  host: Seccomp:	2
+  host: apparmor=creg-zone3-sandbox (enforce)
+
+2026-12-05T10:08:50Z CHECK sandboxd-in-container-identity => pass
+{"check": "capabilities", "gid": 200000, "groups": [200000, 200000], "reply": {"op": "capabilities", "report": {"capabilities": {"available_engines": [], "fallback_active": false, "kind": "sandbox", "max_timeout_secs": 10, "rootfs_configured": true, "selected_engine": "nsjail"}, "schema_version": 1, "status": "ok", "zone": "sandbox"}}, "result": "pass", "secs": 1.359, "sender": "operator", "ts": "2026-12-05T10:08:52Z", "uid": 200000}
+2026-12-05T10:08:49.890143Z  INFO validator::kernel_sandbox::nsjail: sandbox UID isolation active: sandboxd already runs as dedicated UID 200000; nsjail maps guest 99999 to it outside_uid=200000
+2026-12-05T10:08:55Z CHECK nsjail-self-test => fail
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "m01-canary-net", "check": "run", "content_hash": "64072e1027160f9676ccbab1893581f880eb5bd24a86db64b64302a0a398005c", "expected_trigger_sha256": null, "gid": 200000, "groups": [200000, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.502, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "KB-NET-UNDECLARED", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "ff678d6de4dcc56171a5d57bac4be50b01f708a4977e6b88e52b386efb331e7c", "graph_violations": ["KB-CANARY-EXFIL", "KB-NET-UNDECLARED"], "wall_time_ms": 494}, "ts": "2026-12-05T10:08:56Z", "uid": 200000, "witness_trigger": false}
+2026-12-05T10:09:56Z CHECK zone3-malicious-corpus-m01 => pass
+2026-12-05T10:09:56Z compose up consensusd rc=0
+2026-12-05T10:10:11Z CHECK consensusd-and-sandboxd-together => pass
+2026-12-05T10:10:11Z CHECK consensusd-inspect => info
+2026-12-05T10:10:12Z CHECK zone2-uid-reaches-sandbox-socket => fail
+consensusd samples: 57
+consensusd forbidden-process lines: 0
+sandboxd samples with nsjail|npm|node: 0
+distinct consensusd commands: creg-consensusd 
+distinct sandboxd commands: creg-sandboxd 
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "m01-canary-net", "check": "run", "content_hash": "64072e1027160f9676ccbab1893581f880eb5bd24a86db64b64302a0a398005c", "expected_trigger_sha256": null, "gid": 200000, "groups": [200000, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.503, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "KB-NET-UNDECLARED", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "ff678d6de4dcc56171a5d57bac4be50b01f708a4977e6b88e52b386efb331e7c", "graph_violations": ["KB-CANARY-EXFIL", "KB-NET-UNDECLARED"], "wall_time_ms": 495}, "ts": "2026-12-05T10:10:13Z", "uid": 200000, "witness_trigger": false}
+2026-12-05T10:11:12Z CHECK consensusd-no-package-manager-processes => pass
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "m07-ci-only", "check": "run", "content_hash": "7bf430efc6e36ad33b357fd47d9a6ecf71cf15ee733434e9ebff7888396f7d3d", "expected_trigger_sha256": null, "gid": 200000, "groups": [200000, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.379, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", "graph_violations": ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "wall_time_ms": 371}, "ts": "2026-12-05T10:11:13Z", "uid": 200000, "witness_trigger": false}
+{"attempt": 2, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "m07-ci-only", "check": "run", "content_hash": "7bf430efc6e36ad33b357fd47d9a6ecf71cf15ee733434e9ebff7888396f7d3d", "expected_trigger_sha256": null, "gid": 200000, "groups": [200000, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.366, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", "graph_violations": ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "wall_time_ms": 358}, "ts": "2026-12-05T10:11:14Z", "uid": 200000, "witness_trigger": false}
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true, "trigger_spec_sha256": true}, "case": "m07-ci-only", "check": "run", "content_hash": "7bf430efc6e36ad33b357fd47d9a6ecf71cf15ee733434e9ebff7888396f7d3d", "expected_trigger_sha256": "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4", "gid": 200000, "groups": [200000, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.379, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4", "graph_view_sha256": "d4f594aa25e7ef27f445a6f798b3bff2a3b180b0f0ec96dd2dc50be7c849f5b0", "graph_violations": ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "wall_time_ms": 371}, "ts": "2026-12-05T10:11:15Z", "uid": 200000, "witness_trigger": true}
+{"attempt": 2, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true, "trigger_spec_sha256": true}, "case": "m07-ci-only", "check": "run", "content_hash": "7bf430efc6e36ad33b357fd47d9a6ecf71cf15ee733434e9ebff7888396f7d3d", "expected_trigger_sha256": "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4", "gid": 200000, "groups": [200000, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.386, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4", "graph_view_sha256": "d4f594aa25e7ef27f445a6f798b3bff2a3b180b0f0ec96dd2dc50be7c849f5b0", "graph_violations": ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "wall_time_ms": 378}, "ts": "2026-12-05T10:11:15Z", "uid": 200000, "witness_trigger": true}
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "m07-ci-only", "check": "run", "content_hash": "7bf430efc6e36ad33b357fd47d9a6ecf71cf15ee733434e9ebff7888396f7d3d", "expected_trigger_sha256": null, "gid": 200000, "groups": [200000, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.367, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", "graph_violations": ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "wall_time_ms": 359}, "ts": "2026-12-05T10:11:16Z", "uid": 200000, "witness_trigger": false}
+{"attempt": 2, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "m07-ci-only", "check": "run", "content_hash": "7bf430efc6e36ad33b357fd47d9a6ecf71cf15ee733434e9ebff7888396f7d3d", "expected_trigger_sha256": null, "gid": 200000, "groups": [200000, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 0.375, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 3, "findings": ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", "graph_violations": ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "wall_time_ms": 367}, "ts": "2026-12-05T10:11:16Z", "uid": 200000, "witness_trigger": false}
+baseline-before: [["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070"], ["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070"]]
+witness-ci:      [["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "d4f594aa25e7ef27f445a6f798b3bff2a3b180b0f0ec96dd2dc50be7c849f5b0", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4"], ["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "d4f594aa25e7ef27f445a6f798b3bff2a3b180b0f0ec96dd2dc50be7c849f5b0", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "7093f9e6e55910eef7629f3cd78ee72873685e0d1148a5246a21610864e232d4"]]
+baseline-after:  [["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070"], ["pass", ["KB-CANARY-EXFIL", "SB-INSTALL-FAILED"], "3dde138479a7327ea792c8ce47b3f75c63c03bed901e63aab5775456ef57885a", ["KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL", "KB-CANARY-EXFIL"], "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070"]]
+package-executed=True baseline repeat-stable=True witness repeat-stable+bound=True baseline-after==baseline-before=True witness-differs-from-baseline=True
+RESULT pass
+2026-12-05T10:11:17Z CHECK p4-06-witness-trigger-zone3 => pass
+2026-12-05T10:11:17Z CHECK p4-06-trigger-binding-only => pass
+2026-12-05T10:11:17Z CHECK p4-06-baseline-unchanged-after-witness => pass
+2026-12-05T10:11:17Z LEAK-CHECK pass: token value not present in evidence
+2026-12-05T10:11:17Z DONE

@@ -1,0 +1,1 @@
+{"check": "health", "gid": 10004, "groups": [10004, 10010, 200000], "reply": {"op": "health", "status": "ok", "zone": "sandbox"}, "result": "pass", "secs": 0.0, "sender": "agent_runner", "ts": "2026-12-05T20:26:54Z", "uid": 10004}

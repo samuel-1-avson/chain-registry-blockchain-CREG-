@@ -1,0 +1,15 @@
+User=200000:200000
+ReadonlyRootfs=true
+Privileged=false
+CapDrop=[ALL]
+CapAdd=<no value>
+SecurityOpt=no-new-privileges:true seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet": apparmor=creg-zone3-sandbox 
+NetworkMode=none
+AppArmorProfile=creg-zone3-sandbox
+GroupAdd=[200000]
+PidsLimit=512 Memory=2147483648 NanoCpus=2000000000
+Tmpfs=map[/tmp:rw,nosuid,nodev,size=512m]
+Mounts=/run/creg-ipc:rw:rw=true /var/lib/creg-rootfs:ro:rw=false /var/lib/creg-sandbox/inbox:rw:rw=true 
+seccomp-opt-sha256 38141d7ea33b96c25c47605e315840d51a1fca9e97b563e1c138dd93d73daf91  -
+committed-profile-file-sha256 900d326b2d9a349ab12251d412870387161e070c7c337d3d5cd5e3f9b79d3bcd  ~/p4v/fix-src/chain-registry/config/sandbox/zone3-docker-seccomp.json
+committed-profile-compact-sha256 2a41119ef0f44148beea9af5ba3e370a69b56b95d0be61c7dd7e1e3cf92909c6
