@@ -40,6 +40,12 @@ if ! docker buildx version >/dev/null 2>&1; then
   apt-get update -q
   apt-get install -y -q docker-buildx
 fi
+# The P4 live checks start creg-sandboxd and creg-consensusd from
+# docker-compose.validator-v2.yml, so the compose plugin is required too.
+if ! docker compose version >/dev/null 2>&1; then
+  apt-get update -q
+  apt-get install -y -q docker-compose-v2
+fi
 
 # Ubuntu >= 23.10 restricts unprivileged user namespaces via AppArmor, which
 # breaks nsjail (measured 2026-12-01, plan P4-03). On this single-purpose box
@@ -84,6 +90,7 @@ free_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
 [ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" = cgroup2fs ] && check cgroup ok v2 || check cgroup fail "not v2"
 docker info >/dev/null 2>&1 && check docker ok "$(docker version --format '{{.Server.Version}}')" || check docker fail "daemon unreachable"
 docker buildx version >/dev/null 2>&1 && check buildkit ok "$(docker buildx version | awk '{print $2}')" || check buildkit fail "docker buildx missing; docker build would use the legacy builder"
+docker compose version >/dev/null 2>&1 && check compose ok "$(docker compose version --short)" || check compose fail "docker compose plugin missing; the v2 validator topology cannot be started"
 if unshare -Ur true 2>/dev/null; then check userns ok "unprivileged user namespace works"; else check userns fail "unshare -Ur failed"; fi
 [ -e /dev/kvm ] && echo "NOTE kvm present (M5 substrate comparison possible)" || echo "NOTE kvm absent (fine until M5)"
 
