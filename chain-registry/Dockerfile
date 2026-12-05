@@ -410,17 +410,26 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 # with group ownership of that GID and setgid so consensusd (10002, added to
 # the group in compose) and sandboxd can exchange artifacts without either
 # running as root.
+# Zone IPC: all four zones share group 10010 and the /run/creg-ipc volume.
+# The directory is root-owned and mode 3770 so a non-root zone can create its
+# socket but cannot chmod/chown the directory. Docker copies owner, group and
+# mode into the empty named volume on first use, so a clean host needs no
+# manual step. The zone-ipc server still chowns each socket to the directory's
+# group and re-checks the mode, because copy-up is not guaranteed to keep the
+# setgid/sticky bits.
 RUN groupadd -g 10001 creg-gateway      && useradd -r -u 10001 -g 10001 -s /usr/sbin/nologin creg-gateway && \
     groupadd -g 10002 creg-consensus    && useradd -r -u 10002 -g 10002 -s /usr/sbin/nologin creg-consensus && \
     groupadd -g 10003 creg-sandbox      && useradd -r -u 10003 -g 10003 -s /usr/sbin/nologin creg-sandbox && \
     groupadd -g 10004 creg-agent        && useradd -r -u 10004 -g 10004 -s /usr/sbin/nologin creg-agent && \
     groupadd -g 200000 creg-sandbox-host && \
+    groupadd -g 10010 creg-ipc && \
     printf 'creg-sandbox:200000:65536\n' >> /etc/subuid && \
     printf 'creg-sandbox:200000:65536\n' >> /etc/subgid && \
-    mkdir -p /app /data /var/lib/creg /var/lib/creg-rootfs /var/lib/creg-sandbox /run/creg-ipc /etc/creg && \
+    mkdir -p /app /data /var/lib/creg /var/lib/creg-rootfs /var/lib/creg-sandbox /etc/creg && \
     chown 10002:10002 /app /data /var/lib/creg /etc/creg && \
     chown 10003:10003 /var/lib/creg-rootfs && \
-    install -d -m 2770 -o 10002 -g 200000 /var/lib/creg-sandbox/inbox
+    install -d -m 2770 -o 10002 -g 200000 /var/lib/creg-sandbox/inbox && \
+    install -d -m 3770 -o 0 -g 10010 /run/creg-ipc
 
 WORKDIR /app
 COPY --from=builder /build/BUILD-SOURCE-MANIFEST.json /app/BUILD-SOURCE-MANIFEST.json
