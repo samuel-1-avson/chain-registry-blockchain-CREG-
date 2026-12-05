@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use zone_ipc::{
-    ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneIpcToken, ZoneLinkKey, ZoneRequest, ZoneResponse,
+    ServerUidPolicy, ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneIpcToken, ZoneLinkKey, ZoneRequest,
+    ZoneResponse,
 };
 
 use crate::sandbox::{self, SandboxConfig, SandboxResult};
@@ -214,7 +215,8 @@ pub fn backend_from_env() -> Result<Arc<dyn SandboxBackend>> {
                 ZoneId::Sandbox,
                 endpoint,
                 link_key,
-            );
+            )
+            .with_server_uid_policy(ServerUidPolicy::from_env(ZoneId::Consensus)?.as_ref());
             Ok(Arc::new(Zone3IpcBackend::from_env(client)))
         }
         other => anyhow::bail!("unknown CREG_SANDBOX_BACKEND '{}'", other),
