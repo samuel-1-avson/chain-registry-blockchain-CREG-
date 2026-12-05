@@ -182,6 +182,10 @@ with open(manifest_path, "w", encoding="utf-8") as out:
 os.chmod(manifest_path, 0o444)
 PY
 
+# Fail the stage if the digest manifest was not produced; this prevents an
+# incomplete cached rootfs-bundle layer from being reused by final targets.
+RUN test -s /rootfs-out/rootfs-digests.json
+
 # ── Stage 4: Native Rust Workspace Builder (Ubuntu 24.04 + Rust 1.98.1) ──────
 FROM ubuntu:24.04@sha256:a853f94d226358a79c740cfc7bce0c289748f3fe3488d921d038ccd752c61b60 AS builder
 ARG CREG_SPEC_SIGNING_PUBKEY
@@ -317,7 +321,9 @@ COPY testnet/ testnet/
 COPY docker-compose*.yml ./
 
 # Optional committed-source manifest verification (Phase-C reproducible builds).
-COPY BUILD-SOURCE-MANIFEST.json* BUILD-SOURCE-FILES.sha256* ./
+# Non-empty placeholders are committed so this COPY always has sources; the
+# Phase-C build overwrites them with the real manifest and checksum list.
+COPY BUILD-SOURCE-MANIFEST.json BUILD-SOURCE-FILES.sha256 ./
 # The checksum list covers every archived file, including this recipe, so the
 # recipe must be present in /build for `sha256sum -c` to pass.
 COPY Dockerfile ./
