@@ -1,0 +1,20 @@
+image creg-validator-consensusd:v2 id=sha256:a2d55bce9c9ce9007e9acc04cfabb67a8352c92690826c37c6726407e4444900
+absent  nsjail
+absent  npm
+absent  npx
+absent  node
+absent  pip
+absent  pip3
+absent  python3
+absent  python
+absent  cargo
+absent  rustc
+absent  gem
+absent  ruby
+absent  mvn
+absent  java
+PRESENT unshare /usr/bin/unshare
+app dir:
+BUILD-SOURCE-MANIFEST.json
+config
+creg-consensusd

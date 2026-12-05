@@ -1,0 +1,4 @@
+## kernel audit/apparmor denials since the run started (last 40)
+Dec 05 09:52:52 test-box kernel: kauditd_printk_skb: 17 callbacks suppressed
+Dec 05 09:52:52 test-box kernel: audit: type=1400 audit(1796464372.068:9938): apparmor="STATUS" operation="profile_replace" info="same as current profile, skipping" profile="unconfined" name="creg-zone3-sandbox" pid=444947 comm="apparmor_parser"
+Dec 05 10:00:09 test-box kernel: audit: type=1400 audit(1796464809.771:9939): apparmor="STATUS" operation="profile_replace" info="same as current profile, skipping" profile="unconfined" name="creg-zone3-sandbox" pid=449730 comm="apparmor_parser"

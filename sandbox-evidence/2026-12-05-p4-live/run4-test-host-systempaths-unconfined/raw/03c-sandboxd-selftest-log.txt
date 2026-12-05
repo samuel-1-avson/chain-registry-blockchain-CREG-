@@ -1,0 +1,1 @@
+2026-12-05T10:08:49.890143Z  INFO validator::kernel_sandbox::nsjail: sandbox UID isolation active: sandboxd already runs as dedicated UID 200000; nsjail maps guest 99999 to it outside_uid=200000

@@ -1,0 +1,61 @@
+2026-12-05T09:52:51Z START host=test-box rev=07ff4ffbfb069221fe7c07ef5a1ed6042bd3b466
+kernel: 7.0.0-1018-gcp
+os: Ubuntu 24.04.5 LTS
+nproc: 4 mem: 15G disk-free: 6.4G
+docker: 29.1.3
+compose: 2.40.3+ds1-0ubuntu1~24.04.1
+apparmor enabled: Y
+image creg-validator-sandboxd:v2 id=sha256:52e3313af8679c8ad9f1775a707b09b40a48642ce3db70a9f9b588368f222534 revision=07ff4ffbfb069221fe7c07ef5a1ed6042bd3b466 user=200000:200000
+image creg-validator-consensusd:v2 id=sha256:a2d55bce9c9ce9007e9acc04cfabb67a8352c92690826c37c6726407e4444900 revision=07ff4ffbfb069221fe7c07ef5a1ed6042bd3b466 user=10002:10002
+port 9000 listeners: 0
+2026-12-05T09:52:52Z CHECK host-facts => info
+2026-12-05T09:52:52Z test-only zone token at ~/p4v/secret/zone.env (mode 600, not printed)
+2026-12-05T09:52:52Z CHECK apparmor-profile-loaded => pass
+2026-12-05T09:53:16Z compose up sandboxd rc=0
+2026-12-05T09:53:17Z CHECK sandboxd-start => fail
+2026-12-05T09:53:17Z CHECK test-host-workaround-ipc-dir => applied
+2026-12-05T09:53:18Z CHECK sandboxd-start-after-workaround => fail
+2026-12-05T09:53:18Z workaround in effect: ipc-volume-root chown 0:200000 chmod 3770
+User=200000:200000
+ReadonlyRootfs=true
+Privileged=false
+CapDrop=[ALL]
+CapAdd=<no value>
+SecurityOpt=no-new-privileges:true seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet": apparmor=creg-zone3-sandbox 
+NetworkMode=none
+AppArmorProfile=creg-zone3-sandbox
+GroupAdd=[200000]
+PidsLimit=512 Memory=2147483648 NanoCpus=2000000000
+Tmpfs=map[/tmp:rw,nosuid,nodev,size=512m]
+Mounts=/run/creg-ipc:rw:rw=true /var/lib/creg-rootfs:ro:rw=false /var/lib/creg-sandbox/inbox:rw:rw=true 
+seccomp-opt-sha256 38141d7ea33b96c25c47605e315840d51a1fca9e97b563e1c138dd93d73daf91  -
+committed-profile-file-sha256 900d326b2d9a349ab12251d412870387161e070c7c337d3d5cd5e3f9b79d3bcd  ~/p4v/fix-src/chain-registry/config/sandbox/zone3-docker-seccomp.json
+committed-profile-compact-sha256 2a41119ef0f44148beea9af5ba3e370a69b56b95d0be61c7dd7e1e3cf92909c6
+2026-12-05T09:53:18Z CHECK sandboxd-docker-inspect => pass
+Error response from daemon: container 5981ff6165d0bc2d5eef7836653bb1773d157a1eece574115d2f2fc4837f0ede is not running
+host-side /proc/0 (container pid 1):
+grep: /proc/0/status: No such file or directory
+  host: apparmor=cat: /proc/0/attr/current: No such file or directory
+
+2026-12-05T09:53:18Z CHECK sandboxd-in-container-identity => fail
+{"check": "capabilities", "error": "FileNotFoundError: [Errno 2] No such file or directory", "gid": 200000, "groups": [200000, 200000], "result": "fail", "sender": "operator", "ts": "2026-12-05T09:53:19Z", "uid": 200000}
+2026-12-05T09:53:18.143077Z  INFO validator::kernel_sandbox::nsjail: sandbox UID isolation active: sandboxd already runs as dedicated UID 200000; nsjail maps guest 99999 to it outside_uid=200000
+2026-12-05T09:53:21Z CHECK nsjail-self-test => fail
+{"case": "m01-canary-net", "check": "run", "error": "FileNotFoundError: [Errno 2] No such file or directory", "gid": 200000, "groups": [200000, 200000], "result": "fail", "sender": "consensus", "ts": "2026-12-05T09:53:22Z", "uid": 200000}
+2026-12-05T09:54:21Z CHECK zone3-malicious-corpus-m01 => fail
+2026-12-05T09:54:21Z compose up consensusd rc=0
+2026-12-05T09:54:36Z CHECK consensusd-and-sandboxd-together => fail
+2026-12-05T09:54:37Z CHECK consensusd-inspect => info
+2026-12-05T09:54:37Z CHECK zone2-uid-reaches-sandbox-socket => fail
+consensusd samples: 57
+consensusd forbidden-process lines: 0
+sandboxd samples with nsjail|npm|node: 0
+distinct consensusd commands: 
+distinct sandboxd commands: 
+{"case": "m01-canary-net", "check": "run", "error": "FileNotFoundError: [Errno 2] No such file or directory", "gid": 200000, "groups": [200000, 200000], "result": "fail", "sender": "consensus", "ts": "2026-12-05T09:54:38Z", "uid": 200000}
+2026-12-05T09:55:37Z CHECK consensusd-no-package-manager-processes => fail
+{"case": "m07-ci-only", "check": "run", "error": "FileNotFoundError: [Errno 2] No such file or directory", "gid": 200000, "groups": [200000, 200000], "result": "fail", "sender": "consensus", "ts": "2026-12-05T09:55:37Z", "uid": 200000}
+{"case": "m07-ci-only", "check": "run", "error": "FileNotFoundError: [Errno 2] No such file or directory", "gid": 200000, "groups": [200000, 200000], "result": "fail", "sender": "consensus", "ts": "2026-12-05T09:55:38Z", "uid": 200000}
+2026-12-05T09:55:38Z CHECK p4-06-witness-trigger-zone3 => fail
+2026-12-05T09:55:38Z LEAK-CHECK pass: token value not present in evidence
+2026-12-05T09:55:38Z DONE

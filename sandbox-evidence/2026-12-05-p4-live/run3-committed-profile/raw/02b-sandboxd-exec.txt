@@ -1,0 +1,33 @@
+id: uid=200000 gid=200000(creg-sandbox-host) groups=200000(creg-sandbox-host)
+Uid:	200000	200000	200000	200000
+Gid:	200000	200000	200000	200000
+Groups:	200000 200000 
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	1
+apparmor(pid1): creg-zone3-sandbox (enforce)
+
+net ifaces: lo 
+rootfs write: denied
+drwxrws--T 2 root           creg-sandbox-host 4096 Dec  5 10:00 /run/creg-ipc
+drwxr-xr-x 7 creg-sandbox   creg-sandbox      4096 Dec  5 10:00 /var/lib/creg-rootfs
+drwxrws--- 2 creg-consensus creg-sandbox-host 4096 Dec  5 06:28 /var/lib/creg-sandbox/inbox
+total 0
+srw------- 1 200000 creg-sandbox-host 0 Dec  5 10:00 sandbox.sock
+host-side /proc/450157 (container pid 1):
+  host: Name:	creg-sandboxd
+  host: Uid:	200000	200000	200000	200000
+  host: Gid:	200000	200000	200000	200000
+  host: Groups:	200000 200000 
+  host: CapPrm:	0000000000000000
+  host: CapEff:	0000000000000000
+  host: CapBnd:	0000000000000000
+  host: NoNewPrivs:	1
+  host: Seccomp:	2
+  host: apparmor=creg-zone3-sandbox (enforce)
+

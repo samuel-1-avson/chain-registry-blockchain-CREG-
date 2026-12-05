@@ -1,0 +1,1 @@
+ROOTFS-DIGESTS-VERIFIED /rootfs-out/rootfs-digests.json sha256=2d1dba7d865ecfa3b9ac119b028a634aacfeeb6f2f5f4960ea21f89e9514fa21 npm=b744411c1c68/2673 pip=021a3ef064ce/3768 cargo=c4733638d112/1578 rubygems=dcb356f58479/5032 maven=b4f0ecfe69bf/1726

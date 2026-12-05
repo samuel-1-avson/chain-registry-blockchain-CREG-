@@ -1,0 +1,4 @@
+total 12
+drwxrws--T    2 0        200000        4096 Dec  5 10:00 .
+drwxr-xr-x    1 0        0             4096 Dec  5 10:00 ..
+-r--r--r--    1 0        200000          15 Dec  5 10:00 .p4v-test-host-prepared
