@@ -1,0 +1,8 @@
+sandboxd: up
+sandboxd env CREG_SANDBOX_UID: 
+consensusd expected sandbox uid: CREG_ZONE_IPC_SERVER_UIDS=sandbox=10003,agent_runner=10004
+  uid=10003(creg-sandbox) gid=10003(creg-sandbox) groups=10003(creg-sandbox),10010(creg-ipc),200000(creg-sandbox-host)
+  total 0
+  srw-rw---- 1 10004 10010 0 Dec  5 20:30 agent.sock
+  srw-rw---- 1 10002 10010 0 Dec  5 20:30 consensus.sock
+  srw-rw---- 1 10003 10010 0 Dec  5 20:30 sandbox.sock

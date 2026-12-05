@@ -1,0 +1,2 @@
+## kernel DENIED lines, last 40 minutes
+## count by requested_mask/path

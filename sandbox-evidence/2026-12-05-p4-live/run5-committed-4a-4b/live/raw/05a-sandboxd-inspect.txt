@@ -1,0 +1,12 @@
+User=200000:200000
+ReadonlyRootfs=true
+Privileged=false
+CapDrop=[ALL]
+CapAdd=[]
+GroupAdd=[200000 10010]
+NetworkMode=none
+AppArmorProfile=creg-zone3-sandbox
+MaskedPaths=[]
+ReadonlyPaths=[]
+SecurityOpt=no-new-privileges:true seccomp={"defaultAction":"SCMP_ACT_ERRNO apparmor=creg-zone3-sandbox 
+RESULT masked-paths-only-sandboxd-unmasked=1

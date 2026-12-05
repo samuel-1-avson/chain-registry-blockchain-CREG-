@@ -1,0 +1,9 @@
+## stat of the volume root, seen from a throwaway container
+mode=3770 uid=0 gid=10010
+drwxrws--T    2 0        10010         4096 Dec  5 20:26 /ipc
+ls: can't open '/ipc': Permission denied
+total 0
+## group name inside sandboxd (image /etc/group)
+creg-ipc:x:10010:
+parsed: mode=3770 uid=0 gid=10010
+RESULT mode=3770 copy-up-kept-setgid-sticky=yes
