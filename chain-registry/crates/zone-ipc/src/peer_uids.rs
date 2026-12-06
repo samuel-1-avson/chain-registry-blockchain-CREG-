@@ -35,7 +35,9 @@
 //!
 //! An unset or blank variable disables the check (legacy behaviour). A
 //! malformed value, a zone outside the compile-time link matrix, UID 0, an
-//! empty UID list or a duplicate zone is a fatal startup error.
+//! empty UID list, a duplicate zone or a UID listed under two zones is a fatal
+//! startup error. A UID shared by two zones could declare either zone as its
+//! sender, which would undo the sender-to-UID binding between them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,6 +98,7 @@ fn parse_entries(
     relationship: &str,
 ) -> Result<BTreeMap<ZoneId, BTreeSet<u32>>> {
     let mut entries = BTreeMap::new();
+    let mut zone_of_uid: BTreeMap<u32, ZoneId> = BTreeMap::new();
     for entry in raw.split(',') {
         let entry = entry.trim();
         if entry.is_empty() {
@@ -113,7 +116,17 @@ fn parse_entries(
         if entries.contains_key(&zone) {
             bail!("zone '{zone}' is listed twice in the peer-UID policy");
         }
-        entries.insert(zone, parse_uids(uids_raw, zone)?);
+        let uids = parse_uids(uids_raw, zone)?;
+        for uid in &uids {
+            // Zones are unique by now, so a previous owner is always another zone.
+            if let Some(other) = zone_of_uid.insert(*uid, zone) {
+                bail!(
+                    "UID {uid} is listed for both '{other}' and '{zone}' in the peer-UID policy \
+                     for '{local_zone}'; each {relationship} zone needs its own UID"
+                );
+            }
+        }
+        entries.insert(zone, uids);
     }
     if entries.is_empty() {
         bail!("empty peer-UID policy for zone '{local_zone}'");
@@ -137,8 +150,9 @@ impl PeerUidPolicy {
     /// Parse a [`ZONE_IPC_PEER_UIDS_ENV`] value for `local_zone`.
     ///
     /// Rejects unknown zone names, callers outside
-    /// [`allowed_inbound_callers`], UID 0, malformed or empty UID lists, and
-    /// duplicate caller zones.
+    /// [`allowed_inbound_callers`], UID 0, malformed or empty UID lists,
+    /// duplicate caller zones, and a UID listed for more than one caller zone
+    /// (that UID could declare either zone as its sender).
     pub fn parse(local_zone: ZoneId, raw: &str) -> Result<Self> {
         Ok(Self {
             local_zone,
@@ -233,8 +247,9 @@ impl ServerUidPolicy {
     /// Parse a [`ZONE_IPC_SERVER_UIDS_ENV`] value for the client's own zone.
     ///
     /// Rejects unknown zone names, targets outside
-    /// [`allowed_outbound_targets`], UID 0, malformed or empty UID lists, and
-    /// duplicate target zones.
+    /// [`allowed_outbound_targets`], UID 0, malformed or empty UID lists,
+    /// duplicate target zones, and a UID listed for more than one target zone
+    /// (either server could then bind the other's socket and pass the check).
     pub fn parse(local_zone: ZoneId, raw: &str) -> Result<Self> {
         Ok(Self {
             local_zone,
@@ -349,6 +364,45 @@ mod tests {
         assert!(ServerUidPolicy::parse(ZoneId::Gateway, "sandbox=200000").is_err());
         assert!(ServerUidPolicy::parse(ZoneId::Gateway, "consensus=0").is_err());
         assert!(ServerUidPolicy::parse(ZoneId::Sandbox, "gateway=10001").is_err());
+    }
+
+    #[test]
+    fn a_uid_listed_under_two_zones_is_rejected() {
+        // A UID admitted for two callers could declare either one as its
+        // sender, e.g. the agent runner claiming `consensus` to reach a
+        // consensus-only sandbox request.
+        for raw in [
+            "consensus=10002,agent_runner=10002",
+            "consensus=10002|10004,agent_runner=10004",
+        ] {
+            let err = PeerUidPolicy::parse(ZoneId::Sandbox, raw)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("UID") && err.contains("'consensus' and 'agent_runner'"),
+                "{raw}: {err}"
+            );
+        }
+        // The same rule protects the client's server pins: one UID for two
+        // servers lets either bind the other's socket and pass the check.
+        assert!(
+            ServerUidPolicy::parse(ZoneId::Consensus, "sandbox=10004,agent_runner=10004").is_err()
+        );
+
+        // The shipped v2 compose values, including the documented
+        // CREG_SANDBOX_UID=10003 rollback, keep every zone on its own UID.
+        PeerUidPolicy::parse(ZoneId::Sandbox, "consensus=10002,agent_runner=10004").unwrap();
+        PeerUidPolicy::parse(ZoneId::Consensus, "gateway=10001").unwrap();
+        PeerUidPolicy::parse(ZoneId::AgentRunner, "consensus=10002").unwrap();
+        ServerUidPolicy::parse(ZoneId::Gateway, "consensus=10002").unwrap();
+        for sandbox_uid in ["200000", "10003"] {
+            ServerUidPolicy::parse(
+                ZoneId::Consensus,
+                &format!("sandbox={sandbox_uid},agent_runner=10004"),
+            )
+            .unwrap();
+            ServerUidPolicy::parse(ZoneId::AgentRunner, &format!("sandbox={sandbox_uid}")).unwrap();
+        }
     }
 
     #[test]
