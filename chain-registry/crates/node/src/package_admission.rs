@@ -53,6 +53,8 @@ pub enum AdmissionError {
     Revoked(String),
     AlreadyPending(String),
     NamespaceOwned(String),
+    /// G-06: the publisher's Ed25519 key is not on the invite-only allowlist.
+    PublisherNotAllowlisted(String),
     Storage(String),
     ShieldedPublishDisabled(String),
     CertifiedCommitteeRequired(String),
@@ -67,6 +69,7 @@ impl std::fmt::Display for AdmissionError {
             | Self::Revoked(message)
             | Self::AlreadyPending(message)
             | Self::NamespaceOwned(message)
+            | Self::PublisherNotAllowlisted(message)
             | Self::Storage(message)
             | Self::ShieldedPublishDisabled(message) => write!(f, "{}", message),
             Self::CertifiedCommitteeRequired(message) => write!(f, "{}", message),
@@ -375,6 +378,26 @@ pub async fn admit_publish_request(
     options: AdmissionOptions,
 ) -> Result<AdmissionReceipt, AdmissionError> {
     validate_package_id(&request)?;
+    // G-06 invite-only publishing: check the allowlist first, before any
+    // download, IPFS fetch, scan or chain read, so a non-listed publisher
+    // costs a node nothing. The advertised key is authenticated later by the
+    // publisher signature, so checking the claim here cannot be bypassed.
+    {
+        let allowlist = {
+            let state = state.read().await;
+            state.config.publisher_allowlist.clone()
+        };
+        if let Some(allowlist) = allowlist {
+            let advertised = request.publisher_pubkey.trim();
+            let advertised = advertised.strip_prefix("0x").unwrap_or(advertised);
+            let advertised = advertised.to_ascii_lowercase();
+            if !allowlist.iter().any(|key| key == &advertised) {
+                return Err(AdmissionError::PublisherNotAllowlisted(
+                    "publisher not on the testnet allowlist".to_string(),
+                ));
+            }
+        }
+    }
     if request.shielded && !common::shielded_publish_enabled() {
         return Err(AdmissionError::ShieldedPublishDisabled(
             "shielded publish is disabled; set CREG_SHIELDED_PUBLISH_ENABLED=true on the node \
@@ -2387,6 +2410,89 @@ rule TestMaliciousPayload {{
             P2pSubmissionPrecheck::Reject(_)
         ));
 
+        Ok(())
+    }
+
+    // The struct field name is set here; the helper keeps the tests readable.
+    fn allowlist_options(surface: AdmissionSurface) -> AdmissionOptions {
+        AdmissionOptions {
+            surface,
+            verify_publisher_auth: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn publisher_allowlist_rejects_unlisted_key_on_every_surface() -> anyhow::Result<()> {
+        let (state, _tempdir) = make_test_state(1, "http://127.0.0.1:1".into()).await?;
+        let request = signed_request(b"payload", common::sha256_hex(b"payload"), "bafytestdeny");
+        {
+            let mut s = state.write().await;
+            s.config.publisher_allowlist = Some(vec!["ab".repeat(32)]);
+        }
+        for surface in [
+            AdmissionSurface::Rest,
+            AdmissionSurface::Grpc,
+            AdmissionSurface::P2p,
+        ] {
+            let error = admit_publish_request(&state, request.clone(), allowlist_options(surface))
+                .await
+                .expect_err("must reject");
+            assert!(
+                matches!(error, AdmissionError::PublisherNotAllowlisted(_)),
+                "{surface:?} got {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publisher_allowlist_admits_listed_key_on_every_surface() -> anyhow::Result<()> {
+        let (state, _tempdir) = make_test_state(1, "http://127.0.0.1:1".into()).await?;
+        let request = signed_request(b"payload", common::sha256_hex(b"payload"), "bafytestpass");
+        let listed = request.publisher_pubkey.clone();
+        {
+            let mut s = state.write().await;
+            s.config.publisher_allowlist = Some(vec![listed]);
+        }
+        for surface in [
+            AdmissionSurface::Rest,
+            AdmissionSurface::Grpc,
+            AdmissionSurface::P2p,
+        ] {
+            let outcome =
+                admit_publish_request(&state, request.clone(), allowlist_options(surface)).await;
+            if let Err(error) = outcome {
+                assert!(
+                    !matches!(error, AdmissionError::PublisherNotAllowlisted(_)),
+                    "{surface:?} rejected a listed publisher: {error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publisher_allowlist_unset_keeps_publishing_open() -> anyhow::Result<()> {
+        let (state, _tempdir) = make_test_state(1, "http://127.0.0.1:1".into()).await?;
+        let request = signed_request(b"payload", common::sha256_hex(b"payload"), "bafytestopen");
+        {
+            let s = state.read().await;
+            assert!(s.config.publisher_allowlist.is_none());
+        }
+        for surface in [
+            AdmissionSurface::Rest,
+            AdmissionSurface::Grpc,
+            AdmissionSurface::P2p,
+        ] {
+            let outcome =
+                admit_publish_request(&state, request.clone(), allowlist_options(surface)).await;
+            if let Err(error) = outcome {
+                assert!(
+                    !matches!(error, AdmissionError::PublisherNotAllowlisted(_)),
+                    "{surface:?} applied an unconfigured allowlist: {error}"
+                );
+            }
+        }
         Ok(())
     }
 }

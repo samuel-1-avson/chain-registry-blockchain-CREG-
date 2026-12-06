@@ -56,9 +56,8 @@ fn admission_status(error: crate::package_admission::AdmissionError) -> Status {
             Status::invalid_argument(message)
         }
         AdmissionError::InvalidPublisherSignature(_) => Status::permission_denied(message),
-        AdmissionError::Publisher(PublisherAdmissionError::Unstaked(_)) => {
-            Status::permission_denied(message)
-        }
+        AdmissionError::Publisher(PublisherAdmissionError::Unstaked(_))
+        | AdmissionError::PublisherNotAllowlisted(_) => Status::permission_denied(message),
         AdmissionError::Publisher(PublisherAdmissionError::Unavailable(_))
         | AdmissionError::Scanner(crate::admission_scan::AdmissionScanError::IpfsFetch {
             ..
