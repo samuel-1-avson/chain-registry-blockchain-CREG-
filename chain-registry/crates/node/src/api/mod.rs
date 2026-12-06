@@ -806,6 +806,16 @@ async fn health(
 ) -> impl IntoResponse {
     if let Some(axum::extract::Extension(rx)) = health_rx {
         let snap = rx.borrow().clone();
+        let (publisher_allowlist_enabled, publisher_allowlist_size) = {
+            let s = state.read().await;
+            (
+                s.config.publisher_allowlist.is_some(),
+                s.config
+                    .publisher_allowlist
+                    .as_ref()
+                    .map_or(0, |keys| keys.len()),
+            )
+        };
         let (validator_set_sync, sandbox) =
             redact_health_detail(snap.validator_set_sync, snap.sandbox);
         return Json(serde_json::json!({
@@ -814,6 +824,8 @@ async fn health(
             "is_validator": snap.is_validator,
             "version": snap.version,
             "build": build_provenance(),
+            "publisher_allowlist_enabled": publisher_allowlist_enabled,
+            "publisher_allowlist_size": publisher_allowlist_size,
             "validator_set_sync": validator_set_sync,
             "sandbox": sandbox,
             "sync": {
@@ -824,7 +836,16 @@ async fn health(
         }));
     }
     // Fallback path for router unit tests without background watcher layer.
-    let (node_id, is_validator, peers, validator_set_sync, sync_lag_blocks, sync_max_peer_tip) = {
+    let (
+        node_id,
+        is_validator,
+        peers,
+        validator_set_sync,
+        sync_lag_blocks,
+        sync_max_peer_tip,
+        publisher_allowlist_enabled,
+        publisher_allowlist_size,
+    ) = {
         let s = state.read().await;
         (
             s.config.node_id.clone(),
@@ -833,6 +854,11 @@ async fn health(
             s.validator_set_sync.clone(),
             s.sync_lag_blocks,
             s.sync_max_peer_tip,
+            s.config.publisher_allowlist.is_some(),
+            s.config
+                .publisher_allowlist
+                .as_ref()
+                .map_or(0, |keys| keys.len()),
         )
     };
     let mut sandbox = validator::sandbox::engine_status().await;
@@ -848,6 +874,8 @@ async fn health(
         "is_validator": is_validator,
         "version": env!("CARGO_PKG_VERSION"),
         "build": build_provenance(),
+        "publisher_allowlist_enabled": publisher_allowlist_enabled,
+        "publisher_allowlist_size": publisher_allowlist_size,
         "validator_set_sync": validator_set_sync,
         "sandbox": sandbox,
         "sync": {

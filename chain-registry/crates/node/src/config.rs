@@ -319,6 +319,12 @@ pub struct NodeConfig {
     /// controller and revocation signatures must be hybrid. Unset by
     /// default; consensus data, so never taken from the env.
     pub publisher_ed25519_sunset_height: Option<u64>,
+    /// G-06 publisher allowlist: lower-case 64-hex Ed25519 publisher public
+    /// keys. `None` disables the allowlist (pre-allowlist behaviour).
+    pub publisher_allowlist: Option<Vec<String>>,
+    /// Populated when `CREG_PUBLISHER_ALLOWLIST` is malformed; surfaced by
+    /// `validate()` so the node refuses to start.
+    pub publisher_allowlist_config_errors: Vec<String>,
     pub namespace_authority_policies: Vec<common::NamespaceAuthorityPolicySpec>,
     /// Startup-only provenance for consensus-critical authority policy pins.
     /// Activation is rejected unless these values came from a signature-
@@ -424,6 +430,8 @@ impl Default for NodeConfig {
             vote_v4_activation_height: None,
             hybrid_activation_source: None,
             publisher_ed25519_sunset_height: None,
+            publisher_allowlist: None,
+            publisher_allowlist_config_errors: Vec::new(),
             namespace_authority_policies: Vec::new(),
             namespace_authority_policy_source_verified: false,
             namespace_authority_config_errors: Vec::new(),
@@ -525,6 +533,9 @@ impl NodeConfig {
         let grpc_enabled = common::parse_env_bool("CREG_GRPC_ENABLED");
         let grpc_listen_addr = env("CREG_GRPC_LISTEN", "127.0.0.1:50051");
 
+        let (publisher_allowlist, publisher_allowlist_config_errors) =
+            parse_publisher_allowlist_env();
+
         let mut config = Self {
             chain_id: env("CREG_CHAIN_ID", ""),
             network_genesis_hash: env("CREG_GENESIS_HASH", "")
@@ -535,6 +546,8 @@ impl NodeConfig {
             vote_v4_activation_height: None,
             hybrid_activation_source: None,
             publisher_ed25519_sunset_height: None,
+            publisher_allowlist,
+            publisher_allowlist_config_errors,
             namespace_authority_policies,
             namespace_authority_policy_source_verified: false,
             namespace_authority_config_errors,
@@ -824,6 +837,7 @@ impl NodeConfig {
     pub fn validate(&self) -> Vec<String> {
         let mut errors = self.namespace_authority_config_errors.clone();
         errors.extend(self.secrets_config_errors.iter().cloned());
+        errors.extend(self.publisher_allowlist_config_errors.iter().cloned());
 
         let is_zero_like = |value: &str| {
             let trimmed = value.trim();
@@ -1449,6 +1463,50 @@ fn nonempty_env(name: &str) -> Option<String> {
     }
 }
 
+/// Parse `CREG_PUBLISHER_ALLOWLIST` (G-06, invite-only publishing).
+///
+/// Comma-separated Ed25519 publisher public keys, lower-case 64-hex (an
+/// optional `0x` prefix is accepted and normalised away). Unset or blank
+/// disables the allowlist, which is the pre-allowlist behaviour. Anything
+/// else is a fatal configuration error: publishing must fail closed.
+fn parse_publisher_allowlist_env() -> (Option<Vec<String>>, Vec<String>) {
+    let raw = match nonempty_env("CREG_PUBLISHER_ALLOWLIST") {
+        Some(raw) => raw,
+        None => return (None, Vec::new()),
+    };
+    let mut keys: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for (index, entry) in raw.split(',').enumerate() {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            errors.push(format!(
+                "CREG_PUBLISHER_ALLOWLIST has an empty entry at position {}",
+                index + 1
+            ));
+            continue;
+        }
+        let normalised = entry.strip_prefix("0x").unwrap_or(entry);
+        let canonical = normalised.len() == 64
+            && normalised.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && normalised == normalised.to_ascii_lowercase();
+        if !canonical {
+            errors.push(format!(
+                "CREG_PUBLISHER_ALLOWLIST entry {} is not a lower-case 64-hex Ed25519 public key",
+                index + 1
+            ));
+            continue;
+        }
+        let key = normalised.to_string();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    if keys.is_empty() && errors.is_empty() {
+        errors.push("CREG_PUBLISHER_ALLOWLIST is set but lists no publisher keys".to_string());
+    }
+    (Some(keys), errors)
+}
+
 fn p2p_seeds_from_env() -> Vec<String> {
     nonempty_env("CREG_P2P_SEEDS")
         .or_else(|| nonempty_env("CREG_VALIDATOR_P2P_SEEDS"))
@@ -1500,6 +1558,8 @@ mod tests {
             vote_v4_activation_height: None,
             hybrid_activation_source: None,
             publisher_ed25519_sunset_height: None,
+            publisher_allowlist: None,
+            publisher_allowlist_config_errors: vec![],
             namespace_authority_policies: vec![],
             namespace_authority_policy_source_verified: false,
             namespace_authority_config_errors: vec![],
@@ -2493,6 +2553,72 @@ mod tests {
         assert!(
             errors.iter().any(|e| e.contains("CREG_VALIDATOR_KEY")),
             "expected Vault exclusivity error, got {errors:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod publisher_allowlist_tests {
+    use super::{global_test_env_lock, parse_publisher_allowlist_env};
+
+    fn parse_with(value: Option<&str>) -> (Option<Vec<String>>, Vec<String>) {
+        let previous = std::env::var("CREG_PUBLISHER_ALLOWLIST").ok();
+        match value {
+            Some(v) => std::env::set_var("CREG_PUBLISHER_ALLOWLIST", v),
+            None => std::env::remove_var("CREG_PUBLISHER_ALLOWLIST"),
+        }
+        let parsed = parse_publisher_allowlist_env();
+        match previous {
+            Some(v) => std::env::set_var("CREG_PUBLISHER_ALLOWLIST", v),
+            None => std::env::remove_var("CREG_PUBLISHER_ALLOWLIST"),
+        }
+        parsed
+    }
+
+    #[tokio::test]
+    async fn unset_or_blank_disables_the_allowlist() {
+        let _guard = global_test_env_lock().lock().await;
+        assert_eq!(parse_with(None).0, None);
+        assert_eq!(parse_with(Some("   ")).0, None);
+    }
+
+    #[tokio::test]
+    async fn canonical_keys_are_accepted_and_deduplicated() {
+        let _guard = global_test_env_lock().lock().await;
+        let first = "a".repeat(64);
+        let second = "b".repeat(64);
+        let raw = format!("{}, 0x{}, {}", first, second, first);
+        let (parsed, errors) = parse_with(Some(&raw));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(parsed, Some(vec![first, second]));
+    }
+
+    #[tokio::test]
+    async fn malformed_entries_are_fatal() {
+        let _guard = global_test_env_lock().lock().await;
+
+        let short = "a".repeat(63);
+        let (parsed, errors) = parse_with(Some(&short));
+        assert!(parsed.is_some());
+        assert!(
+            errors.iter().any(|e| e.contains("64-hex")),
+            "short key must be reported: {errors:?}"
+        );
+
+        let upper = "A".repeat(64);
+        let (_, errors) = parse_with(Some(&upper));
+        assert!(
+            errors.iter().any(|e| e.contains("64-hex")),
+            "upper-case key must be reported: {errors:?}"
+        );
+
+        let first = "a".repeat(64);
+        let second = "b".repeat(64);
+        let with_gap = format!("{},,{}", first, second);
+        let (_, errors) = parse_with(Some(&with_gap));
+        assert!(
+            errors.iter().any(|e| e.contains("empty entry")),
+            "gap must be reported: {errors:?}"
         );
     }
 }

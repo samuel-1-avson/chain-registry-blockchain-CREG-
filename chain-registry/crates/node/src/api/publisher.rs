@@ -67,6 +67,7 @@ pub(crate) fn rest_admission_error(error: crate::package_admission::AdmissionErr
             StatusCode::BAD_REQUEST
         }
         AdmissionError::Publisher(PublisherAdmissionError::Unstaked(_))
+        | AdmissionError::PublisherNotAllowlisted(_)
         | AdmissionError::Revoked(_) => StatusCode::FORBIDDEN,
         AdmissionError::Publisher(PublisherAdmissionError::Unavailable(_))
         | AdmissionError::CertifiedCommitteeRequired(_)
