@@ -1,0 +1,1 @@
+{"check": "health", "error": "PermissionError: [Errno 13] Permission denied", "gid": 10002, "groups": [10002, 200000], "result": "fail", "sender": "consensus", "ts": "2026-12-06T01:13:58Z", "uid": 10002}

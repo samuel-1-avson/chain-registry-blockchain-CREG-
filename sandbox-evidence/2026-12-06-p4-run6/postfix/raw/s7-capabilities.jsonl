@@ -1,0 +1,3 @@
+{"check": "capabilities", "gid": 10002, "groups": [10002, 10010, 200000], "reply": {"op": "capabilities", "report": {"capabilities": {"available_engines": [], "fallback_active": false, "kind": "sandbox", "max_timeout_secs": 10, "rootfs_configured": true, "selected_engine": "nsjail"}, "schema_version": 1, "status": "ok", "zone": "sandbox"}}, "result": "pass", "secs": 0.0, "sender": "consensus", "ts": "2026-12-06T08:43:55Z", "uid": 10002}
+fallback_active=False selected_engine=nsjail
+verdict=pass

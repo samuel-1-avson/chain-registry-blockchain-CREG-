@@ -1,0 +1,3 @@
+engine=nsjail exit_code=67 findings=['SB-INSTALL-FAILED']
+failed_uses=fs-write,sh-redirect
+verdict=fail

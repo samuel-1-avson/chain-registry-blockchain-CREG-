@@ -1,0 +1,43 @@
+time="2026-12-06T06:39:24Z" level=warning msg="The \"CREG_GATEWAY_ADMIN_TOKEN\" variable is not set. Defaulting to a blank string."
+time="2026-12-06T06:39:24Z" level=warning msg="The \"CREG_VALIDATOR_PQ_KEY\" variable is not set. Defaulting to a blank string."
+down rc=0
+Error response from daemon: get creg-shadow_creg_zone_ipc: no such volume
+volume rm rc=1
+time="2026-12-06T06:39:24Z" level=warning msg="The \"CREG_GATEWAY_ADMIN_TOKEN\" variable is not set. Defaulting to a blank string."
+time="2026-12-06T06:39:24Z" level=warning msg="The \"CREG_VALIDATOR_PQ_KEY\" variable is not set. Defaulting to a blank string."
+ Network creg-shadow_creg_zone_p2p  Creating
+ Network creg-shadow_creg_zone_p2p  Created
+ Network creg-shadow_creg_zone_agent_egress  Creating
+ Network creg-shadow_creg_zone_agent_egress  Created
+ Network creg-shadow_creg_zone_dmz  Creating
+ Network creg-shadow_creg_zone_dmz  Created
+ Volume creg-shadow_creg_zone_ipc  Creating
+ Volume creg-shadow_creg_zone_ipc  Created
+ Volume creg-shadow_creg_chain_data  Creating
+ Volume creg-shadow_creg_chain_data  Created
+ Volume creg-shadow_creg_sandbox_inbox  Creating
+ Volume creg-shadow_creg_sandbox_inbox  Created
+ Volume creg-shadow_creg_rootfs  Creating
+ Volume creg-shadow_creg_rootfs  Created
+ Container creg-shadow-creg-sandboxd-1  Creating
+ Container creg-shadow-creg-sandboxd-1  Created
+ Container creg-shadow-creg-agent-runner-1  Creating
+ Container creg-shadow-creg-agent-runner-1  Created
+ Container creg-shadow-creg-consensusd-1  Creating
+ Container creg-shadow-creg-consensusd-1  Created
+ Container creg-shadow-creg-gateway-1  Creating
+ Container creg-shadow-creg-gateway-1  Created
+ Container creg-shadow-creg-sandboxd-1  Starting
+ Container creg-shadow-creg-sandboxd-1  Started
+ Container creg-shadow-creg-agent-runner-1  Starting
+ Container creg-shadow-creg-agent-runner-1  Started
+ Container creg-shadow-creg-consensusd-1  Starting
+ Container creg-shadow-creg-consensusd-1  Started
+ Container creg-shadow-creg-gateway-1  Starting
+ Container creg-shadow-creg-gateway-1  Started
+up rc=0
+stable=yes
+creg-shadow-creg-gateway-1: running exit=0 restarts=0
+creg-shadow-creg-consensusd-1: running exit=0 restarts=0
+creg-shadow-creg-sandboxd-1: running exit=0 restarts=0
+creg-shadow-creg-agent-runner-1: running exit=0 restarts=0

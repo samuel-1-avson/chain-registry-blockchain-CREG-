@@ -1,0 +1,3 @@
+exit_code=3 findings=['KB-CANARY-EXFIL', 'KB-NET-UNDECLARED', 'SB-INSTALL-FAILED']
+net_undeclared=True install_failed_expected=True
+verdict=pass

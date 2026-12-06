@@ -1,0 +1,3 @@
+before: loaded
+apparmor_parser rc=0
+creg-zone3-sandbox (enforce)
