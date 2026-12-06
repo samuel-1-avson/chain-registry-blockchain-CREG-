@@ -237,7 +237,7 @@ wall_timeout_secs = 45
 max_daily_api_spend_usd = 25.0   # Enforced atomically inside creg-llm-proxy
 
 [providers.local_vllm]
-kind = "openai_compatible"       # Supports: ollama | vllm | llama_cpp | sglang | lm_studio | openai_compatible
+kind = "open_ai_compatible"      # Supports: ollama | vllm | llama_cpp | sglang | lm_studio | open_ai_compatible
 base_url = "http://127.0.0.1:8000/v1"
 model = "Qwen/Qwen2.5-Coder-32B-Instruct-AWQ"
 model_family = "qwen2.5-coder"
@@ -265,7 +265,7 @@ model_family = "claude"
 api_key_secret_ref = "vault:secret/data/creg/llm#anthropic_api_key"
 
 [providers.openai_api]
-kind = "openai"                  # Supports OpenAI & OpenRouter ("kind = openrouter")
+kind = "open_ai"                 # OpenRouter uses kind = "open_router"
 model = "gpt-4.1"
 model_family = "openai"
 api_key_secret_ref = "vault:secret/data/creg/llm#openai_api_key"
