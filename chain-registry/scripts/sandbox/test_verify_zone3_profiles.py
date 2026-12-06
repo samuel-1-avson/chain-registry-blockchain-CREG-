@@ -367,6 +367,50 @@ class ZoneIpcWiringTests(unittest.TestCase):
                 errors = verify.zone_ipc_compose_errors(views)
                 self.assertTrue(any(needle in error for error in errors), errors)
 
+    def test_shipped_compose_declares_per_zone_link_keys(self):
+        for path, views in self._view_pairs(self._compose()):
+            with self.subTest(path=path):
+                self.assertEqual(verify.zone_ipc_link_key_errors(views), [])
+
+    def test_a_foreign_link_key_on_a_zone_is_rejected(self):
+        old = '''      CREG_ZONE_LINK_KEY_GATEWAY_TO_CONSENSUS: ${CREG_ZONE_LINK_KEY_GATEWAY_TO_CONSENSUS:-}
+'''
+        new = old + '''      CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX:-}
+'''
+        text = self._compose().replace(old, new, 1)
+        self.assertNotEqual(text, self._compose())
+        for path, views in self._view_pairs(text):
+            with self.subTest(path=path):
+                errors = verify.zone_ipc_link_key_errors(views)
+                self.assertTrue(
+                    any("creg-gateway link keys must be" in error for error in errors), errors
+                )
+
+    def test_a_missing_link_key_on_a_zone_is_rejected(self):
+        old = '''      CREG_ZONE_LINK_KEY_AGENT_RUNNER_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_AGENT_RUNNER_TO_SANDBOX:-}
+'''
+        text = self._compose().replace(old, "", 1)
+        self.assertNotEqual(text, self._compose())
+        for path, views in self._view_pairs(text):
+            with self.subTest(path=path):
+                errors = verify.zone_ipc_link_key_errors(views)
+                self.assertTrue(
+                    any("creg-sandboxd link keys must be" in error for error in errors), errors
+                )
+
+    def test_a_literal_link_key_is_rejected(self):
+        text = self._compose().replace(
+            "${CREG_ZONE_LINK_KEY_GATEWAY_TO_CONSENSUS:-}", "ab" * 32, 1
+        )
+        self.assertNotEqual(text, self._compose())
+        for path, views in self._view_pairs(text):
+            with self.subTest(path=path):
+                errors = verify.zone_ipc_link_key_errors(views)
+                self.assertTrue(
+                    any("must come from the environment, not a literal" in error for error in errors),
+                    errors,
+                )
+
     def test_shipped_dockerfile_and_compose_are_clean_on_both_paths(self):
         self.assertEqual(
             verify.zone_ipc_dockerfile_errors(verify.read(verify.DOCKERFILE)), []
