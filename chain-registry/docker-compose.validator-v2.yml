@@ -45,11 +45,13 @@ services:
       CREG_GATEWAY_ADMIN_LISTEN: 127.0.0.1:18080
       CREG_GATEWAY_ADMIN_TOKEN: ${CREG_GATEWAY_ADMIN_TOKEN}
       CREG_CONSENSUS_IPC_ADDR: unix:///run/creg-ipc/consensus.sock
+      CREG_ZONE_IPC_PEER_UIDS: "operator=10005"
       CREG_ZONE_IPC_SERVER_UIDS: "consensus=10002"
       # T5: per-link keys. A zone holds only the keys for links it takes
       # part in; with every key unset the shared token below is still used,
       # so an existing deployment starts unchanged.
       CREG_ZONE_LINK_KEY_GATEWAY_TO_CONSENSUS: ${CREG_ZONE_LINK_KEY_GATEWAY_TO_CONSENSUS:-}
+      CREG_ZONE_LINK_KEY_OPERATOR_TO_GATEWAY: ${CREG_ZONE_LINK_KEY_OPERATOR_TO_GATEWAY:-}
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
     volumes:
       - creg_zone_ipc:/run/creg-ipc:rw
@@ -90,11 +92,12 @@ services:
       CREG_SANDBOX_BACKEND: zone3
       CREG_SANDBOX_INBOX_DIR: /var/lib/creg-sandbox/inbox
       CREG_AGENT_IPC_ADDR: unix:///run/creg-ipc/agent.sock
-      CREG_ZONE_IPC_PEER_UIDS: "gateway=10001"
+      CREG_ZONE_IPC_PEER_UIDS: "gateway=10001,operator=10005"
       CREG_ZONE_IPC_SERVER_UIDS: "sandbox=${CREG_SANDBOX_UID:-200000},agent_runner=10004"
       CREG_ZONE_LINK_KEY_GATEWAY_TO_CONSENSUS: ${CREG_ZONE_LINK_KEY_GATEWAY_TO_CONSENSUS:-}
       CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX:-}
       CREG_ZONE_LINK_KEY_CONSENSUS_TO_AGENT_RUNNER: ${CREG_ZONE_LINK_KEY_CONSENSUS_TO_AGENT_RUNNER:-}
+      CREG_ZONE_LINK_KEY_OPERATOR_TO_CONSENSUS: ${CREG_ZONE_LINK_KEY_OPERATOR_TO_CONSENSUS:-}
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       # The node reads CREG_VALIDATOR_KEY; CREG_VALIDATOR_PRIVKEY is the old
       # name in this file and is accepted as a fallback.
@@ -160,9 +163,10 @@ services:
     environment:
       RUST_LOG: ${RUST_LOG:-info}
       CREG_SANDBOX_IPC_ADDR: unix:///run/creg-ipc/sandbox.sock
-      CREG_ZONE_IPC_PEER_UIDS: "consensus=10002,agent_runner=10004"
+      CREG_ZONE_IPC_PEER_UIDS: "consensus=10002,agent_runner=10004,operator=10005"
       CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX:-}
       CREG_ZONE_LINK_KEY_AGENT_RUNNER_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_AGENT_RUNNER_TO_SANDBOX:-}
+      CREG_ZONE_LINK_KEY_OPERATOR_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_OPERATOR_TO_SANDBOX:-}
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       CREG_SANDBOX_ROOTFS: /var/lib/creg-rootfs
       CREG_SANDBOX_ENGINE: ${CREG_SANDBOX_ENGINE:-nsjail}
@@ -197,10 +201,11 @@ services:
       RUST_LOG: ${RUST_LOG:-info}
       CREG_AGENT_IPC_ADDR: unix:///run/creg-ipc/agent.sock
       CREG_SANDBOX_IPC_ADDR: unix:///run/creg-ipc/sandbox.sock
-      CREG_ZONE_IPC_PEER_UIDS: "consensus=10002"
+      CREG_ZONE_IPC_PEER_UIDS: "consensus=10002,operator=10005"
       CREG_ZONE_IPC_SERVER_UIDS: "sandbox=${CREG_SANDBOX_UID:-200000}"
       CREG_ZONE_LINK_KEY_CONSENSUS_TO_AGENT_RUNNER: ${CREG_ZONE_LINK_KEY_CONSENSUS_TO_AGENT_RUNNER:-}
       CREG_ZONE_LINK_KEY_AGENT_RUNNER_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_AGENT_RUNNER_TO_SANDBOX:-}
+      CREG_ZONE_LINK_KEY_OPERATOR_TO_AGENT_RUNNER: ${CREG_ZONE_LINK_KEY_OPERATOR_TO_AGENT_RUNNER:-}
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       CREG_AI_CONFIG: ${CREG_AI_CONFIG:-/etc/creg/validator-ai.toml}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -215,6 +220,39 @@ services:
       - creg_zone_agent_egress
     depends_on:
       - creg-sandboxd
+
+  # T5 item 2: operator diagnostics principal, opt-in with
+  #   docker compose --profile operator ...
+  # It holds only the OPERATOR_TO_* link keys and is the only principal the
+  # zones admit as `operator`. The doctor runs here rather than on the host,
+  # so no personal host UID becomes a zone principal.
+  creg-operator:
+    profiles:
+      - operator
+    build:
+      context: .
+      target: node-cli
+    image: creg-node-cli:p4v
+    user: "10005:10005"
+    group_add:
+      - "10010"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    network_mode: none
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      CREG_ZONE_IPC_SERVER_UIDS: "gateway=10001,consensus=10002,sandbox=${CREG_SANDBOX_UID:-200000},agent_runner=10004"
+      CREG_ZONE_LINK_KEY_OPERATOR_TO_GATEWAY: ${CREG_ZONE_LINK_KEY_OPERATOR_TO_GATEWAY:-}
+      CREG_ZONE_LINK_KEY_OPERATOR_TO_CONSENSUS: ${CREG_ZONE_LINK_KEY_OPERATOR_TO_CONSENSUS:-}
+      CREG_ZONE_LINK_KEY_OPERATOR_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_OPERATOR_TO_SANDBOX:-}
+      CREG_ZONE_LINK_KEY_OPERATOR_TO_AGENT_RUNNER: ${CREG_ZONE_LINK_KEY_OPERATOR_TO_AGENT_RUNNER:-}
+    volumes:
+      - creg_zone_ipc:/run/creg-ipc:rw
 
 volumes:
   creg_zone_ipc:
