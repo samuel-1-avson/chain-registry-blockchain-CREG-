@@ -459,20 +459,21 @@ class ZoneIpcWiringTests(unittest.TestCase):
 
     def test_unlisted_caller_on_sandboxd_is_rejected(self):
         regressed = self._compose().replace(
-            '      CREG_ZONE_IPC_PEER_UIDS: "consensus=10002,agent_runner=10004"',
-            '      CREG_ZONE_IPC_PEER_UIDS: "consensus=10002,agent_runner=10004,gateway=10001"',
+            '      CREG_ZONE_IPC_PEER_UIDS: "consensus=10002,agent_runner=10004,operator=10005"',
+            '      CREG_ZONE_IPC_PEER_UIDS: "consensus=10002,agent_runner=10004,operator=10005,gateway=10001"',
         )
         self._assert_compose_rejected(
             regressed, "creg-sandboxd CREG_ZONE_IPC_PEER_UIDS must be"
         )
 
-    def test_operator_admission_is_rejected(self):
+    def test_operator_admission_must_be_uid_10005(self):
         regressed = self._compose().replace(
-            '      CREG_ZONE_IPC_PEER_UIDS: "gateway=10001"',
             '      CREG_ZONE_IPC_PEER_UIDS: "gateway=10001,operator=10005"',
+            '      CREG_ZONE_IPC_PEER_UIDS: "gateway=10001,operator=10004"',
         )
         self._assert_compose_rejected(
-            regressed, "creg-consensusd CREG_ZONE_IPC_PEER_UIDS must not admit the operator zone"
+            regressed,
+            "creg-consensusd CREG_ZONE_IPC_PEER_UIDS may admit the operator only as 10005",
         )
 
     def test_hard_coded_sandbox_uid_breaks_the_rollback(self):

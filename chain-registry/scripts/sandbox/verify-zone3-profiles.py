@@ -702,6 +702,7 @@ ZONE_IPC_SERVICES = (
     "creg-consensusd",
     "creg-sandboxd",
     "creg-agent-runner",
+    "creg-operator",
 )
 
 # Canonical inbound links, kept in sync with allowed_inbound_callers() in
@@ -715,15 +716,17 @@ ZONE_IPC_LINK_MATRIX = {
 }
 
 # Exact compose wiring from the approved zone-IPC design (section 3.6).
+# The operator sidecar is opt-in (compose profile `operator`), but the wiring
+# is static: UID 10005 is the only principal any zone admits as `operator`.
 ZONE_IPC_EXPECTED = {
     "creg-gateway": {
         "group_add": {"10010"},
-        "peer_uids": None,
+        "peer_uids": {"operator": {"10005"}},
         "server_uids": {"consensus": {"10002"}},
     },
     "creg-consensusd": {
         "group_add": {"200000", "10010"},
-        "peer_uids": {"gateway": {"10001"}},
+        "peer_uids": {"gateway": {"10001"}, "operator": {"10005"}},
         "server_uids": {
             "sandbox": {"${CREG_SANDBOX_UID:-200000}"},
             "agent_runner": {"10004"},
@@ -731,13 +734,27 @@ ZONE_IPC_EXPECTED = {
     },
     "creg-sandboxd": {
         "group_add": {"200000", "10010"},
-        "peer_uids": {"consensus": {"10002"}, "agent_runner": {"10004"}},
+        "peer_uids": {
+            "consensus": {"10002"},
+            "agent_runner": {"10004"},
+            "operator": {"10005"},
+        },
         "server_uids": None,
     },
     "creg-agent-runner": {
         "group_add": {"10010"},
-        "peer_uids": {"consensus": {"10002"}},
+        "peer_uids": {"consensus": {"10002"}, "operator": {"10005"}},
         "server_uids": {"sandbox": {"${CREG_SANDBOX_UID:-200000}"}},
+    },
+    "creg-operator": {
+        "group_add": {"10010"},
+        "peer_uids": None,
+        "server_uids": {
+            "gateway": {"10001"},
+            "consensus": {"10002"},
+            "sandbox": {"${CREG_SANDBOX_UID:-200000}"},
+            "agent_runner": {"10004"},
+        },
     },
 }
 
@@ -936,7 +953,12 @@ def zone_ipc_compose_errors(views: dict[str, dict]) -> list[str]:
                     f"{name} {key} must be {expected[expected_key]}, got {parsed}"
                 )
             if raw and "operator=" in str(raw).replace(" ", ""):
-                errors.append(f"{name} {key} must not admit the operator zone")
+                admitted = _zone_uid_pairs(raw, f"{name} {key}", []) or {}
+                if admitted.get("operator") != {"10005"}:
+                    errors.append(
+                        f"{name} {key} may admit the operator only as 10005, "
+                        f"got {sorted(admitted.get('operator') or [])}"
+                    )
     return errors
 
 
@@ -969,6 +991,7 @@ def zone_ipc_link_key_errors(views: dict[str, dict]) -> list[str]:
         "creg-consensusd": "consensus",
         "creg-sandboxd": "sandbox",
         "creg-agent-runner": "agent_runner",
+        "creg-operator": "operator",
     }
     deployed = set(service_to_zone.values())
     for name in ZONE_IPC_EXPECTED:
