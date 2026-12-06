@@ -1,0 +1,20 @@
+2026-12-06T08:43:31Z START stage1 host=test-box rev=6297e0bc654d7841d93ec15b952a521b45d26ef5 src=~/p4v6/src-fix/chain-registry
+2026-12-06T08:43:31Z test-only secrets at ~/p4v6/secret (mode 600, not printed)
+2026-12-06T08:43:32Z CHECK image-revisions-accepted => pass
+2026-12-06T08:43:32Z CHECK verify-zone3-profiles => pass
+2026-12-06T08:43:32Z CHECK apparmor-profile-loaded => pass
+2026-12-06T08:43:33Z compose up rc=0
+2026-12-06T08:43:53Z CHECK all-four-zones-start => pass
+2026-12-06T08:43:54Z CHECK ipc-dir-mode-and-owner => pass
+2026-12-06T08:43:54Z CHECK ipc-socket-modes-owners-group => pass
+2026-12-06T08:43:54Z CHECK zone2-uid-reaches-sandbox-socket => pass
+2026-12-06T08:43:55Z CHECK nsjail-self-test-fallback-inactive => pass
+2026-12-06T08:43:56Z CHECK zone3-malicious-corpus-m01 => pass
+2026-12-06T08:43:57Z CHECK negative-uid-10001-refused => pass
+2026-12-06T08:43:58Z CHECK negative-sender-spoof-refused => pass
+2026-12-06T08:43:58Z CHECK negative-uid-200000-refused => pass
+2026-12-06T08:43:59Z CHECK negative-not-in-group-refused => pass
+2026-12-06T08:43:59Z DONE stage1-shadow.sh fails=0
+2026-12-06T08:44:08Z START devnull6
+2026-12-06T08:44:09Z CHECK devnull-usable-in-real-phase => pass
+2026-12-06T08:44:09Z DONE devnull6.sh fails=0

@@ -1,0 +1,71 @@
+time="2026-12-06T06:02:02Z" level=warning msg="The \"CREG_VALIDATOR_PQ_KEY\" variable is not set. Defaulting to a blank string."
+ Container creg-shadow-creg-gateway-1  Stopping
+ Container creg-shadow-creg-gateway-1  Stopped
+ Container creg-shadow-creg-gateway-1  Removing
+ Container creg-shadow-creg-gateway-1  Removed
+ Container creg-shadow-creg-consensusd-1  Stopping
+ Container creg-shadow-creg-consensusd-1  Stopped
+ Container creg-shadow-creg-consensusd-1  Removing
+ Container creg-shadow-creg-consensusd-1  Removed
+ Container creg-shadow-creg-agent-runner-1  Stopping
+ Container creg-shadow-creg-agent-runner-1  Stopped
+ Container creg-shadow-creg-agent-runner-1  Removing
+ Container creg-shadow-creg-agent-runner-1  Removed
+ Container creg-shadow-creg-sandboxd-1  Stopping
+ Container creg-shadow-creg-sandboxd-1  Stopped
+ Container creg-shadow-creg-sandboxd-1  Removing
+ Container creg-shadow-creg-sandboxd-1  Removed
+ Network creg-shadow_creg_zone_p2p  Removing
+ Network creg-shadow_creg_zone_dmz  Removing
+ Network creg-shadow_creg_zone_agent_egress  Removing
+ Network creg-shadow_creg_zone_dmz  Removed
+ Network creg-shadow_creg_zone_agent_egress  Removed
+ Network creg-shadow_creg_zone_p2p  Removed
+down rc=0
+creg-shadow_creg_zone_ipc
+volume rm rc=0
+time="2026-12-06T06:02:33Z" level=warning msg="The \"CREG_VALIDATOR_PQ_KEY\" variable is not set. Defaulting to a blank string."
+ Network creg-shadow_creg_zone_dmz  Creating
+ Network creg-shadow_creg_zone_dmz  Created
+ Network creg-shadow_creg_zone_p2p  Creating
+ Network creg-shadow_creg_zone_p2p  Created
+ Network creg-shadow_creg_zone_agent_egress  Creating
+ Network creg-shadow_creg_zone_agent_egress  Created
+ Volume creg-shadow_creg_zone_ipc  Creating
+ Volume creg-shadow_creg_zone_ipc  Created
+ Container creg-shadow-creg-sandboxd-1  Creating
+ Container creg-shadow-creg-sandboxd-1  Created
+ Container creg-shadow-creg-agent-runner-1  Creating
+ Container creg-shadow-creg-agent-runner-1  Created
+ Container creg-shadow-creg-consensusd-1  Creating
+ Container creg-shadow-creg-consensusd-1  Created
+ Container creg-shadow-creg-gateway-1  Creating
+ Container creg-shadow-creg-gateway-1  Created
+ Container creg-shadow-creg-sandboxd-1  Starting
+ Container creg-shadow-creg-sandboxd-1  Started
+ Container creg-shadow-creg-agent-runner-1  Starting
+ Container creg-shadow-creg-agent-runner-1  Started
+ Container creg-shadow-creg-consensusd-1  Starting
+ Container creg-shadow-creg-consensusd-1  Started
+ Container creg-shadow-creg-gateway-1  Starting
+ Container creg-shadow-creg-gateway-1  Started
+up rc=0
+creg-shadow-creg-gateway-1: running exit=0 restarts=0
+creg-shadow-creg-consensusd-1: running exit=0 restarts=0
+creg-shadow-creg-sandboxd-1: running exit=0 restarts=0
+creg-shadow-creg-agent-runner-1: running exit=0 restarts=0
+--- ipc
+3770 0 10010 /ipc
+srw-rw---- 10004 10010 /ipc/agent.sock
+srw-rw---- 10002 10010 /ipc/consensus.sock
+srw-rw---- 10003 10010 /ipc/sandbox.sock
+--- pins
+CREG_ZONE_IPC_SERVER_UIDS=sandbox=10003,agent_runner=10004
+CREG_ZONE_IPC_SERVER_UIDS=sandbox=10003
+--- volumes
+volume creg-shadow_creg_chain_data: present
+volume creg-shadow_creg_rootfs: present
+volume creg-shadow_creg_sandbox_inbox: present
+volumes_kept_rc=0
+--- health as 10002
+{"check": "health", "gid": 10002, "groups": [10002, 10010, 200000], "reply": {"op": "health", "status": "ok", "zone": "sandbox"}, "result": "pass", "secs": 0.001, "sender": "consensus", "ts": "2026-12-06T06:02:55Z", "uid": 10002}

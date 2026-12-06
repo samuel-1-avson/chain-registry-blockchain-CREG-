@@ -1,0 +1,18 @@
+creg-shadow-creg-gateway-1: running exit=0 restarts=0
+creg-shadow-creg-consensusd-1: running exit=0 restarts=0
+creg-shadow-creg-sandboxd-1: running exit=0 restarts=0
+creg-shadow-creg-agent-runner-1: running exit=0 restarts=0
+--- creg-shadow-creg-gateway-1 (last 15 log lines)
+[2m2026-12-06T08:42:03.475879Z[0m [32m INFO[0m [2mzone_ipc::peer_uids[0m[2m:[0m zone IPC peer-UID allowlist is unset or blank; any declared sender is accepted [3mzone[0m[2m=[0mgateway [3menv[0m[2m=[0m"CREG_ZONE_IPC_PEER_UIDS"
+[2m2026-12-06T08:42:03.476179Z[0m [32m INFO[0m [2mcreg_gateway[0m[2m:[0m Zone 1 creg-gateway online (INV-01 enforced) [3mpublic[0m[2m=[0m0.0.0.0:8080 [3madmin[0m[2m=[0m127.0.0.1:18080 [3mgateway_ipc[0m[2m=[0m127.0.0.1:19001 [3mconsensus_ipc[0m[2m=[0munix:///run/creg-ipc/consensus.sock
+--- creg-shadow-creg-consensusd-1 (last 15 log lines)
+[2m2026-12-06T08:42:03.315297Z[0m [32m INFO[0m [2mcreg_consensusd[0m[2m:[0m Zone 2 creg-consensusd online (INV-01 enforced) [3mipc[0m[2m=[0munix:///run/creg-ipc/consensus.sock [3mnode_id[0m[2m=[0mvalidator-01
+--- creg-shadow-creg-sandboxd-1 (last 15 log lines)
+[2m2026-12-06T08:42:02.870251Z[0m [32m INFO[0m [2mvalidator::kernel_sandbox::nsjail[0m[2m:[0m sandbox UID isolation active: sandboxd already runs as dedicated UID 200000; nsjail maps guest 99999 to it [3moutside_uid[0m[2m=[0m200000
+[2m2026-12-06T08:42:02.870658Z[0m [32m INFO[0m [2mcreg_sandboxd[0m[2m:[0m Zone 3 creg-sandboxd online (INV-01 enforced) [3mipc[0m[2m=[0munix:///run/creg-ipc/sandbox.sock
+[2m2026-12-06T08:42:27.874636Z[0m [32m INFO[0m [2mvalidator::sandbox[0m[2m:[0m Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-corpus-m01-canary-net@0.1.0
+[2m2026-12-06T08:42:28.989638Z[0m [33m WARN[0m [2mzone_ipc[0m[2m:[0m rejected Unix zone-ipc connection from unauthorized UID [3mzone[0m[2m=[0msandbox [3mpeer_uid[0m[2m=[0m10001
+[2m2026-12-06T08:42:29.591570Z[0m [33m WARN[0m [2mzone_ipc[0m[2m:[0m rejected zone-ipc frame: declared sender is not bound to the peer UID [3mzone[0m[2m=[0msandbox [3mpeer_uid[0m[2m=[0mSome(10002) [3msender[0m[2m=[0magent_runner
+[2m2026-12-06T08:42:30.208878Z[0m [33m WARN[0m [2mzone_ipc[0m[2m:[0m rejected Unix zone-ipc connection from unauthorized UID [3mzone[0m[2m=[0msandbox [3mpeer_uid[0m[2m=[0m200000
+--- creg-shadow-creg-agent-runner-1 (last 15 log lines)
+[2m2026-12-06T08:42:03.019777Z[0m [32m INFO[0m [2mcreg_agent_runner[0m[2m:[0m Zone 4 creg-agent-runner online (INV-01 enforced) [3mipc[0m[2m=[0munix:///run/creg-ipc/agent.sock [3msandbox_ipc[0m[2m=[0munix:///run/creg-ipc/sandbox.sock

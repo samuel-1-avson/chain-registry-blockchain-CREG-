@@ -1,0 +1,45 @@
+time="2026-12-06T06:08:12Z" level=warning msg="The \"CREG_VALIDATOR_PQ_KEY\" variable is not set. Defaulting to a blank string."
+ Container creg-shadow-creg-gateway-1  Stopping
+ Container creg-shadow-creg-gateway-1  Stopped
+ Container creg-shadow-creg-gateway-1  Removing
+ Container creg-shadow-creg-gateway-1  Removed
+ Container creg-shadow-creg-consensusd-1  Stopping
+ Container creg-shadow-creg-consensusd-1  Stopped
+ Container creg-shadow-creg-consensusd-1  Removing
+ Container creg-shadow-creg-consensusd-1  Removed
+ Container creg-shadow-creg-agent-runner-1  Stopping
+ Container creg-shadow-creg-agent-runner-1  Stopped
+ Container creg-shadow-creg-agent-runner-1  Removing
+ Container creg-shadow-creg-agent-runner-1  Removed
+ Container creg-shadow-creg-sandboxd-1  Stopping
+ Container creg-shadow-creg-sandboxd-1  Stopped
+ Container creg-shadow-creg-sandboxd-1  Removing
+ Container creg-shadow-creg-sandboxd-1  Removed
+ Volume creg-shadow_creg_zone_ipc  Removing
+ Network creg-shadow_creg_zone_dmz  Removing
+ Volume creg-shadow_creg_chain_data  Removing
+ Volume creg-shadow_creg_rootfs  Removing
+ Volume creg-shadow_creg_sandbox_inbox  Removing
+ Network creg-shadow_creg_zone_p2p  Removing
+ Network creg-shadow_creg_zone_agent_egress  Removing
+ Volume creg-shadow_creg_zone_ipc  Removed
+ Network creg-shadow_creg_zone_agent_egress  Removed
+ Network creg-shadow_creg_zone_dmz  Removed
+ Network creg-shadow_creg_zone_p2p  Removed
+ Volume creg-shadow_creg_rootfs  Removed
+ Volume creg-shadow_creg_sandbox_inbox  Removed
+ Volume creg-shadow_creg_chain_data  Removed
+down -v rc=0
+Untagged: creg-rusttest:1
+Deleted: sha256:aeb0bc5c26468bf403b69292daad7090f6898537846b8e43be7a4bfcabadddeb
+image rm rc=0
+p4v-rust-cargo
+cargo volume rm rc=0
+secret shredded
+--- remaining creg-shadow resources
+containers: none
+volumes: none
+networks: none
+--- AppArmor profile left as is
+creg-zone3-sandbox (enforce)
+disk after: avail=11G use=91%

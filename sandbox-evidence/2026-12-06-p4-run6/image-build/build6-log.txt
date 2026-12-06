@@ -1,0 +1,35 @@
+2026-12-06T07:40:47Z START rev=6297e0bc654d7841d93ec15b952a521b45d26ef5 host=test-box docker=29.1.3 nproc=4
+2026-12-06T07:40:47Z disk-before avail=67G
+2026-12-06T07:40:47Z BUILD creg-sandboxd -> creg-validator-sandboxd:v2 begin [--no-cache]
+2026-12-06T08:32:59Z BUILD creg-sandboxd exit=0 secs=3132
+    | #99 unpacking to docker.io/library/creg-validator-sandboxd:v2
+    | #99 unpacking to docker.io/library/creg-validator-sandboxd:v2 32.2s done
+    | #99 DONE 139.2s
+    | #78 6.470 ROOTFS-DIGESTS-WRITTEN /rootfs-out/rootfs-digests.json npm=ed6c53384096/2673 pip=2587f41da9f3/3391 cargo=8b0f5a176cf0/1578 rubygems=908b3402e810/5032 maven=f124b2d7e255/1726
+    | #87 5.790 ROOTFS-DIGESTS-VERIFIED /rootfs-out/rootfs-digests.json sha256=97eefa4fabb6a84114cdef4cd89c8086084f624bd38b8f57d54f5f3db874b834 npm=ed6c53384096/2673 pip=2587f41da9f3/3391 cargo=8b0f5a176cf0/1578 rubygems=908b3402e810/5032 maven=f124b2d7e255/1726
+2026-12-06T08:32:59Z BUILD creg-gateway -> creg-validator-gateway:v2 begin []
+2026-12-06T08:33:06Z BUILD creg-gateway exit=0 secs=7
+    | #90 naming to docker.io/library/creg-validator-gateway:v2 done
+    | #90 unpacking to docker.io/library/creg-validator-gateway:v2 0.0s done
+    | #90 DONE 0.4s
+2026-12-06T08:33:06Z BUILD creg-consensusd -> creg-validator-consensusd:v2 begin []
+2026-12-06T08:33:08Z BUILD creg-consensusd exit=0 secs=2
+    | #92 unpacking to docker.io/library/creg-validator-consensusd:v2
+    | #92 unpacking to docker.io/library/creg-validator-consensusd:v2 0.2s done
+    | #92 DONE 1.0s
+2026-12-06T08:33:08Z BUILD creg-agent-runner -> creg-validator-agent-runner:v2 begin []
+2026-12-06T08:33:11Z BUILD creg-agent-runner exit=0 secs=3
+    | #92 unpacking to docker.io/library/creg-validator-agent-runner:v2
+    | #92 unpacking to docker.io/library/creg-validator-agent-runner:v2 0.2s done
+    | #92 DONE 1.6s
+2026-12-06T08:33:11Z IMAGE creg-validator-gateway:v2 id=sha256:302756660bf1c613ae65b61ff646f7e23003b20e1f9886abd475b469818fff9a revision=6297e0bc654d7841d93ec15b952a521b45d26ef5 user=10001:10001 size=55286865
+2026-12-06T08:33:11Z IMAGE creg-validator-consensusd:v2 id=sha256:558dec964be8bd6fbe78c248f7448f8ec0254666ce1f02a89215702b592a1ad9 revision=6297e0bc654d7841d93ec15b952a521b45d26ef5 user=10002:10002 size=59173376
+2026-12-06T08:33:12Z IMAGE creg-validator-sandboxd:v2 id=sha256:382e01b32656c7ed83664dfa854bdd96f966d11e292176e9bab59c028c6eba94 revision=6297e0bc654d7841d93ec15b952a521b45d26ef5 user=200000:200000 size=1627350744
+2026-12-06T08:33:12Z IMAGE creg-validator-agent-runner:v2 id=sha256:ca0bab7637cdff4dcec4e4656de1c308f5bbf7cc204800d8627cce0196bcc5ca revision=6297e0bc654d7841d93ec15b952a521b45d26ef5 user=10004:10004 size=62969947
+2026-12-06T08:33:12Z cfg-in-image:
+    |     src: "/dev"
+    |     dst: "/dev"
+    |     is_bind: true
+    |     rw: true
+2026-12-06T08:33:12Z disk-after avail=41G
+2026-12-06T08:33:12Z DONE

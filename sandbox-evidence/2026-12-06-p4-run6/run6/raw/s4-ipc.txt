@@ -1,0 +1,4 @@
+3770 0 10010 /ipc
+srw-rw---- 10004 10010 /ipc/agent.sock
+srw-rw---- 10002 10010 /ipc/consensus.sock
+srw-rw---- 200000 10010 /ipc/sandbox.sock

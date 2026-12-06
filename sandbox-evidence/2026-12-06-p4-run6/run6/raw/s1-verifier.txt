@@ -1,0 +1,10 @@
+PASS  zone3 seccomp profile
+PASS  nsjail /proc mounts
+PASS  zone3 AppArmor profile
+PASS  validator-v2 compose
+PASS  validator-v2 zone IPC
+PASS  validator-v1 compose
+PASS  sandboxd Dockerfile
+PASS  rootfs digest build
+PASS  launch scripts
+zone3 deployment profiles: PASS

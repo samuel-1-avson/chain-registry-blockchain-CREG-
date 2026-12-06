@@ -1,0 +1,1 @@
+{"check": "health", "error": "ConnectionResetError: [Errno 104] Connection reset by peer", "gid": 10001, "groups": [10001, 10010], "result": "fail", "sender": "consensus", "ts": "2026-12-06T01:13:56Z", "uid": 10001}

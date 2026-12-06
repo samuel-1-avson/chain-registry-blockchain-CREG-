@@ -1,0 +1,10 @@
+time="2026-12-06T06:01:51Z" level=warning msg="The \"CREG_VALIDATOR_PQ_KEY\" variable is not set. Defaulting to a blank string."
+ Container creg-shadow-creg-sandboxd-1  Recreate
+ Container creg-shadow-creg-sandboxd-1  Recreated
+ Container creg-shadow-creg-sandboxd-1  Starting
+ Container creg-shadow-creg-sandboxd-1  Started
+--- sandboxd state
+exited exit=1 user=10003:10003
+--- sandboxd log (last 10)
+[2m2026-12-06T06:02:02.488597Z[0m [33m WARN[0m [2mvalidator::kernel_sandbox::nsjail[0m[2m:[0m sandbox UID isolation inactive: disabled by CREG_SANDBOX_UID_MAP=off
+Error: cannot replace stale Unix socket /run/creg-ipc/sandbox.sock (Operation not permitted (os error 1)); if it belongs to another UID (a CREG_SANDBOX_UID change), remove the IPC volume or the socket file first

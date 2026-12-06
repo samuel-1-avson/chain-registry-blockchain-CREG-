@@ -1,0 +1,72 @@
+=== unix6 2026-12-06T01:07:33Z
+source: ~/p4v6/src-pr190/chain-registry revision: 92b03492aec892cf1d1b035c7091f22b1988b2cd
+=== image build
+#6 naming to docker.io/library/creg-rusttest:1 done
+#6 unpacking to docker.io/library/creg-rusttest:1
+#6 unpacking to docker.io/library/creg-rusttest:1 0.3s done
+#6 DONE 1.8s
+build rc=0
+image sha256:aeb0bc5c26468bf403b69292daad7090f6898537846b8e43be7a4bfcabadddeb
+=== cargo home volume owned by 1002:1002
+chown rc=0
+=== cargo test -p zone-ipc (linux, non-root)
+TEST-RC=0
+container-uid=1002
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+SKIPPED-AS-ROOT=0
+UNIX-OK unix_socket_enforces_0600_mode_and_peercred_uid_allowlist
+UNIX-OK peer_policy_socket_uses_parent_group_and_0660
+UNIX-OK peer_policy_allows_bound_sender_roundtrip
+UNIX-OK peer_policy_drops_valid_mac_when_declared_sender_is_not_bound_to_uid
+UNIX-OK peer_policy_drops_uid_outside_the_allowlist_before_handler
+UNIX-OK world_writable_non_sticky_socket_dir_is_refused
+UNIX-OK client_expected_server_uid_accepts_match_and_refuses_mismatch
+--- last 45 lines of cargo output
+    doctor::tests::four_probes_run_concurrently_and_report_in_fixed_order
+    doctor::tests::global_deadline_keeps_fast_results_and_names_hung_zones
+    doctor::tests::missing_bundle_report_keeps_the_cli_schema_and_order
+    doctor::tests::per_zone_timeout_is_attributed_and_other_zones_survive
+    peer_uids::tests::a_uid_listed_under_two_zones_is_rejected
+    peer_uids::tests::client_policy_rejects_targets_outside_the_link_matrix
+    peer_uids::tests::foreign_uid_detection_drives_the_socket_mode
+    peer_uids::tests::parses_valid_server_and_client_policies
+    peer_uids::tests::server_policy_rejects_invalid_values
+    peer_uids::tests::unset_and_blank_values_disable_the_checks
+    supervisor_control::tests::liveness_needs_an_active_phase_and_a_fresh_heartbeat
+    supervisor_control::tests::status_round_trips_next_to_the_key_bundle
+    supervisor_control::tests::stop_requests_only_stop_the_named_instance
+    supervisor_control::tests::unknown_schemas_are_rejected
+    tests::authenticated_loopback_roundtrip_and_tamper_rejection
+    tests::client_expected_server_uid_accepts_match_and_refuses_mismatch
+    tests::expected_server_uid_on_tcp_endpoint_is_an_error
+    tests::forbidden_env_guard_blocks_cross_zone_secrets
+    tests::hkdf_per_link_keys_are_distinct_and_domain_separated
+    tests::operator_key_bundle_roundtrip_and_isolation
+    tests::operator_zone_is_restricted_to_readonly_diagnostics_before_handler
+    tests::oversized_frame_and_unknown_fields_are_rejected
+    tests::peer_policy_allows_bound_sender_roundtrip
+    tests::peer_policy_drops_uid_outside_the_allowlist_before_handler
+    tests::peer_policy_drops_valid_mac_when_declared_sender_is_not_bound_to_uid
+    tests::peer_policy_on_tcp_endpoint_is_a_bind_error
+    tests::peer_policy_socket_uses_parent_group_and_0660
+    tests::replay_window_rejects_zero_duplicates_and_stale_ids
+    tests::run_sandbox_trigger_field_is_optional_on_the_wire
+    tests::sender_binding_fails_closed_without_a_peer_uid
+    tests::unix_socket_enforces_0600_mode_and_peercred_uid_allowlist
+    tests::world_writable_non_sticky_socket_dir_is_refused
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.00s
+
+   Doc-tests zone_ipc
+
+running 0 tests
+
+successes:
+
+successes:
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+RESULT PASS unix_tests_ok=7/7
+=== done 2026-12-06T01:08:37Z

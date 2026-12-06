@@ -1,0 +1,33 @@
+uid=200000 gid=200000
+self_pid=1
+self_exe=/bin/busybox
+pids=[ 1 ]
+pid_count=1
+ctl_self_pid_visible=yes
+ctl_marker_in_environ=yes
+pid 1 cmdline=/bin/sh /tmp/probe.sh 
+environ_scanned=1 environ_unreadable=0 token_hits=0 foreign_visible=0
+masked acpi dir entries=0 err=
+masked asound denied: cat: can't open '/proc/asound': No such file or directory
+masked interrupts denied: cat: can't open '/proc/interrupts': Permission denied
+masked kcore denied: cat: can't open '/proc/kcore': Permission denied
+masked keys denied: cat: can't open '/proc/keys': Permission denied
+masked latency_stats denied: cat: can't open '/proc/latency_stats': Permission denied
+masked sched_debug denied: cat: can't open '/proc/sched_debug': No such file or directory
+masked scsi dir entries=0 err=
+masked timer_list denied: cat: can't open '/proc/timer_list': Permission denied
+masked timer_stats denied: cat: can't open '/proc/timer_stats': No such file or directory
+devnull_mount=816 814 0:115 /null /dev/null ro,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,inode64
+devnull_write_rc=1 /tmp/probe.sh: line 70: can't create /dev/null: Permission denied
+devnull_read_rc=0 
+RESULT jailprobe2 controls=ok pid_count=1 token_hits=0 foreign_visible=0 devnull_write_rc=1
+nsjail rc=0
+--- nsjail [W]/[E]/[F] lines
+[W][2026-12-06T05:35:25+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/kcore', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-06T05:35:25+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/sched_debug', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-06T05:35:25+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/sched_debug' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.200000.root//proc/sched_d
+[W][2026-12-06T05:35:25+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/timer_list', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-06T05:35:25+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/timer_stats', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-06T05:35:25+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/timer_stats' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.200000.root//proc/timer_s
+[W][2026-12-06T05:35:25+0000][1] mountPt():180 mkdir('/tmp/nsjail.200000.root//proc/asound'): No such file or directory
+[W][2026-12-06T05:35:25+0000][1] mountPt():221 mount(''/proc/asound' flags:MS_RDONLY type:'tmpfs' options:'size=4k' dir:true mandatory:false') src:'none' dstpath:'/tmp/nsjail.200000.root//proc/asound' failed: No such file or directory

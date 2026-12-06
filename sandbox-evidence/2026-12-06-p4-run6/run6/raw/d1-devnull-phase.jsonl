@@ -1,0 +1,4 @@
+{"attempt": 1, "bindings": {"content_hash": true, "manifest_sha256": true, "phase_plan_id": true, "policy_bundle_id": true}, "case": "x01-devnull", "check": "run", "content_hash": "240d32334c77d7e4b575c818272512cd6430b989ddae41d77004accea43974ad", "expected_trigger_sha256": null, "gid": 10002, "groups": [10002, 10010, 200000], "policy_bundle_id": "policy-v1", "result": "pass", "secs": 1.496, "sender": "consensus", "summary": {"engine_used": "nsjail", "exit_code": 67, "findings": ["SB-INSTALL-FAILED"], "graph_present": true, "graph_trigger_spec_sha256": "e89f05484303463457dd6430918a8faac819cc5281ea412f5a11c970833cb070", "graph_view_sha256": "216a7fb4e0927c8687a40a51289065c1c6d5358a76d9322a5896db5452464d6f", "graph_violations": [], "wall_time_ms": 1488}, "ts": "2026-12-06T05:35:59Z", "uid": 10002, "witness_trigger": false}
+engine=nsjail exit_code=67 findings=['SB-INSTALL-FAILED']
+failed_uses=fs-write,sh-redirect
+verdict=fail
