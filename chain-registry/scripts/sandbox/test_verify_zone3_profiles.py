@@ -221,6 +221,63 @@ class Zone3ProfileTests(unittest.TestCase):
         errors = verify.nsjail_proc_errors(regressed)
         self.assertTrue(any("/proc/kcore mask must be read-only" in error for error in errors), errors)
 
+    # ── nsjail /dev mount (P4 run 6: benign installs) ───────────────────
+
+    def test_dev_must_be_a_rw_directory_bind(self):
+        shipped = self._shipped_cfg()
+        self.assertEqual(verify.nsjail_dev_errors(shipped), [])
+        block = self._mount(shipped, "/dev").group(0)
+        self.assertIn("rw: true", block)
+        regressed = shipped.replace(block, block.replace("rw: true", "rw: false"))
+        self.assertNotEqual(shipped, regressed)
+        errors = verify.nsjail_dev_errors(regressed)
+        self.assertTrue(any("/dev bind must be rw" in e for e in errors), errors)
+
+    def test_per_device_null_bind_is_rejected(self):
+        shipped = self._shipped_cfg()
+        block = self._mount(shipped, "/dev").group(0)
+        extra = (
+            "\nmount {\n"
+            '    src: "/dev/null"\n'
+            '    dst: "/dev/null"\n'
+            "    is_bind: true\n"
+            "    rw: true\n"
+            "}\n"
+        )
+        regressed = shipped.replace(block, block + extra)
+        self.assertNotEqual(shipped, regressed)
+        errors = verify.nsjail_dev_errors(regressed)
+        self.assertTrue(
+            any("must not bind /dev/null on its own" in e for e in errors), errors
+        )
+
+    def test_missing_dev_bind_is_rejected(self):
+        regressed = self._without_mount(self._shipped_cfg(), "/dev")
+        errors = verify.nsjail_dev_errors(regressed)
+        self.assertTrue(any("must bind the container /dev" in e for e in errors), errors)
+
+    def test_bound_dev_shm_must_be_shadowed(self):
+        shipped = self._shipped_cfg()
+        block = self._mount(shipped, "/dev/shm").group(0)
+        self.assertIn("tmpfs", block)
+        regressed = shipped.replace(block, block.replace("rw: true", "rw: false"))
+        errors = verify.nsjail_dev_errors(regressed)
+        self.assertTrue(any("/dev/shm must be writable" in e for e in errors), errors)
+        missing = self._without_mount(shipped, "/dev/shm")
+        errors = verify.nsjail_dev_errors(missing)
+        self.assertTrue(any("shadow the bound /dev/shm" in e for e in errors), errors)
+
+    def test_apparmor_must_deny_docker_readonly_proc_writes(self):
+        shipped = verify.read(verify.APPARMOR)
+        self.assertEqual(verify.apparmor_proc_mask_errors(shipped), [])
+        regressed = shipped.replace("  deny @{PROC}/{bus,fs,irq}/** w,\n", "")
+        self.assertNotEqual(shipped, regressed)
+        errors = verify.apparmor_proc_mask_errors(regressed)
+        for name in ("bus", "fs", "irq"):
+            self.assertTrue(
+                any(f"read-only /proc/{name}" in error for error in errors), errors
+            )
+
     def test_systempaths_on_another_service_is_rejected(self):
         services = {
             "creg-sandboxd": {
