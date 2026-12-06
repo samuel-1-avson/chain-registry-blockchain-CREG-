@@ -50,6 +50,12 @@ profile creg-zone3-sandbox flags=(attach_disconnected,mediate_deleted) {
   deny @{PROC}/sysrq-trigger rwklx,
   deny @{PROC}/kcore rwklx,
 
+  # Docker's ReadonlyPaths for procfs. `systempaths=unconfined` drops the
+  # read-only mounts Docker would normally apply over /proc/bus, /proc/fs and
+  # /proc/irq, so the LSM has to deny the writes itself. /proc/sys and
+  # /proc/sysrq-trigger are covered by the rules above.
+  deny @{PROC}/{bus,fs,irq}/** w,
+
   # P4 4b: creg-sandboxd runs with systempaths=unconfined so nsjail can mount
   # the jail's own procfs. Deny Docker's MaskedPaths at the LSM layer too;
   # nsjail-seccomp.cfg also masks them inside the jail.

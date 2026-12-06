@@ -80,6 +80,11 @@ DOCKER_MASKED_PROC = (
     "timer_stats",
 )
 DOCKER_MASKED_PROC_DIRS = {"acpi", "asound", "scsi"}
+
+# Docker's ReadonlyPaths under /proc (moby oci_linux.go). Normally they are
+# mounted read-only over the container's procfs; systempaths=unconfined drops
+# those mounts for the sandbox, so the AppArmor profile must deny the writes.
+DOCKER_READONLY_PROC = ("bus", "fs", "irq")
 SYSTEMPATHS = "systempaths=unconfined"
 
 
@@ -273,6 +278,72 @@ def check_nsjail_proc() -> list[str]:
     return nsjail_proc_errors(text)
 
 
+def nsjail_dev_errors(text: str) -> list[str]:
+    """The jail must bind the container's /dev directory, not single devices.
+
+    A device node bound on its own into the jail's user namespace cannot be
+    opened for writing: the bind is rw and the node is 0666, yet open returns
+    EACCES (P4 run 6 measured this on /dev/null and on a second bind of the
+    same device at /tmp/null2, while a rw bind of a regular file worked and a
+    whole-directory bind of /dev worked). Package lifecycle scripts redirect to
+    /dev/null constantly, and the failed redirect is reported as
+    SB-INSTALL-FAILED for a benign install.
+
+    Binding the directory keeps the container's whole device set and the
+    fd/stdout/stderr symlinks, and Docker's /dev is root-owned 0755, so the
+    jail cannot create or rename nodes there.
+    """
+    errors: list[str] = []
+    mounts = parse_nsjail_mounts(text)
+
+    def find(dst: str):
+        for index, mount in enumerate(mounts):
+            if _cfg_value(mount.get("dst")) == dst:
+                return index, mount
+        return None, None
+
+    dev_index, dev = find("/dev")
+    if dev is None:
+        errors.append('nsjail cfg must bind the container /dev (dst "/dev")')
+    else:
+        if dev.get("is_bind") != "true" or _cfg_value(dev.get("src")) != "/dev":
+            errors.append("nsjail cfg /dev must be a bind of the container /dev")
+        if dev.get("rw") != "true":
+            errors.append(
+                "nsjail cfg /dev bind must be rw (package code writes /dev/null)"
+            )
+
+    shm_index, shm = find("/dev/shm")
+    if shm is None:
+        errors.append(
+            "nsjail cfg must shadow the bound /dev/shm with a private tmpfs"
+        )
+    else:
+        if _cfg_value(shm.get("fstype")) != "tmpfs":
+            errors.append("nsjail cfg /dev/shm must be a private tmpfs")
+        if shm.get("rw") != "true":
+            errors.append("nsjail cfg /dev/shm must be writable (POSIX shm)")
+        if dev_index is not None and shm_index < dev_index:
+            errors.append("nsjail cfg /dev/shm must come after the /dev bind")
+    for mount in mounts:
+        if _cfg_value(mount.get("dst")) == "/dev/null":
+            errors.append(
+                "nsjail cfg must not bind /dev/null on its own: a single device "
+                "bind is unusable in the jail's user namespace (open returns "
+                "EACCES); bind /dev instead"
+            )
+            break
+    return errors
+
+
+def check_nsjail_dev() -> list[str]:
+    try:
+        text = read(NSJAIL_CFG)
+    except OSError as exc:
+        return [f"{NSJAIL_CFG.name}: {exc}"]
+    return nsjail_dev_errors(text)
+
+
 PROC_DENY_RULE = re.compile(
     r"^\s*deny\s+@\{PROC\}/(?P<path>\S+)\s+(?P<perms>[a-z]+)\s*,",
     re.MULTILINE,
@@ -297,6 +368,16 @@ def apparmor_proc_mask_errors(text: str) -> list[str]:
         )
         if not covered:
             errors.append(f"AppArmor profile must deny reads of Docker's masked /proc/{name}")
+    for name in DOCKER_READONLY_PROC:
+        covered = any(
+            "w" in perms
+            and re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", path)
+            for path, perms in rules
+        )
+        if not covered:
+            errors.append(
+                f"AppArmor profile must deny writes to Docker's read-only /proc/{name}"
+            )
     return errors
 
 
@@ -893,6 +974,7 @@ def check_zone_ipc() -> list[str]:
 CHECKS = (
     ("zone3 seccomp profile", check_seccomp),
     ("nsjail /proc mounts", check_nsjail_proc),
+    ("nsjail /dev mounts", check_nsjail_dev),
     ("zone3 AppArmor profile", check_apparmor),
     ("validator-v2 compose", check_compose_v2),
     ("validator-v2 zone IPC", check_zone_ipc),
