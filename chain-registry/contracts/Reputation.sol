@@ -20,6 +20,9 @@ contract Reputation {
     mapping(address => Score) public scores;
     address public registry;
     address public governance;
+    /// @notice The account that deployed this contract; the only one allowed to wire the
+    ///         registry. Closes the deploy-window race where anyone could claim it first.
+    address public immutable deployer;
 
     // ── Events ────────────────────────────────────────────────────────────────
 
@@ -28,11 +31,15 @@ contract Reputation {
     // ── Constructor ───────────────────────────────────────────────────────────
 
     constructor(address _governance) {
+        require(_governance != address(0), "zero governance");
         governance = _governance;
+        deployer = msg.sender;
     }
 
     function setRegistry(address _registry) external {
+        require(msg.sender == deployer, "Only deployer");
         require(registry == address(0), "Already set");
+        require(_registry != address(0), "zero registry");
         registry = _registry;
     }
 

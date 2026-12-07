@@ -1,24 +1,55 @@
 param(
     [switch]$Broadcast,
-    [string]$RpcUrl = 'https://ethereum-sepolia-rpc.publicnode.com'
+    [string]$RpcUrl,
+    [string]$Manifest,
+    [string]$ConfigPath = (Join-Path $PSScriptRoot 'r9-ceremony.json')
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$project = 'gen-lang-client-0022105784'
-$manifest = 'contracts/deployments/sepolia-phase-c-2026-09-25.json'
-$expectedDeployer = '0x3A3206D683441AA91cCA7CD5757B1F0ca463213A'
-$signers = @(
-    '0x6323F9780Edf77763CF77401e559711372D76b8C',
-    '0x5dBD86B868F576e0C5b6dee9f9700A650FCFF639',
-    '0x3Febc440Bb85AD51B83576b3Dcc53BD253D75cCc'
-)
+$cfg = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+if (-not $Manifest) { $Manifest = [string]$cfg.manifest }
+if (-not $RpcUrl)   { $RpcUrl   = [string]$cfg.rpcUrl }
+$project = $env:CREG_GCP_PROJECT   # never committed: G-26 forbids project identifiers in the repo
+$keyName = [string]$cfg.keyNames.deployer
+$expectedDeployer = [string]$cfg.deployer
+$signers = @($cfg.signers | Where-Object { $_ })
+$threshold = [string]$cfg.threshold
+$signerCount = $signers.Count
+
+$placeholders = @()
+if (-not $RpcUrl)           { $placeholders += 'rpcUrl' }
+if (-not $project)          { $placeholders += 'CREG_GCP_PROJECT (env)' }
+if (-not $expectedDeployer) { $placeholders += 'deployer' }
+if ($signerCount -eq 0)     { $placeholders += 'signers' }
+if ($Manifest -match 'TBD') { $placeholders += 'manifest' }
 
 if (-not $Broadcast) {
-    Write-Output "Fresh Sepolia deployment is prepared, not broadcast. Deployer: $expectedDeployer"
-    Write-Output "Governance: 2-of-3. Manifest: $manifest"
+    Write-Output 'R9 fresh-Sepolia ceremony plan (prepared, nothing broadcast)'
+    Write-Output "  chain id        : $($cfg.chainId) (Ethereum Sepolia)"
+    Write-Output "  manifest        : $Manifest"
+    Write-Output "  deployer        : $(if ($expectedDeployer) { $expectedDeployer } else { '<unset>' })"
+    Write-Output "  signers         : $(if ($signerCount) { $signers -join ', ' } else { '<unset>' })"
+    Write-Output "  governance      : $threshold-of-$signerCount"
+    Write-Output "  rpc             : $(if ($RpcUrl) { $RpcUrl } else { '<unset>' })"
+    Write-Output "  verify via      : $(@($cfg.verifyRpcUrls) -join ', ')"
+    Write-Output "  rpc note        : $($cfg.rpcNote)"
+    Write-Output "  key name        : $keyName"
+    Write-Output "  contracts       : $($cfg.contracts -join ', ')"
+    Write-Output "  not deployed    : $($cfg.omitted -join ', ')"
+    Write-Output "  validator roster: $($cfg.validatorRoster.count) validators, quorum $($cfg.validatorRoster.quorum) ($($cfg.validatorRoster.hosts -join ', '))"
+    Write-Output "  placeholders    : $(if ($placeholders.Count) { $placeholders -join ', ' } else { 'none' })"
+    if ($placeholders.Count) {
+        Write-Output 'Blocked until the placeholders above are filled. CREG_GCP_PROJECT is set in the shell at run time and is never written to the repo.'
+    }
     exit 0
 }
+
+if ($placeholders.Count) {
+    throw "Refusing to broadcast: unset $($placeholders -join ', ')."
+}
+
+
 
 $forge = Join-Path $repoRoot 'testnet/.tools/foundry/forge.exe'
 if (-not (Test-Path -LiteralPath $forge)) { throw 'Foundry forge.exe is missing.' }
@@ -26,7 +57,7 @@ if (Test-Path -LiteralPath (Join-Path $repoRoot $manifest)) {
     throw 'Phase C deployment manifest already exists; inspect the previous broadcast before retrying.'
 }
 
-$key = (& gcloud secrets versions access latest --secret=creg-phase-c-treasury-v2-evm --project=$project)
+$key = (& gcloud secrets versions access latest --secret $keyName --project $project)
 if ($LASTEXITCODE -ne 0) {
     throw 'Could not read the new Phase C treasury/deployer key from Secret Manager.'
 }
@@ -41,7 +72,9 @@ try {
         throw 'Secret Manager deployer key does not match the approved Phase C address.'
     }
     $env:SEPOLIA_RPC_URL = $RpcUrl
-    $env:GOVERNANCE_THRESHOLD = '2'
+    $env:GOVERNANCE_THRESHOLD = $threshold
+    $env:EXPECT_SIGNERS = [string]$signerCount
+    $env:EXPECT_THRESHOLD = $threshold
     $env:GENESIS_SIGNERS = ConvertTo-Json -InputObject $signers -Compress
     $env:DEPLOYMENT_MANIFEST_PATH = $manifest
     [Environment]::SetEnvironmentVariable('CREG_BRIDGE_KEY', $null, 'Process')

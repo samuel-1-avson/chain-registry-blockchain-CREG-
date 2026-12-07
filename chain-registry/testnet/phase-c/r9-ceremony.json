@@ -1,0 +1,37 @@
+{
+  "chain": "r9",
+  "chainId": 11155111,
+  "manifest": "contracts/deployments/sepolia-r9-2026-12-07.json",
+  "rpcUrl": "https://ethereum-sepolia-rpc.publicnode.com",
+  "verifyRpcUrls": [
+    "https://sepolia.gateway.tenderly.co",
+    "https://api.zan.top/eth-sepolia"
+  ],
+  "rpcNote": "Deviation from prompt 03 step 2, chosen by the operator on 2026-12-07: public provider for the deploy because the project-run Sepolia nodes are not synced. Deployed bytecode is verified through the two independent providers in verifyRpcUrls.",
+  "deployer": "0x665dD5dE5068069a5682e95504d41f0b6b3Aa42f",
+  "signers": [
+    "0x376b1cc788a7E8D956dcBfBF07B9812BD9C9bcD6",
+    "0xC3e38B95A1f450809625F2d073e290dEE1d03538",
+    "0xD3eb37287611d5a87849ec95cc9F6BE1541769ac"
+  ],
+  "threshold": 2,
+  "keyNames": {
+    "deployer": "creg-r9-deployer-evm",
+    "specSigning": "creg-testnet-spec-signing-key",
+    "note": "Wallet material lives only in Secret Manager under these names; this file holds public addresses and names. The spec signing key is reused deliberately: the release image embeds its pubkey 3fe878…c01, so a new key would require rebuilding the image."
+  },
+  "contracts": [
+    "Governance",
+    "Reputation",
+    "CregToken",
+    "Staking",
+    "ChainRegistry"
+  ],
+  "omitted": ["ValidatorRewards", "PinningRewards", "Appeal"],
+  "omittedNote": "Not deployed for the alpha (pre-deploy review 2026-12-07). All three are independent of the rest and can be deployed later. Their manifest keys are written as the zero address.",
+  "validatorRoster": {
+    "count": 4,
+    "quorum": 3,
+    "hosts": ["r9-val-1", "r9-val-2", "r9-val-3", "r9-val-4"]
+  }
+}

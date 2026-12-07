@@ -162,6 +162,7 @@ contract Staking {
     event ValidatorLeft          (address indexed validator);
     event ValidatorSetEpochAdvanced(uint256 indexed epoch, address indexed validator, bool active);
     event EmergencyGovernanceDisabled();
+    event GovernanceTransferred(address indexed previousGovernance, address indexed newGovernance);
     event Slashed                (address indexed account, uint256 amount, string reason);
     event SlashPoolDistributed   (uint256 amount, uint256 validatorCount);
     event SlashPoolEpochCommitted(uint256 indexed epoch, uint256 amount, uint256 totalWeight);
@@ -221,22 +222,30 @@ contract Staking {
     }
 
     /// @notice Set the ecosystem risk tier for a namespace.
-    function setNamespaceTier(bytes32 namespaceHash, NamespaceTier tier) external onlyOwner {
+    /// @dev R9 review S-07: governance-owned. The deployer EOA keeps no standing power
+    ///      (the owner role is renounced at the end of setContracts).
+    function setNamespaceTier(bytes32 namespaceHash, NamespaceTier tier) external {
+        if (msg.sender != governance) revert NotAuthorized();
         namespaceTiers[namespaceHash] = tier;
         emit NamespaceTierSet(namespaceHash, tier);
     }
 
     /// @notice Set the minimum stake requirement for a risk tier.
-    function setTierMinimumStake(NamespaceTier tier, uint256 minimumStake) external onlyOwner {
+    function setTierMinimumStake(NamespaceTier tier, uint256 minimumStake) external {
+        if (msg.sender != governance) revert NotAuthorized();
         require(minimumStake > 0, "Minimum stake must be positive");
         tierMinimumStakes[tier] = minimumStake;
         emit TierMinimumStakeSet(tier, minimumStake);
     }
 
+    /// @notice One-shot wiring by the deployer. Renounces ownership when done (R9 review S-07),
+    ///         so no externally owned account keeps any power over this contract.
     function setContracts(address _registry, address _reputation) external onlyOwner {
         require(registry == address(0), "Already set");
+        require(_registry != address(0) && _reputation != address(0), "zero address");
         registry   = _registry;
         reputation = Reputation(_reputation);
+        owner = address(0);
     }
 
     /// @notice Authorize or revoke an external contract to call slash /
@@ -270,7 +279,11 @@ contract Staking {
         bytes32 r,
         bytes32 s
     ) external {
-        try cregToken.permit(publisher, address(this), amount, deadline, v, r, s) {} catch {}
+        bool permitted;
+        try cregToken.permit(publisher, address(this), amount, deadline, v, r, s) { permitted = true; } catch {}
+        // R9 review S-03: without a valid permit only the account itself may spend its
+        // standing allowance; a stranger must not be able to pull it into a stake.
+        if (!permitted && msg.sender != publisher) revert NotAuthorized();
         _stakeAsPublisher(publisher, amount);
     }
 
@@ -390,7 +403,10 @@ contract Staking {
         bytes32 r,
         bytes32 s
     ) external {
-        try cregToken.permit(validator, address(this), amount, deadline, v, r, s) {} catch {}
+        bool permitted;
+        try cregToken.permit(validator, address(this), amount, deadline, v, r, s) { permitted = true; } catch {}
+        // R9 review S-03: see stakeAsPublisherWithPermit.
+        if (!permitted && msg.sender != validator) revert NotAuthorized();
         _applyToBeValidator(validator, amount);
     }
 
@@ -407,6 +423,10 @@ contract Staking {
         ValidatorEntry storage v = validators[validator];
         if (v.state == ValidatorState.Pending || v.state == ValidatorState.Active)
             revert AlreadyApplied();
+
+        // R9 review S-02: an Unbonding validator still holds stake. Re-applying would
+        // overwrite the entry and strand that stake in the contract for good.
+        if (v.stake != 0) revert AlreadyApplied();
 
         // Enforce cooldown for re-staking after slash ejection
         if (v.ejectedAt > 0 && block.timestamp < v.ejectedAt + RESTAKE_COOLDOWN)
@@ -881,6 +901,9 @@ contract Staking {
     /// @notice Update the minimum CREG stakes required to publish or validate.
     function updateMinStakes(uint256 _pubStake, uint256 _valStake) external {
         if (msg.sender != governance) revert NotAuthorized();
+        // R9 review S-08: zero would let dust stakes in (validators) or make every
+        // submission revert (publishers).
+        require(_pubStake > 0 && _valStake > 0, "min stake must be positive");
         minPublisherStake = _pubStake;
         minValidatorStake = _valStake;
     }
@@ -888,6 +911,9 @@ contract Staking {
     /// @notice Transfer governance to a new address (e.g. multisig on mainnet).
     function transferGovernance(address newGovernance) external {
         if (msg.sender != governance) revert NotAuthorized();
+        // R9 review S-09: a zero address would remove governance permanently.
+        require(newGovernance != address(0), "zero governance");
+        emit GovernanceTransferred(governance, newGovernance);
         governance = newGovernance;
     }
 }
