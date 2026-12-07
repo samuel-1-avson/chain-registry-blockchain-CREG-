@@ -46,6 +46,10 @@ services:
       CREG_GATEWAY_ADMIN_TOKEN: ${CREG_GATEWAY_ADMIN_TOKEN}
       CREG_CONSENSUS_IPC_ADDR: unix:///run/creg-ipc/consensus.sock
       CREG_ZONE_IPC_SERVER_UIDS: "consensus=10002"
+      # T5: per-link keys. A zone holds only the keys for links it takes
+      # part in; with every key unset the shared token below is still used,
+      # so an existing deployment starts unchanged.
+      CREG_ZONE_LINK_KEY_GATEWAY_TO_CONSENSUS: ${CREG_ZONE_LINK_KEY_GATEWAY_TO_CONSENSUS:-}
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
     volumes:
       - creg_zone_ipc:/run/creg-ipc:rw
@@ -88,6 +92,9 @@ services:
       CREG_AGENT_IPC_ADDR: unix:///run/creg-ipc/agent.sock
       CREG_ZONE_IPC_PEER_UIDS: "gateway=10001"
       CREG_ZONE_IPC_SERVER_UIDS: "sandbox=${CREG_SANDBOX_UID:-200000},agent_runner=10004"
+      CREG_ZONE_LINK_KEY_GATEWAY_TO_CONSENSUS: ${CREG_ZONE_LINK_KEY_GATEWAY_TO_CONSENSUS:-}
+      CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX:-}
+      CREG_ZONE_LINK_KEY_CONSENSUS_TO_AGENT_RUNNER: ${CREG_ZONE_LINK_KEY_CONSENSUS_TO_AGENT_RUNNER:-}
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       # The node reads CREG_VALIDATOR_KEY; CREG_VALIDATOR_PRIVKEY is the old
       # name in this file and is accepted as a fallback.
@@ -154,6 +161,8 @@ services:
       RUST_LOG: ${RUST_LOG:-info}
       CREG_SANDBOX_IPC_ADDR: unix:///run/creg-ipc/sandbox.sock
       CREG_ZONE_IPC_PEER_UIDS: "consensus=10002,agent_runner=10004"
+      CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX:-}
+      CREG_ZONE_LINK_KEY_AGENT_RUNNER_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_AGENT_RUNNER_TO_SANDBOX:-}
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       CREG_SANDBOX_ROOTFS: /var/lib/creg-rootfs
       CREG_SANDBOX_ENGINE: ${CREG_SANDBOX_ENGINE:-nsjail}
@@ -190,6 +199,8 @@ services:
       CREG_SANDBOX_IPC_ADDR: unix:///run/creg-ipc/sandbox.sock
       CREG_ZONE_IPC_PEER_UIDS: "consensus=10002"
       CREG_ZONE_IPC_SERVER_UIDS: "sandbox=${CREG_SANDBOX_UID:-200000}"
+      CREG_ZONE_LINK_KEY_CONSENSUS_TO_AGENT_RUNNER: ${CREG_ZONE_LINK_KEY_CONSENSUS_TO_AGENT_RUNNER:-}
+      CREG_ZONE_LINK_KEY_AGENT_RUNNER_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_AGENT_RUNNER_TO_SANDBOX:-}
       CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}
       CREG_AI_CONFIG: ${CREG_AI_CONFIG:-/etc/creg/validator-ai.toml}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}

@@ -953,6 +953,67 @@ def zone_ipc_link_matrix_errors(parsed_matrix) -> list[str]:
     return []
 
 
+def zone_ipc_link_key_errors(views: dict[str, dict]) -> list[str]:
+    """Each zone may declare link keys only for links it takes part in.
+
+    Every zone can derive every link key from the shared token, so the kernel
+    peer UID is the only boundary left. Naming the per-link keys in the compose
+    and giving each zone only its own makes a key stolen from one zone useless
+    on links that zone does not own; zone-ipc loads them through
+    `ZoneKeyring::from_env_for_zone` and still falls back to the token when a
+    zone has none set.
+    """
+    errors: list[str] = []
+    service_to_zone = {
+        "creg-gateway": "gateway",
+        "creg-consensusd": "consensus",
+        "creg-sandboxd": "sandbox",
+        "creg-agent-runner": "agent_runner",
+    }
+    deployed = set(service_to_zone.values())
+    for name in ZONE_IPC_EXPECTED:
+        view = views.get(name)
+        zone = service_to_zone.get(name)
+        if view is None or zone is None:
+            continue
+        inbound = ZONE_IPC_LINK_MATRIX.get(zone, set()) & deployed
+        outbound = {
+            target
+            for target, callers in ZONE_IPC_LINK_MATRIX.items()
+            if zone in callers
+        } & deployed
+        wanted = {f"CREG_ZONE_LINK_KEY_{caller.upper()}_TO_{zone.upper()}" for caller in inbound}
+        wanted |= {
+            f"CREG_ZONE_LINK_KEY_{zone.upper()}_TO_{target.upper()}" for target in outbound
+        }
+        declared = {
+            key for key in view["environment"] if key.startswith("CREG_ZONE_LINK_KEY_")
+        }
+        if declared != wanted:
+            errors.append(
+                f"{name} link keys must be {sorted(wanted) or 'none'}, "
+                f"got {sorted(declared) or 'none'}"
+            )
+        for key in sorted(wanted):
+            value = view["environment"].get(key, "")
+            if f"${{{key}" not in value:
+                errors.append(
+                    f"{name} {key} must come from the environment, not a literal"
+                )
+    return errors
+
+
+def check_zone_ipc_link_keys() -> list[str]:
+    text = read(COMPOSE_V2)
+    data = _load_compose()
+    views = (
+        _compose_views_from_yaml(data)
+        if data is not None
+        else _compose_views_from_text(text)
+    )
+    return zone_ipc_link_key_errors(views)
+
+
 def check_zone_ipc() -> list[str]:
     """Static guard for the v2 zone-IPC group, socket and peer-UID wiring."""
     errors = zone_ipc_dockerfile_errors(read(DOCKERFILE))
@@ -978,6 +1039,7 @@ CHECKS = (
     ("zone3 AppArmor profile", check_apparmor),
     ("validator-v2 compose", check_compose_v2),
     ("validator-v2 zone IPC", check_zone_ipc),
+    ("validator-v2 zone link keys", check_zone_ipc_link_keys),
     ("validator-v1 compose", check_v1_compose),
     ("sandboxd Dockerfile", check_dockerfile),
     ("rootfs digest build", check_rootfs_digest_build),
