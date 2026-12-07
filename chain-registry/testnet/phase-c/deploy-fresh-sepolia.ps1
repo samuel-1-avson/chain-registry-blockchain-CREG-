@@ -32,12 +32,14 @@ if (-not $Broadcast) {
     Write-Output "  signers         : $(if ($signerCount) { $signers -join ', ' } else { '<unset>' })"
     Write-Output "  governance      : $threshold-of-$signerCount"
     Write-Output "  rpc             : $(if ($RpcUrl) { $RpcUrl } else { '<unset>' })"
+    Write-Output "  verify via      : $(@($cfg.verifyRpcUrls) -join ', ')"
+    Write-Output "  rpc note        : $($cfg.rpcNote)"
     Write-Output "  key name        : $keyName"
     Write-Output "  contracts       : $($cfg.contracts -join ', ')"
     Write-Output "  validator roster: $($cfg.validatorRoster.count) validators, quorum $($cfg.validatorRoster.quorum) ($($cfg.validatorRoster.hosts -join ', '))"
     Write-Output "  placeholders    : $(if ($placeholders.Count) { $placeholders -join ', ' } else { 'none' })"
     if ($placeholders.Count) {
-        Write-Output 'Blocked until the placeholders are filled: the RPC must be the project-run Sepolia node (G-11), not a public endpoint.'
+        Write-Output 'Blocked until the placeholders above are filled. CREG_GCP_PROJECT is set in the shell at run time and is never written to the repo.'
     }
     exit 0
 }
