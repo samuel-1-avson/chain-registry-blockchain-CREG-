@@ -1,0 +1,205 @@
+container-uid=1002
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded anyhow v1.0.104
+  Downloaded bitflags v2.13.2
+  Downloaded block-buffer v0.10.4
+  Downloaded cfg-if v1.0.4
+  Downloaded bytes v1.12.2
+  Downloaded version_check v0.9.5
+  Downloaded crypto-common v0.1.7
+  Downloaded quote v1.0.47
+  Downloaded generic-array v0.14.7
+  Downloaded digest v0.10.7
+  Downloaded hmac v0.12.1
+  Downloaded tempfile v3.27.0
+  Downloaded typenum v1.19.0
+  Downloaded serde_core v1.0.229
+  Downloaded hex v0.4.3
+  Downloaded socket2 v0.6.3
+  Downloaded smallvec v1.15.1
+  Downloaded memchr v2.8.3
+  Downloaded signal-hook-registry v1.4.8
+  Downloaded tokio-macros v2.7.2
+  Downloaded fastrand v2.3.0
+  Downloaded ppv-lite86 v0.2.21
+  Downloaded itoa v1.0.18
+  Downloaded subtle v2.6.1
+  Downloaded rand_core v0.6.4
+  Downloaded scopeguard v1.2.0
+  Downloaded lock_api v0.4.14
+  Downloaded tracing-core v0.1.36
+  Downloaded zeroize v1.8.2
+  Downloaded rand_chacha v0.3.1
+  Downloaded sha2 v0.10.9
+  Downloaded zmij v1.0.21
+  Downloaded once_cell v1.21.4
+  Downloaded pin-project-lite v0.2.17
+  Downloaded tracing-attributes v0.1.31
+  Downloaded cpufeatures v0.2.17
+  Downloaded parking_lot v0.12.5
+  Downloaded getrandom v0.2.17
+  Downloaded getrandom v0.4.3
+  Downloaded hkdf v0.12.4
+  Downloaded parking_lot_core v0.9.12
+  Downloaded serde_derive v1.0.229
+  Downloaded unicode-ident v1.0.24
+  Downloaded proc-macro2 v1.0.107
+  Downloaded mio v1.2.5
+  Downloaded serde v1.0.229
+  Downloaded rand v0.8.8
+  Downloaded serde_json v1.0.154
+  Downloaded syn v3.0.10
+  Downloaded errno v0.3.14
+  Downloaded syn v2.0.117
+  Downloaded zerocopy v0.8.47
+  Downloaded rustix v1.1.4
+  Downloaded tracing v0.1.44
+  Downloaded libc v0.2.191
+  Downloaded tokio v1.54.1
+  Downloaded linux-raw-sys v0.12.1
+   Compiling libc v0.2.191
+   Compiling proc-macro2 v1.0.107
+   Compiling cfg-if v1.0.4
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.24
+   Compiling typenum v1.19.0
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling zerocopy v0.8.47
+   Compiling parking_lot_core v0.9.12
+   Compiling syn v3.0.10
+   Compiling subtle v2.6.1
+   Compiling serde_core v1.0.229
+   Compiling getrandom v0.2.17
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling smallvec v1.15.1
+   Compiling digest v0.10.7
+   Compiling zmij v1.0.21
+   Compiling scopeguard v1.2.0
+   Compiling once_cell v1.21.4
+   Compiling lock_api v0.4.14
+   Compiling rand_core v0.6.4
+   Compiling errno v0.3.14
+   Compiling syn v2.0.117
+   Compiling anyhow v1.0.104
+   Compiling pin-project-lite v0.2.17
+   Compiling serde_json v1.0.154
+   Compiling getrandom v0.4.3
+   Compiling rustix v1.1.4
+   Compiling serde v1.0.229
+   Compiling ppv-lite86 v0.2.21
+   Compiling serde_derive v1.0.229
+   Compiling tokio-macros v2.7.2
+   Compiling rand_chacha v0.3.1
+   Compiling signal-hook-registry v1.4.8
+   Compiling parking_lot v0.12.5
+   Compiling tracing-core v0.1.36
+   Compiling hmac v0.12.1
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.3
+   Compiling memchr v2.8.3
+   Compiling cpufeatures v0.2.17
+   Compiling bitflags v2.13.2
+   Compiling tracing-attributes v0.1.31
+   Compiling bytes v1.12.2
+   Compiling linux-raw-sys v0.12.1
+   Compiling itoa v1.0.18
+   Compiling tracing v0.1.44
+   Compiling tokio v1.54.1
+   Compiling sha2 v0.10.9
+   Compiling hkdf v0.12.4
+   Compiling rand v0.8.8
+   Compiling hex v0.4.3
+   Compiling zeroize v1.8.2
+   Compiling fastrand v2.3.0
+   Compiling tempfile v3.27.0
+   Compiling zone-ipc v0.1.0 (/src/crates/zone-ipc)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.14s
+     Running unittests src/lib.rs (/tmp/target/debug/deps/zone_ipc-7d188e203a5a67e2)
+
+running 33 tests
+test doctor::tests::missing_bundle_report_keeps_the_cli_schema_and_order ... ok
+test doctor::tests::a_key_bundle_route_error_is_attributed_to_its_zone ... ok
+test peer_uids::tests::a_uid_listed_under_two_zones_is_rejected ... ok
+test peer_uids::tests::client_policy_rejects_targets_outside_the_link_matrix ... ok
+test peer_uids::tests::foreign_uid_detection_drives_the_socket_mode ... ok
+test peer_uids::tests::parses_valid_server_and_client_policies ... ok
+test peer_uids::tests::server_policy_rejects_invalid_values ... ok
+test peer_uids::tests::unset_and_blank_values_disable_the_checks ... ok
+test supervisor_control::tests::liveness_needs_an_active_phase_and_a_fresh_heartbeat ... ok
+test doctor::tests::four_probes_run_concurrently_and_report_in_fixed_order ... ok
+test supervisor_control::tests::status_round_trips_next_to_the_key_bundle ... ok
+test supervisor_control::tests::unknown_schemas_are_rejected ... ok
+test supervisor_control::tests::stop_requests_only_stop_the_named_instance ... ok
+test tests::client_expected_server_uid_accepts_match_and_refuses_mismatch ... ok
+test tests::expected_server_uid_on_tcp_endpoint_is_an_error ... ok
+test tests::authenticated_loopback_roundtrip_and_tamper_rejection ... ok
+test tests::forbidden_env_guard_blocks_cross_zone_secrets ... ok
+test tests::hkdf_per_link_keys_are_distinct_and_domain_separated ... ok
+test tests::operator_key_bundle_roundtrip_and_isolation ... ok
+test tests::operator_zone_is_restricted_to_readonly_diagnostics_before_handler ... ok
+test tests::peer_policy_allows_bound_sender_roundtrip ... ok
+test tests::peer_policy_drops_uid_outside_the_allowlist_before_handler ... ok
+test tests::oversized_frame_and_unknown_fields_are_rejected ... ok
+test tests::peer_policy_drops_valid_mac_when_declared_sender_is_not_bound_to_uid ... ok
+test tests::peer_policy_on_tcp_endpoint_is_a_bind_error ... ok
+test tests::replay_window_rejects_zero_duplicates_and_stale_ids ... ok
+test tests::run_sandbox_trigger_field_is_optional_on_the_wire ... ok
+test tests::peer_policy_socket_uses_parent_group_and_0660 ... ok
+test tests::sender_binding_fails_closed_without_a_peer_uid ... ok
+test tests::world_writable_non_sticky_socket_dir_is_refused ... ok
+test tests::unix_socket_enforces_0600_mode_and_peercred_uid_allowlist ... ok
+test doctor::tests::global_deadline_keeps_fast_results_and_names_hung_zones ... ok
+test doctor::tests::per_zone_timeout_is_attributed_and_other_zones_survive ... ok
+
+successes:
+
+successes:
+    doctor::tests::a_key_bundle_route_error_is_attributed_to_its_zone
+    doctor::tests::four_probes_run_concurrently_and_report_in_fixed_order
+    doctor::tests::global_deadline_keeps_fast_results_and_names_hung_zones
+    doctor::tests::missing_bundle_report_keeps_the_cli_schema_and_order
+    doctor::tests::per_zone_timeout_is_attributed_and_other_zones_survive
+    peer_uids::tests::a_uid_listed_under_two_zones_is_rejected
+    peer_uids::tests::client_policy_rejects_targets_outside_the_link_matrix
+    peer_uids::tests::foreign_uid_detection_drives_the_socket_mode
+    peer_uids::tests::parses_valid_server_and_client_policies
+    peer_uids::tests::server_policy_rejects_invalid_values
+    peer_uids::tests::unset_and_blank_values_disable_the_checks
+    supervisor_control::tests::liveness_needs_an_active_phase_and_a_fresh_heartbeat
+    supervisor_control::tests::status_round_trips_next_to_the_key_bundle
+    supervisor_control::tests::stop_requests_only_stop_the_named_instance
+    supervisor_control::tests::unknown_schemas_are_rejected
+    tests::authenticated_loopback_roundtrip_and_tamper_rejection
+    tests::client_expected_server_uid_accepts_match_and_refuses_mismatch
+    tests::expected_server_uid_on_tcp_endpoint_is_an_error
+    tests::forbidden_env_guard_blocks_cross_zone_secrets
+    tests::hkdf_per_link_keys_are_distinct_and_domain_separated
+    tests::operator_key_bundle_roundtrip_and_isolation
+    tests::operator_zone_is_restricted_to_readonly_diagnostics_before_handler
+    tests::oversized_frame_and_unknown_fields_are_rejected
+    tests::peer_policy_allows_bound_sender_roundtrip
+    tests::peer_policy_drops_uid_outside_the_allowlist_before_handler
+    tests::peer_policy_drops_valid_mac_when_declared_sender_is_not_bound_to_uid
+    tests::peer_policy_on_tcp_endpoint_is_a_bind_error
+    tests::peer_policy_socket_uses_parent_group_and_0660
+    tests::replay_window_rejects_zero_duplicates_and_stale_ids
+    tests::run_sandbox_trigger_field_is_optional_on_the_wire
+    tests::sender_binding_fails_closed_without_a_peer_uid
+    tests::unix_socket_enforces_0600_mode_and_peercred_uid_allowlist
+    tests::world_writable_non_sticky_socket_dir_is_refused
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.00s
+
+   Doc-tests zone_ipc
+
+running 0 tests
+
+successes:
+
+successes:
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,38 @@
+2026-12-06T01:13:15Z START stage1 host=test-box rev=13b6f82eaa39219bdb6cc13da92e8492be54c432 src=~/p4v6/src-main/chain-registry
+2026-12-06T01:13:15Z test-only secrets at ~/p4v6/secret (mode 600, not printed)
+2026-12-06T01:13:15Z CHECK image-revisions-accepted => pass
+2026-12-06T01:13:16Z CHECK verify-zone3-profiles => pass
+2026-12-06T01:13:16Z CHECK apparmor-profile-loaded => pass
+2026-12-06T01:13:31Z compose up rc=0
+2026-12-06T01:13:51Z CHECK all-four-zones-start => pass
+2026-12-06T01:13:52Z CHECK ipc-dir-mode-and-owner => pass
+2026-12-06T01:13:52Z CHECK ipc-socket-modes-owners-group => pass
+2026-12-06T01:13:52Z CHECK zone2-uid-reaches-sandbox-socket => pass
+2026-12-06T01:13:54Z CHECK nsjail-self-test-fallback-inactive => pass
+2026-12-06T01:13:56Z CHECK zone3-malicious-corpus-m01 => pass
+2026-12-06T01:13:56Z CHECK negative-uid-10001-refused => pass
+2026-12-06T01:13:57Z CHECK negative-sender-spoof-refused => pass
+2026-12-06T01:13:57Z CHECK negative-uid-200000-refused => pass
+2026-12-06T01:13:58Z CHECK negative-not-in-group-refused => pass
+2026-12-06T01:13:58Z DONE stage1-shadow.sh fails=0
+2026-12-06T01:14:15Z START jailprobe2
+2026-12-06T01:14:15Z 
+2026-12-06T01:14:15Z CHECK jail-visibility-with-controls => fail
+2026-12-06T01:14:15Z CHECK devnull-writable-in-jail => fail
+2026-12-06T01:14:15Z DONE jailprobe2.sh fails=2
+2026-12-06T05:35:25Z START jailprobe2
+2026-12-06T05:35:25Z RESULT jailprobe2 controls=ok pid_count=1 token_hits=0 foreign_visible=0 devnull_write_rc=1
+2026-12-06T05:35:25Z CHECK jail-visibility-with-controls => pass
+2026-12-06T05:35:25Z CHECK devnull-writable-in-jail => fail
+2026-12-06T05:35:25Z DONE jailprobe2.sh fails=1
+2026-12-06T05:35:57Z START devnull6
+2026-12-06T05:36:00Z CHECK devnull-usable-in-real-phase => fail
+2026-12-06T05:36:00Z DONE devnull6.sh fails=1
+2026-12-06T06:01:51Z START rollback6
+2026-12-06T06:02:02Z CHECK rollback-old-command-refused => pass
+2026-12-06T06:02:56Z CHECK rollback-to-10003-documented-sequence => pass
+2026-12-06T06:03:59Z CHECK rollback-return-to-default => pass
+2026-12-06T06:03:59Z DONE rollback6.sh fails=0
+2026-12-06T06:08:12Z START teardown6
+2026-12-06T06:08:53Z CHECK teardown-clean => pass
+2026-12-06T06:08:53Z DONE teardown6.sh fails=0

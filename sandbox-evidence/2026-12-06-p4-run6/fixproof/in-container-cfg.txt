@@ -1,0 +1,34 @@
+    src: "/dev/null"
+    dst: "/proc/interrupts"
+    is_bind: true
+    rw: false
+--
+    src: "/dev/null"
+    dst: "/proc/kcore"
+    is_bind: true
+    rw: false
+--
+    src: "/dev/null"
+    dst: "/proc/keys"
+    is_bind: true
+    rw: false
+--
+    src: "/dev/null"
+    dst: "/proc/latency_stats"
+    is_bind: true
+    rw: false
+--
+    src: "/dev/null"
+    dst: "/proc/sched_debug"
+    is_bind: true
+    rw: false
+--
+    src: "/dev/null"
+    dst: "/proc/timer_list"
+    is_bind: true
+    rw: false
+--
+    src: "/dev/null"
+    dst: "/proc/timer_stats"
+    is_bind: true
+    rw: false

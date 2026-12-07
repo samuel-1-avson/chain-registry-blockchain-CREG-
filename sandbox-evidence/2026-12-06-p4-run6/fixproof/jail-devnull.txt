@@ -1,0 +1,31 @@
+uid=200000
+devnull_mount=
+devnull_write_rc=0 
+devnull_read_rc=0
+devzero_rc=0 bytes=4 err=
+devrandom_rc=0 bytes=4 err=
+devfull_rc=1 err=sh: write error: No space left on device
+devstdout_rc=0
+shm_mount=820 817 0:118 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=65536k,inode64
+821 820 0:144 / /dev/shm rw,relatime - tmpfs none rw,size=65536k,uid=200000,gid=200000,inode64
+shm_write_rc=0 
+--- /dev listing
+total 0
+lrwxrwxrwx    1 nobody   nobody          11 Dec  6 06:39 core -> /proc/kcore
+lrwxrwxrwx    1 nobody   nobody          13 Dec  6 06:39 fd -> /proc/self/fd
+crw-rw-rw-    1 nobody   nobody      1,   7 Dec  6 06:39 full
+drwxrwxrwt    2 nobody   nobody          40 Dec  6 06:39 mqueue
+crw-rw-rw-    1 nobody   nobody      1,   3 Dec  6 06:39 null
+lrwxrwxrwx    1 nobody   nobody           8 Dec  6 06:39 ptmx -> pts/ptmx
+drwxr-xr-x    2 nobody   nobody           0 Dec  6 06:39 pts
+crw-rw-rw-    1 nobody   nobody      1,   8 Dec  6 06:39 random
+drwxrwxrwt    2 200000   200000          60 Dec  6 06:39 shm
+lrwxrwxrwx    1 nobody   nobody          15 Dec  6 06:39 stderr -> /proc/self/fd/2
+lrwxrwxrwx    1 nobody   nobody          15 Dec  6 06:39 stdin -> /proc/self/fd/0
+lrwxrwxrwx    1 nobody   nobody          15 Dec  6 06:39 stdout -> /proc/self/fd/1
+crw-rw-rw-    1 nobody   nobody      5,   0 Dec  6 06:39 tty
+crw-rw-rw-    1 nobody   nobody      1,   9 Dec  6 06:39 urandom
+crw-rw-rw-    1 nobody   nobody      1,   5 Dec  6 06:39 zero
+RESULT devfix w=0 r=0 zero=0 random=0 full=1 stdout=0 shm=0
+nsjail rc=0
+shm-visible-in-container=no

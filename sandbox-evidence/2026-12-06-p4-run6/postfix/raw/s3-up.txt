@@ -1,0 +1,5 @@
+time="2026-12-06T08:43:33Z" level=warning msg="The \"CREG_VALIDATOR_PQ_KEY\" variable is not set. Defaulting to a blank string."
+ Container creg-shadow-creg-sandboxd-1  Running
+ Container creg-shadow-creg-agent-runner-1  Running
+ Container creg-shadow-creg-consensusd-1  Running
+ Container creg-shadow-creg-gateway-1  Running
