@@ -2,7 +2,12 @@
   "chain": "r9",
   "chainId": 11155111,
   "manifest": "contracts/deployments/sepolia-r9-2026-12-07.json",
-  "rpcUrl": "",
+  "rpcUrl": "https://ethereum-sepolia-rpc.publicnode.com",
+  "verifyRpcUrls": [
+    "https://sepolia.gateway.tenderly.co",
+    "https://api.zan.top/eth-sepolia"
+  ],
+  "rpcNote": "Deviation from prompt 03 step 2, chosen by the operator on 2026-12-07: public provider for the deploy because the project-run Sepolia nodes are not synced. Deployed bytecode is verified through the two independent providers in verifyRpcUrls.",
   "deployer": "0x665dD5dE5068069a5682e95504d41f0b6b3Aa42f",
   "signers": [
     "0x376b1cc788a7E8D956dcBfBF07B9812BD9C9bcD6",
