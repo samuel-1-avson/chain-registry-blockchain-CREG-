@@ -1,7 +1,8 @@
 # Incident Response Runbook
 
 > Track: MAIN-003 (public alpha gate)  
-> Scope: CREG public testnet (`creg-testnet-1`) — node fleet, contracts on Sepolia, IPFS, explorer, faucet, spec server, waitlist  
+> Scope: CREG invite-only alpha network, working name **R9**, launched from `main` — node fleet, contracts on Sepolia, IPFS, explorer, faucet, spec server, prober  
+> Out of scope: `creg-testnet-1` and R7 (the retired phase-C testnet). R7 is archived; its keys, node IDs and containers must never be reused or restarted.  
 > Companion docs: [SECURITY_OPS_RUNBOOK.md](./SECURITY_OPS_RUNBOOK.md), [VALIDATOR_ONBOARDING_CHECKLIST.md](./VALIDATOR_ONBOARDING_CHECKLIST.md), [CREG_LIMITATIONS_PUBLIC_READINESS_PLAN.md](./archive/CREG_LIMITATIONS_PUBLIC_READINESS_PLAN.md) (archived 2026-09-19)
 
 ## Severity Levels
@@ -111,6 +112,47 @@ API, explorer, faucet, spec server, or waitlist down.
 4. Spec server outage is consensus-sensitive: nodes fall back to cached chain spec (`CREG_CHAIN_SPEC_OFFLINE` path) — restore before cache-less nodes restart.
 5. Faucet drained or abused: rotate `FAUCET_PRIVATE_KEY` per the security runbook, refund, and consider rate-limit tightening.
 
+## Scenario 7: Chain Stalled Or Halted (SEV-2)
+
+No block reaches finality while enough validators should be online to do so.
+
+**Detect**
+
+1. The prober pages on finality age. Separate *idle* from *stalled*: idle means nothing is pending (tip age grows, no canary outstanding); stalled means a canary has been pending past its deadline (15 minutes) or published packages are not finalizing.
+2. Confirm from two independent nodes, not one: `/v1/health` gives `finalized_height`, tip age, `validator_set_sync.state` and peer count.
+
+**Triage**
+
+3. Do the quorum arithmetic first: `floor(2n/3) + 1`. At genesis `n = 4` that is 3 signers; at `n = 7` it is 5. With 4 validators, one may be down; two may not.
+4. Establish which validators are actually signing. A validator whose container is "up" but whose last signed height is frozen is worse than one that is down — check its log and journal for a COMMIT conflict at the same height with the same key.
+5. Check the topology rule: at most one validator per host at `n = 4`. If a host carries two and it goes away, finality is impossible until it returns.
+
+**Restore without a double-sign**
+
+6. Snapshot before touching anything: copy each affected data dir, and record the last finalized height and hash.
+7. Prove one key, one place before any restart: run the key-location check (key prefix per host) and confirm each validator key appears on exactly one host. A key that might still be running elsewhere is never started.
+8. Restart one validator at a time. After each: finality advances, the journal shows no conflict, peers recover. A node whose journal is behind the finalized head is left to sync; never force it forward.
+9. Lesson from R7: five validators ran on a single PC; when that PC stopped, the chain halted for days and nobody noticed. Liveness is measured by a canary, never inferred from containers being "up".
+
+## Scenario 8: Chain Split Or Equivocation Evidence (SEV-1)
+
+Two chains claim the same network, or one validator signed two different blocks at the same height.
+
+1. Gather evidence before acting: both conflicting headers/blocks, the validator's votes, and its key prefix. `creg evidence verify-equivocation` checks that the pair is a genuine equivocation.
+2. **Caveat:** evidence is not chain-bound until G-29 (`open-testnet-plan/02-GAPS.md`), so a pair produced on one chain can implicate a key that also signed a different chain. Before any action, check whether a second chain signed with the same key, and whether the operator already retired that chain.
+3. Never apply a penalty or slash on your own judgement. Present the evidence to the operator; the operator decides and signs.
+4. If a split is live: keep both sides running (do not restart a node into the wrong chain), freeze publishing, and record which validators are on which side.
+
+## Scenario 9: Bad Release / Rollback (SEV-1/2)
+
+A release misbehaves and the fleet must go back.
+
+1. A mixed-version fleet cannot finalize when admission or evidence logic changed (`docs/sandbox-evidence/2026-12-01-sbx-hotfix-image/README.md:164`). Cut over in one window: stop publishing, upgrade every validator, then the observers.
+2. Before the window, keep the previous image tagged and pullable on every host, and snapshot journals.
+3. Decide the rollback trigger before the window opens: finality older than 10 minutes with a canary pending, a validator that will not start, or `/v1/health` reporting a state the previous release did not.
+4. Roll back by restoring the previous image tag on every node; restore journals only if the new release wrote state the old one cannot read. Verify finality with a canary before reopening publishing.
+5. Record both image digests in the incident note.
+
 ---
 
 ## Communication Templates (MAIN-005 stubs)
@@ -144,3 +186,5 @@ Record drill dates and evidence paths here when completed:
 | Validator rotation | TBD | TBD |
 | IPFS recovery | TBD | TBD |
 | RPC failover | TBD | TBD |
+| Genesis host-down (drill #1: stop one genesis host, prove finality survives) | not yet run — prompt 03 | to be recorded in `open-testnet-plan/NEW-NETWORK-GENESIS-EVIDENCE-<date>.md` |
+| Host-off (one validator host stopped while a canary is pending) | TBD | TBD |
