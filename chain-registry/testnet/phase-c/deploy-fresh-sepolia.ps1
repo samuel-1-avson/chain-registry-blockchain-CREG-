@@ -37,7 +37,7 @@ if (-not $Broadcast) {
     Write-Output "  validator roster: $($cfg.validatorRoster.count) validators, quorum $($cfg.validatorRoster.quorum) ($($cfg.validatorRoster.hosts -join ', '))"
     Write-Output "  placeholders    : $(if ($placeholders.Count) { $placeholders -join ', ' } else { 'none' })"
     if ($placeholders.Count) {
-        Write-Output 'Blocked until the placeholders are filled: the deployer and signer wallets are created in Phase 4 step 4, and the RPC must be the project-run Sepolia node (G-11), not a public endpoint.'
+        Write-Output 'Blocked until the placeholders are filled: the RPC must be the project-run Sepolia node (G-11), not a public endpoint.'
     }
     exit 0
 }
@@ -46,9 +46,6 @@ if ($placeholders.Count) {
     throw "Refusing to broadcast: unset $($placeholders -join ', ')."
 }
 
-if ($env:CREG_R9_BROADCAST_ACK -ne 'key-name-switched') {
-    throw 'Broadcast path still reads the R7 key name. Switch that gcloud argument to $keyName and set CREG_R9_BROADCAST_ACK=key-name-switched before broadcasting.'
-}
 
 
 $forge = Join-Path $repoRoot 'testnet/.tools/foundry/forge.exe'
@@ -57,7 +54,7 @@ if (Test-Path -LiteralPath (Join-Path $repoRoot $manifest)) {
     throw 'Phase C deployment manifest already exists; inspect the previous broadcast before retrying.'
 }
 
-$key = (& gcloud secrets versions access latest --secret=creg-phase-c-treasury-v2-evm --project=$project)
+$key = (& gcloud secrets versions access latest --secret $keyName --project $project)
 if ($LASTEXITCODE -ne 0) {
     throw 'Could not read the new Phase C treasury/deployer key from Secret Manager.'
 }
