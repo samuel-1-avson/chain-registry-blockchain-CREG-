@@ -7,13 +7,12 @@ import "../Staking.sol";
 import "../Reputation.sol";
 import "../VRF.sol";
 import "../Registry.sol";
-import "../Appeal.sol";
 import "../ZKVerifier.sol";
 import "../CregToken.sol";
-import "../ValidatorRewards.sol";
-import "../PinningRewards.sol";
 
 /// @notice Deploys the full chain-registry contract suite to Sepolia.
+/// @dev R9: Appeal, ValidatorRewards and PinningRewards are deliberately NOT deployed (pre-deploy
+///      review 2026-12-07). Their manifest keys are written as the zero address.
 /// @dev Optional VRF and ZK components remain unset until real coordinator
 ///      configuration and a real verifying key are supplied. No placeholder
 ///      verifier or coordinator is deployed by this script.
@@ -29,18 +28,20 @@ contract DeploySepolia is Script {
     Reputation    public reputation;
     VRF           public vrf;
     ChainRegistry public registry;
-    Appeal        public appeal;
     ZKVerifier    public zkVerifier;
     CregToken     public cregToken;
-    ValidatorRewards public validatorRewards;
-    PinningRewards public pinningRewards;
     uint256 public stakingDeployBlock;
+    uint256 public cregTokenDeployBlock;
 
     function run() external {
         uint256 deployerKey = vm.envUint("DEPLOYER_KEY");
         address deployer    = vm.addr(deployerKey);
         uint256 threshold   = vm.envOr("GOVERNANCE_THRESHOLD", uint256(2));
         address[] memory signers = _parseSigners(deployer, threshold);
+        uint256 expectSigners   = vm.envOr("EXPECT_SIGNERS", uint256(0));
+        uint256 expectThreshold = vm.envOr("EXPECT_THRESHOLD", uint256(0));
+        if (expectSigners != 0)   require(signers.length == expectSigners, "unexpected signer count");
+        if (expectThreshold != 0) require(threshold == expectThreshold, "unexpected threshold");
 
         console.log("=== Chain Registry Sepolia Deployment ===");
         console.log("Deployer:  ", deployer);
@@ -61,19 +62,16 @@ contract DeploySepolia is Script {
         // CregToken: initial supply remains with the deployer until separate
         // allocations are approved and transferred under the tokenomics policy.
         cregToken = new CregToken(deployer, deployer, deployer, deployer);
+        cregTokenDeployBlock = block.number; // lower bound; the exact block is in the broadcast file
+        // R9 review C-6: hand over mint authority first, so a mid-run failure cannot leave
+        // the deployer EOA able to mint.
+        cregToken.transferOwnership(address(governance));
 
         // Faucet funding is a separate policy and governance gate. The deploy
         // script never transfers the initial supply to a public hot wallet.
 
         staking    = new Staking(address(governance), address(cregToken));
         stakingDeployBlock = block.number;
-        validatorRewards = new ValidatorRewards(
-            address(staking),
-            address(cregToken),
-            address(governance),
-            deployer
-        );
-        pinningRewards = new PinningRewards(address(cregToken));
 
         // No ZK verification key ceremony has been completed for this alpha.
         // Registry.zkValidationEnabled starts false and must remain false.
@@ -87,13 +85,14 @@ contract DeploySepolia is Script {
             address(zkVerifier)
         );
 
-        appeal = new Appeal(address(registry), address(staking), address(reputation), address(governance));
-
         // Wire contracts together.
         staking.setContracts(address(registry), address(reputation));
         reputation.setRegistry(address(registry));
-        cregToken.approve(address(validatorRewards), type(uint256).max);
-        cregToken.transferOwnership(address(governance));
+        // Assertions run in the script's local EVM before anything is sent.
+        require(staking.registry() == address(registry), "staking not wired");
+        require(staking.owner() == address(0), "staking owner not renounced");
+        require(reputation.registry() == address(registry), "reputation not wired");
+        require(cregToken.owner() == address(governance), "token not owned by governance");
 
         vm.stopBroadcast();
 
@@ -107,10 +106,7 @@ contract DeploySepolia is Script {
         console.log("VRF:       ", address(vrf));
         console.log("ZKVerifier:", address(zkVerifier));
         console.log("Registry:  ", address(registry));
-        console.log("Appeal:    ", address(appeal));
         console.log("CregToken: ", address(cregToken));
-        console.log("ValRewards:", address(validatorRewards));
-        console.log("PinRewards:", address(pinningRewards));
 
         _writeManifest(deployer);
         console.log("=== Deployment complete ===");
@@ -259,13 +255,14 @@ contract DeploySepolia is Script {
             '  "vrf":        "', vm.toString(address(vrf)),        '",\n',
             '  "zkVerifier": "', vm.toString(address(zkVerifier)), '",\n',
             '  "registry":   "', vm.toString(address(registry)),   '",\n',
-            '  "appeal":     "', vm.toString(address(appeal)),     '",\n',
+            '  "appeal":     "', vm.toString(address(0)),     '",\n',
             '  "cregToken":  "', vm.toString(address(cregToken)),  '",\n',
-            '  "validatorRewards": "', vm.toString(address(validatorRewards)), '",\n',
-            '  "pinningRewards": "', vm.toString(address(pinningRewards)), '"\n',
+            '  "validatorRewards": "', vm.toString(address(0)), '",\n',
+            '  "pinningRewards": "', vm.toString(address(0)), '"\n',
             '}'
         );
-        string memory m = string.concat(p1, p2);
+        string memory p3 = string.concat('  \"cregTokenDeployBlock\": \"', vm.toString(cregTokenDeployBlock), '\",\n');
+        string memory m = string.concat(p1, p3, p2);
 
         try vm.createDir("contracts/deployments", true) {} catch {}
         try vm.writeFile(outputPath, m) {

@@ -25,11 +25,10 @@
     "Reputation",
     "CregToken",
     "Staking",
-    "ValidatorRewards",
-    "PinningRewards",
-    "ChainRegistry",
-    "Appeal"
+    "ChainRegistry"
   ],
+  "omitted": ["ValidatorRewards", "PinningRewards", "Appeal"],
+  "omittedNote": "Not deployed for the alpha (pre-deploy review 2026-12-07). All three are independent of the rest and can be deployed later. Their manifest keys are written as the zero address.",
   "validatorRoster": {
     "count": 4,
     "quorum": 3,

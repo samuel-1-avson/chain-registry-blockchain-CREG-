@@ -36,6 +36,7 @@ if (-not $Broadcast) {
     Write-Output "  rpc note        : $($cfg.rpcNote)"
     Write-Output "  key name        : $keyName"
     Write-Output "  contracts       : $($cfg.contracts -join ', ')"
+    Write-Output "  not deployed    : $($cfg.omitted -join ', ')"
     Write-Output "  validator roster: $($cfg.validatorRoster.count) validators, quorum $($cfg.validatorRoster.quorum) ($($cfg.validatorRoster.hosts -join ', '))"
     Write-Output "  placeholders    : $(if ($placeholders.Count) { $placeholders -join ', ' } else { 'none' })"
     if ($placeholders.Count) {
@@ -71,7 +72,9 @@ try {
         throw 'Secret Manager deployer key does not match the approved Phase C address.'
     }
     $env:SEPOLIA_RPC_URL = $RpcUrl
-    $env:GOVERNANCE_THRESHOLD = '2'
+    $env:GOVERNANCE_THRESHOLD = $threshold
+    $env:EXPECT_SIGNERS = [string]$signerCount
+    $env:EXPECT_THRESHOLD = $threshold
     $env:GENESIS_SIGNERS = ConvertTo-Json -InputObject $signers -Compress
     $env:DEPLOYMENT_MANIFEST_PATH = $manifest
     [Environment]::SetEnvironmentVariable('CREG_BRIDGE_KEY', $null, 'Process')
