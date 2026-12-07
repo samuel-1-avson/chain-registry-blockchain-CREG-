@@ -1,0 +1,29 @@
+{
+  "chain": "r9",
+  "chainId": 11155111,
+  "manifest": "contracts/deployments/sepolia-r9-2026-12-07.json",
+  "rpcUrl": "",
+  "deployer": "",
+  "signers": [],
+  "threshold": 2,
+  "keyNames": {
+    "deployer": "creg-r9-deployer-key",
+    "specSigning": "creg-testnet-spec-signing-key",
+    "note": "Deployer/signer keys are created only in Phase 4 step 4. The spec signing key is reused deliberately: the release image embeds its pubkey 3fe878…c01, so a new key would require rebuilding the image."
+  },
+  "contracts": [
+    "Governance",
+    "Reputation",
+    "CregToken",
+    "Staking",
+    "ValidatorRewards",
+    "PinningRewards",
+    "ChainRegistry",
+    "Appeal"
+  ],
+  "validatorRoster": {
+    "count": 4,
+    "quorum": 3,
+    "hosts": ["r9-val-1", "r9-val-2", "r9-val-3", "r9-val-4"]
+  }
+}

@@ -1,24 +1,55 @@
 param(
     [switch]$Broadcast,
-    [string]$RpcUrl = 'https://ethereum-sepolia-rpc.publicnode.com'
+    [string]$RpcUrl,
+    [string]$Manifest,
+    [string]$ConfigPath = (Join-Path $PSScriptRoot 'r9-ceremony.json')
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$project = 'gen-lang-client-0022105784'
-$manifest = 'contracts/deployments/sepolia-phase-c-2026-09-25.json'
-$expectedDeployer = '0x3A3206D683441AA91cCA7CD5757B1F0ca463213A'
-$signers = @(
-    '0x6323F9780Edf77763CF77401e559711372D76b8C',
-    '0x5dBD86B868F576e0C5b6dee9f9700A650FCFF639',
-    '0x3Febc440Bb85AD51B83576b3Dcc53BD253D75cCc'
-)
+$cfg = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+if (-not $Manifest) { $Manifest = [string]$cfg.manifest }
+if (-not $RpcUrl)   { $RpcUrl   = [string]$cfg.rpcUrl }
+$project = $env:CREG_GCP_PROJECT   # never committed: G-26 forbids project identifiers in the repo
+$keyName = [string]$cfg.keyNames.deployer
+$expectedDeployer = [string]$cfg.deployer
+$signers = @($cfg.signers | Where-Object { $_ })
+$threshold = [string]$cfg.threshold
+$signerCount = $signers.Count
+
+$placeholders = @()
+if (-not $RpcUrl)           { $placeholders += 'rpcUrl' }
+if (-not $project)          { $placeholders += 'CREG_GCP_PROJECT (env)' }
+if (-not $expectedDeployer) { $placeholders += 'deployer' }
+if ($signerCount -eq 0)     { $placeholders += 'signers' }
+if ($Manifest -match 'TBD') { $placeholders += 'manifest' }
 
 if (-not $Broadcast) {
-    Write-Output "Fresh Sepolia deployment is prepared, not broadcast. Deployer: $expectedDeployer"
-    Write-Output "Governance: 2-of-3. Manifest: $manifest"
+    Write-Output 'R9 fresh-Sepolia ceremony plan (prepared, nothing broadcast)'
+    Write-Output "  chain id        : $($cfg.chainId) (Ethereum Sepolia)"
+    Write-Output "  manifest        : $Manifest"
+    Write-Output "  deployer        : $(if ($expectedDeployer) { $expectedDeployer } else { '<unset>' })"
+    Write-Output "  signers         : $(if ($signerCount) { $signers -join ', ' } else { '<unset>' })"
+    Write-Output "  governance      : $threshold-of-$signerCount"
+    Write-Output "  rpc             : $(if ($RpcUrl) { $RpcUrl } else { '<unset>' })"
+    Write-Output "  key name        : $keyName"
+    Write-Output "  contracts       : $($cfg.contracts -join ', ')"
+    Write-Output "  validator roster: $($cfg.validatorRoster.count) validators, quorum $($cfg.validatorRoster.quorum) ($($cfg.validatorRoster.hosts -join ', '))"
+    Write-Output "  placeholders    : $(if ($placeholders.Count) { $placeholders -join ', ' } else { 'none' })"
+    if ($placeholders.Count) {
+        Write-Output 'Blocked until the placeholders are filled: the deployer and signer wallets are created in Phase 4 step 4, and the RPC must be the project-run Sepolia node (G-11), not a public endpoint.'
+    }
     exit 0
 }
+
+if ($placeholders.Count) {
+    throw "Refusing to broadcast: unset $($placeholders -join ', ')."
+}
+
+if ($env:CREG_R9_BROADCAST_ACK -ne 'key-name-switched') {
+    throw 'Broadcast path still reads the R7 key name. Switch that gcloud argument to $keyName and set CREG_R9_BROADCAST_ACK=key-name-switched before broadcasting.'
+}
+
 
 $forge = Join-Path $repoRoot 'testnet/.tools/foundry/forge.exe'
 if (-not (Test-Path -LiteralPath $forge)) { throw 'Foundry forge.exe is missing.' }
