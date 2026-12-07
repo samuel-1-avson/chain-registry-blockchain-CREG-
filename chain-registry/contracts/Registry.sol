@@ -444,7 +444,12 @@ contract ChainRegistry {
             try staking.resolvePublisherLiability(key, true, reason) {} catch (bytes memory hookReason) {
                 emit StakingHookFailed(key, "resolvePublisherLiability", hookReason);
             }
-            staking.slashSeverity(rec.publisher, severity, reason);
+            // R9 review S-01: the severity slash is also best-effort. When the publisher's
+            // free stake is zero (stake == bond is enough) Staking reverts on a zero slash,
+            // which used to roll back the whole revocation and leave the package live.
+            try staking.slashSeverity(rec.publisher, severity, reason) {} catch (bytes memory hookReason) {
+                emit StakingHookFailed(key, "slashSeverity", hookReason);
+            }
         } else {
             // A publisher revoking its own release keeps the bond reserved for
             // the full liability window (AUD-09). Otherwise a publisher could
@@ -479,7 +484,11 @@ contract ChainRegistry {
         try staking.resolvePublisherLiability(key, true, reason) {} catch (bytes memory hookReason) {
             emit StakingHookFailed(key, "resolvePublisherLiability", hookReason);
         }
-        staking.slashSeverity(rec.publisher, severity, reason);
+        // R9 review S-01: best-effort, so an emergency revocation can never be blocked by
+        // a publisher whose stake is fully reserved or already gone.
+        try staking.slashSeverity(rec.publisher, severity, reason) {} catch (bytes memory hookReason) {
+            emit StakingHookFailed(key, "slashSeverity", hookReason);
+        }
         emit PackageRevoked(key, canonical, reason);
     }
 
