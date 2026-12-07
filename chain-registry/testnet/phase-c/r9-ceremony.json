@@ -3,13 +3,17 @@
   "chainId": 11155111,
   "manifest": "contracts/deployments/sepolia-r9-2026-12-07.json",
   "rpcUrl": "",
-  "deployer": "",
-  "signers": [],
+  "deployer": "0x665dD5dE5068069a5682e95504d41f0b6b3Aa42f",
+  "signers": [
+    "0x376b1cc788a7E8D956dcBfBF07B9812BD9C9bcD6",
+    "0xC3e38B95A1f450809625F2d073e290dEE1d03538",
+    "0xD3eb37287611d5a87849ec95cc9F6BE1541769ac"
+  ],
   "threshold": 2,
   "keyNames": {
-    "deployer": "creg-r9-deployer-key",
+    "deployer": "creg-r9-deployer-evm",
     "specSigning": "creg-testnet-spec-signing-key",
-    "note": "Deployer/signer keys are created only in Phase 4 step 4. The spec signing key is reused deliberately: the release image embeds its pubkey 3fe878…c01, so a new key would require rebuilding the image."
+    "note": "Wallet material lives only in Secret Manager under these names; this file holds public addresses and names. The spec signing key is reused deliberately: the release image embeds its pubkey 3fe878…c01, so a new key would require rebuilding the image."
   },
   "contracts": [
     "Governance",
