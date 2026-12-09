@@ -143,6 +143,22 @@ pub async fn run(
         );
     }
 
+    // The key is a precondition for sending. Check it before resolving the
+    // network so a forgotten key reports that, rather than a missing address.
+    let key = if print_commands {
+        None
+    } else {
+        let key = key.context(
+            "a staking key is required: pass --key-file <path> or --key-ref env:VAR|file:PATH, or --print-commands to print the cast commands without sending",
+        )?;
+        if crate::keygen::looks_like_creg_ed25519_secret_hex(key.trim()) {
+            crate::keygen::print_ed25519_derived_eth_warning();
+            bail!(
+                "The key looks like a CREG Ed25519 secret from `creg keygen`. Staking needs a standard Ethereum wallet private key (32-byte secp256k1), not your Ed25519 validator/publisher key. Fund and use a separate EOA. See docs/WALLET_KEY_DERIVATION.md."
+            );
+        }
+        Some(key)
+    };
     let rpc = resolve_rpc_url(rpc_url);
     let staking = resolve_staking_addr(staking_addr)?;
     let token = resolve_token_addr(token_addr)?;
@@ -178,19 +194,7 @@ pub async fn run(
         return Ok(());
     }
 
-    let key = key.context(
-        "a staking key is required: pass --key-file <path> or --key-ref env:VAR|file:PATH, \
-         or --print-commands to print the cast commands without sending",
-    )?;
-    if crate::keygen::looks_like_creg_ed25519_secret_hex(key.trim()) {
-        crate::keygen::print_ed25519_derived_eth_warning();
-        bail!(
-            "The key looks like a CREG Ed25519 secret from `creg keygen`.\n\
-             Staking needs a standard Ethereum wallet private key (32-byte secp256k1), \
-             not your Ed25519 validator/publisher key. Fund and use a separate EOA. \
-             See docs/WALLET_KEY_DERIVATION.md."
-        );
-    }
+    let key = key.expect("a key is resolved above whenever commands are actually sent");
 
     println!("\n  [1/2] Approving token spend...");
     let (approve_hash, stake_hash) = execute_stake(&key, &rpc, &token, &staking, amount_wei, role)
@@ -390,8 +394,10 @@ mod tests {
                 StakeRole::Validator,
                 None,
                 None,
-                None,
-                None,
+                // Printing a real transaction needs a real target: with no
+                // address configured the command must fail, not print R7's.
+                Some(R7_STAKING_ADDR),
+                Some(R7_TOKEN_ADDR),
                 true,
             ))
             .unwrap();
