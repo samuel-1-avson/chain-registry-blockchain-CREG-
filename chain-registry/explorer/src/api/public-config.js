@@ -2,7 +2,12 @@ const configByChain = new Map()
 
 const SPEC_PATH_BY_CHAIN = new Map([
   ['creg-phase-c-testnet-2026-09-26-r7', '/phase-c/r7/chain-spec.json'],
+  ['creg-r9-testnet-2026-12-07', '/r9/chain-spec.json'],
 ])
+
+// Build-time override so a new network rotation does not require editing this
+// map and rebuilding the image again.
+const SPEC_PATH_OVERRIDE = import.meta.env.VITE_CHAIN_SPEC_PATH
 
 function validContractAddress(value) {
   return typeof value === 'string'
@@ -21,7 +26,7 @@ export async function readPublicChainConfig(stats) {
   const cacheKey = `${stats.chain_id}:${stats.genesis_hash}`
   if (configByChain.has(cacheKey)) return configByChain.get(cacheKey)
 
-  const specPath = SPEC_PATH_BY_CHAIN.get(stats.chain_id) || '/chain-spec.json'
+  const specPath = SPEC_PATH_OVERRIDE || SPEC_PATH_BY_CHAIN.get(stats.chain_id) || '/chain-spec.json'
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 8000)
   let response
@@ -40,6 +45,9 @@ export async function readPublicChainConfig(stats) {
   const spec = await response.json()
   if (spec?.chain_id !== stats.chain_id) {
     throw new Error(`Chain specification ${spec?.chain_id || '(missing chain id)'} does not match live node ${stats.chain_id}.`)
+  }
+  if (spec?.genesis_hash !== stats.genesis_hash) {
+    throw new Error(`Chain specification genesis ${spec?.genesis_hash || '(missing)'} does not match live node ${stats.genesis_hash}.`)
   }
   if (spec?.l1?.chain_id !== 11155111) {
     throw new Error('The signed chain specification does not identify Sepolia as its L1.')

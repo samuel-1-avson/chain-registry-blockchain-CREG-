@@ -14,6 +14,11 @@
 #   - runtime             : (default) Full service bundle with nsjail (UID 10002:10002)
 
 ARG CREG_SPEC_SIGNING_PUBKEY=3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01
+# ADR-017 §10.10: the pinned hybrid chain-spec key (32-byte Ed25519 half ||
+# 1,312-byte ML-DSA-44 half = 1,344 bytes, hex). When set, the node also
+# requires the spec's detached `.hybrid.sig`. Empty means not pinned, which
+# keeps a pre-ceremony build verifying the spec with Ed25519 only.
+ARG CREG_SPEC_HYBRID_SIGNING_PUBKEY=
 ARG CREG_NODE_FEATURES=phase-c-real-fleet
 ARG CREG_CLI_FEATURES=common/phase-c-canonical-transactions
 ARG NSJAIL_VERSION=3.4
@@ -134,6 +139,7 @@ RUN python3 /usr/local/lib/creg/rootfs-digests.py verify /rootfs-out
 # ── Stage 4: Native Rust Workspace Builder (Ubuntu 24.04 + Rust 1.98.1) ──────
 FROM ubuntu:24.04@sha256:a853f94d226358a79c740cfc7bce0c289748f3fe3488d921d038ccd752c61b60 AS builder
 ARG CREG_SPEC_SIGNING_PUBKEY
+ARG CREG_SPEC_HYBRID_SIGNING_PUBKEY
 ARG CREG_NODE_FEATURES
 ARG CREG_CLI_FEATURES
 ARG SOURCE_REVISION
@@ -179,6 +185,7 @@ ENV CARGO_HOME=/usr/local/cargo \
     CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
     CARGO_INCREMENTAL=0 \
     CREG_SPEC_SIGNING_PUBKEY=${CREG_SPEC_SIGNING_PUBKEY} \
+    CREG_SPEC_HYBRID_SIGNING_PUBKEY=${CREG_SPEC_HYBRID_SIGNING_PUBKEY} \
     SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 
 RUN mkdir -p "$CARGO_HOME" && \
