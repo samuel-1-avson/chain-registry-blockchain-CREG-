@@ -671,7 +671,7 @@ enum ValidatorCommands {
     },
     /// Show live validator admission progress, approvals, Sepolia tx, activation height, and first vote.
     Status {
-        /// Public or validator node HTTP URL (defaults to https://api.testnet.cregnet.dev or --node-url).
+        /// Public or validator node HTTP URL (defaults to https://explorer.testnet.cregnet.dev or --node-url).
         #[arg(long, value_name = "URL")]
         node_url: Option<String>,
 

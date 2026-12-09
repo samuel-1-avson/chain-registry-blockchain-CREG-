@@ -939,7 +939,7 @@ fn append_remote_node_local_ipfs_warning(checks: &mut Vec<DoctorCheck>, node: &s
             format!(
                 "CREG_NODE_URL is remote ({node}) but CREG_IPFS_URL is local ({ipfs}). \
                  Public testnet admission cannot fetch localhost-only CIDs — set \
-                 CREG_IPFS_URL=https://ipfs.testnet.cregnet.dev (or fleet gateway) before publish."
+                 CREG_IPFS_URL to an IPFS API that node can reach before publish — there is no                  public R9 gateway yet, so publish from a host running Kubo beside the node."
             ),
         ));
     } else if crate::config_file::is_remote_node_url(node) {

@@ -33,7 +33,7 @@ fn print_node_connection_help() {
     eprintln!("  3. Use a public node (read-only):");
     eprintln!(
         "     {}",
-        "export CREG_NODE_URL=https://api.testnet.cregnet.dev".cyan()
+        "export CREG_NODE_URL=https://explorer.testnet.cregnet.dev".cyan()
     );
     eprintln!();
     eprintln!("  4. Run the setup wizard:");
@@ -77,7 +77,7 @@ fn print_ipfs_help() {
     eprintln!("  1. Use the live testnet IPFS gateway:");
     eprintln!(
         "     {}",
-        "export CREG_IPFS_URL=https://ipfs.testnet.cregnet.dev".cyan()
+        "export CREG_IPFS_URL=http://127.0.0.1:5001".cyan()
     );
     eprintln!();
     eprintln!("  2. Or run a local IPFS daemon:");

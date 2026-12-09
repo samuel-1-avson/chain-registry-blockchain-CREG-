@@ -220,8 +220,8 @@ pub async fn status(node_url: Option<&str>) -> Result<()> {
 /// subprocess and no private key on argv (F-08).
 pub async fn stake_publisher(amount_wei: u128, key: &str, rpc_url: Option<&str>) -> Result<()> {
     let rpc = crate::stake::resolve_rpc_url(rpc_url);
-    let staking = crate::stake::resolve_staking_addr(None);
-    let token = crate::stake::resolve_token_addr(None);
+    let staking = crate::stake::resolve_staking_addr(None)?;
+    let token = crate::stake::resolve_token_addr(None)?;
 
     if amount_wei < 10u128.pow(crate::secret_input::TOKEN_DECIMALS) {
         bail!("Minimum publisher stake on testnet is 1 tCREG");
@@ -258,8 +258,8 @@ pub async fn stake_publisher(amount_wei: u128, key: &str, rpc_url: Option<&str>)
 /// Stake as validator on testnet. `amount_wei` is exact integer wei (ECA-19).
 pub async fn stake_validator(amount_wei: u128, key: &str, rpc_url: Option<&str>) -> Result<()> {
     let rpc = crate::stake::resolve_rpc_url(rpc_url);
-    let staking = crate::stake::resolve_staking_addr(None);
-    let token = crate::stake::resolve_token_addr(None);
+    let staking = crate::stake::resolve_staking_addr(None)?;
+    let token = crate::stake::resolve_token_addr(None)?;
 
     if amount_wei < 100 * 10u128.pow(crate::secret_input::TOKEN_DECIMALS) {
         bail!("Minimum validator stake on testnet is 100 tCREG");
