@@ -505,12 +505,19 @@ async fn process_package(
                 Ok(Some(crate::config::ValidatorSigningKeys {
                     hybrid: Some(key), ..
                 })) => Some(key),
-                _ => {
-                    tracing::warn!(
+                Ok(_) | Err(_) => {
+                    // Fail closed: below activation a classical vote is the
+                    // protocol's own answer, but from activation onward a vote
+                    // we cannot certificate is a vote nobody can count. Refuse
+                    // instead of degrading the quorum silently.
+                    tracing::error!(
                         canonical = %canonical,
-                        "No hybrid validator key; voting without v4 envelope or certificate signatures"
+                        next_height,
+                        "hybrid signatures are active but no hybrid validator key is available; refusing to vote"
                     );
-                    None
+                    drop(s);
+                    cleanup(&state, &canonical).await;
+                    return;
                 }
             }
         } else {

@@ -7,7 +7,9 @@
 
 use chrono::{DateTime, Utc};
 use colored::Colorize;
-use common::{CregFindingCategoryV1, DisplayText, Finding, FindingSeverity};
+use common::{
+    CommitteeQuorumCertificateV1, CregFindingCategoryV1, DisplayText, Finding, FindingSeverity,
+};
 use registry_view::{
     CommitteeSummaryV1, PackageStatusViewV1, PackageViewV4, QuorumLabelV1, RevocationAuthorityV1,
     WitnessBundleV1, WitnessVerificationV1, WitnessViewV1,
@@ -146,10 +148,25 @@ pub fn format_committee_lines(committee: &CommitteeSummaryV1) -> Vec<String> {
             .join(" · ")
     };
     lines.push(format!(
-        "  families   {families}      signers {} hybrid / {} classical",
+        "  families   {families}      vote entries {} hybrid / {} classical",
         committee.hybrid_signers, committee.classical_signers
     ));
     lines
+}
+
+/// Certificate-level hybrid coverage. The per-vote entries above stay
+/// classical (the v4 envelope travels beside them), so the post-activation
+/// proof of quantum-safe approval is the quorum certificate. Report it
+/// explicitly instead of letting the vote-entry counts imply otherwise.
+pub fn format_certificate_line(qc: &CommitteeQuorumCertificateV1) -> String {
+    let total = qc.signatures.len();
+    let hybrid = qc
+        .signatures
+        .iter()
+        .filter(|signature| signature.pq_signature.is_some())
+        .count();
+    let domain = DisplayText::for_terminal(&qc.domain);
+    format!("  certificate {hybrid}/{total} hybrid · {domain}")
 }
 
 /// Class B witness lines: violations come exclusively from the static dictionary
@@ -528,14 +545,23 @@ pub fn render_verified_proof_panel(
         qc_note,
     };
 
-    render_evidence_panel_from_view(
+    let mut lines = render_evidence_panel_from_view(
         &view,
         witnesses,
         Some(&proof_summary),
         &[],
         &verified.record.findings,
         now_unix,
-    )
+    );
+    if let Some(qc) = verified.committee_qc.as_ref() {
+        if let Some(position) = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with("committee"))
+        {
+            lines.insert(position + 1, format_certificate_line(qc));
+        }
+    }
+    lines
 }
 
 pub fn print_panel_lines(lines: &[String]) {
@@ -759,5 +785,35 @@ mod tests {
         assert!(joined.contains("1 deterministic finding(s)"));
         assert!(joined.contains("[critical] YARA-001: Reads SSH private key[31m (index.js:14)"));
         assert!(!joined.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn certificate_line_reports_hybrid_coverage() {
+        let mut qc = CommitteeQuorumCertificateV1::new(
+            "creg-approval-qc-v1",
+            "npm:demo@1.0.0",
+            &"aa".repeat(32),
+            &"bb".repeat(32),
+            &common::AnalysisCommittee::default(),
+            2,
+        );
+        qc.add_signature(common::QcSignatureV1 {
+            validator_id: "r9-val-1".to_string(),
+            voter_key_id: "k1".to_string(),
+            signature: "cc".repeat(64),
+            pq_signature: Some("dd".repeat(128)),
+        });
+        qc.add_signature(common::QcSignatureV1 {
+            validator_id: "r9-val-2".to_string(),
+            voter_key_id: "k2".to_string(),
+            signature: "ee".repeat(64),
+            pq_signature: None,
+        });
+
+        let line = format_certificate_line(&qc);
+        assert_eq!(
+            line, "  certificate 1/2 hybrid · creg-approval-qc-v1",
+            "certificate coverage must count pq_signature presence, not vote entries"
+        );
     }
 }
