@@ -273,6 +273,18 @@ impl PbftSigningJournal {
             .write_lock
             .lock()
             .map_err(|_| anyhow::anyhow!("PBFT safety write lock was poisoned"))?;
+        // Retrying a decision we already recorded must not be re-judged against
+        // the current view floor. The vote was safety-checked when it was cast;
+        // re-sending the identical stored signature is how a lost gossipsub
+        // delivery heals. Anything that differs from the recorded decision
+        // falls through to the checks below and is still refused.
+        if let Some(previous) = self.db.get(&key).context("read PBFT vote lock")? {
+            let previous: PersistedDecision =
+                serde_json::from_slice(&previous).context("decode existing PBFT vote lock")?;
+            if same_decision(&previous, &decision) {
+                return Ok(());
+            }
+        }
         if matches!(phase, PbftVotePhase::Prepare | PbftVotePhase::Commit) {
             self.validate_commit_lock(height, &prev_hash, &decision.value_hash)?;
         }
@@ -1170,6 +1182,103 @@ mod tests {
                 &current_value,
                 &current_message,
                 &hex::encode(key.sign(current_message.as_bytes()).to_bytes()),
+                None,
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn replaying_a_recorded_vote_survives_the_view_lock_advancing() {
+        // Regression: a PREPARE lost in gossip could never be re-sent, because
+        // the retry re-recorded the identical decision and the durable view
+        // floor refused it ("refusing PREPARE in stale view 0; local view lock
+        // is 1"). Replaying a vote we already cast must succeed; a new decision
+        // in the abandoned view must still be refused.
+        let dir = tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[46; 32]);
+        let (validator_id, pubkey) = identity(&key);
+        let parent = "bb".repeat(32);
+        let value = "cc".repeat(32);
+        let message = consensus::pbft::pbft_signature_message("prepare", &value);
+        let signature = hex::encode(key.sign(message.as_bytes()).to_bytes());
+        let journal =
+            PbftSigningJournal::open(dir.path(), &"aa".repeat(32), &validator_id, &pubkey).unwrap();
+        journal
+            .record_decision(
+                PbftVotePhase::Prepare,
+                7,
+                &parent,
+                0,
+                &value,
+                &message,
+                &signature,
+                None,
+            )
+            .unwrap();
+
+        let authority = common::ValidatorSet::new(vec![common::Validator {
+            id: validator_id.clone(),
+            pubkey: pubkey.clone(),
+            stake: 100,
+            reputation: 100,
+            status: "active".into(),
+            ..Default::default()
+        }])
+        .into();
+        let mut vote = ViewChangeVote {
+            height: 7,
+            prev_hash: parent.clone(),
+            new_view: 1,
+            validator_id: validator_id.clone(),
+            prepared: None,
+            signature: String::new(),
+        };
+        vote.signature = hex::encode(key.sign(vote.signing_message().as_bytes()).to_bytes());
+        journal
+            .record_local_view_change(&vote, &authority, consensus::pbft::PbftRules::default())
+            .unwrap();
+
+        // Replaying the stored vote unchanged is what the rebroadcast loop does,
+        // and it must not be judged against the view we have since left.
+        journal
+            .record_decision(
+                PbftVotePhase::Prepare,
+                7,
+                &parent,
+                0,
+                &value,
+                &message,
+                &signature,
+                None,
+            )
+            .expect("replaying an already recorded vote must stay idempotent");
+
+        // A brand new decision in the abandoned view is still refused.
+        let other = "dd".repeat(32);
+        let other_message = consensus::pbft::pbft_signature_message("prepare", &other);
+        assert!(journal
+            .record_decision(
+                PbftVotePhase::Prepare,
+                7,
+                &parent,
+                0,
+                &other,
+                &other_message,
+                &hex::encode(key.sign(other_message.as_bytes()).to_bytes()),
+                None,
+            )
+            .is_err());
+
+        // The current view still accepts a fresh decision.
+        assert!(journal
+            .record_decision(
+                PbftVotePhase::Prepare,
+                7,
+                &parent,
+                1,
+                &other,
+                &other_message,
+                &hex::encode(key.sign(other_message.as_bytes()).to_bytes()),
                 None,
             )
             .is_ok());
