@@ -1456,6 +1456,31 @@ pub(crate) fn allow_isolated_empty_p2p_seeds(is_testnet: bool) -> bool {
     is_testnet && env_flag_true("CREG_ALLOW_EMPTY_P2P_SEEDS") && !creg_public_validator()
 }
 
+/// Gossip delivers votes; it cannot rebuild a block we never received.
+///
+/// Block backfill (`sync.rs`) is the only recovery path for a node that fell
+/// behind, and it is driven by `CREG_PEERS`. A validator without HTTP peers
+/// wedges at its own tip the first time it misses a commit — and keeps
+/// reporting `lag_blocks: 0`, because with no peers to compare against it
+/// cannot see the gap. Fail fast instead, with the same escape hatch as the
+/// P2P seed guard in `main.rs`.
+// The binary target compiles this module separately from the library, so the
+// library copy of this function has no caller.
+#[allow(dead_code)]
+pub(crate) fn validate_sync_peers_for_validator(config: &NodeConfig) -> anyhow::Result<()> {
+    if config.is_validator
+        && config.peers.is_empty()
+        && !allow_isolated_empty_p2p_seeds(config.is_testnet)
+    {
+        anyhow::bail!(
+            "CREG_IS_VALIDATOR=true requires at least one HTTP sync peer (CREG_PEERS), \
+             or the node cannot backfill blocks it missed. Isolated lab nodes may set \
+             CREG_TESTNET=true and CREG_ALLOW_EMPTY_P2P_SEEDS=true."
+        );
+    }
+    Ok(())
+}
+
 fn nonempty_env(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(value) if !value.trim().is_empty() => Some(value),
@@ -2554,6 +2579,39 @@ mod tests {
             errors.iter().any(|e| e.contains("CREG_VALIDATOR_KEY")),
             "expected Vault exclusivity error, got {errors:?}"
         );
+    }
+
+    #[test]
+    fn a_validator_without_http_sync_peers_is_refused() {
+        let _guard = env_guard();
+        let mut config = base_config();
+        config.is_validator = true;
+        config.is_testnet = false;
+        config.peers = Vec::new();
+        let error = validate_sync_peers_for_validator(&config)
+            .expect_err("a validator that cannot backfill must not start")
+            .to_string();
+        assert!(error.contains("CREG_PEERS"), "got: {error}");
+    }
+
+    #[test]
+    fn a_validator_with_an_http_sync_peer_is_allowed() {
+        let _guard = env_guard();
+        let mut config = base_config();
+        config.is_validator = true;
+        config.is_testnet = false;
+        config.peers = vec!["http://10.0.0.2:8080".into()];
+        validate_sync_peers_for_validator(&config).expect("one peer is enough to backfill");
+    }
+
+    #[test]
+    fn an_observer_needs_no_http_sync_peers() {
+        let _guard = env_guard();
+        let mut config = base_config();
+        config.is_validator = false;
+        config.is_testnet = false;
+        config.peers = Vec::new();
+        validate_sync_peers_for_validator(&config).expect("observers are not voting");
     }
 }
 
