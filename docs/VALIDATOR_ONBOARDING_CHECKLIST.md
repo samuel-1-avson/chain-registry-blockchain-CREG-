@@ -60,15 +60,15 @@ Votes from nodes that do not meet the sandbox and scanner-profile requirements a
 - [ ] Sepolia ETH for gas and tCREG for stake (faucet: `creg testnet drip --address 0x...` or web faucet).
 - [ ] Read [PUBLIC_TESTNET_QUICKSTART.md](./PUBLIC_TESTNET_QUICKSTART.md).
 
-Active contract addresses on Ethereum Sepolia for the R7 network (from the signed
-`testnet/phase-c/r7/chain-spec.json`; always confirm against the spec you boot with):
+Active contract addresses on Ethereum Sepolia for the R9 network (from the signed
+`r9/chain-spec.json`; always confirm against the spec you boot with):
 
 | Contract | Active Address |
 | --- | --- |
-| Staking | `0x61c00EBe7C46f0bcE63942F7E15Bcc434DFC9B7C` |
-| CREG Token (tCREG) | `0xbC2a72107C6765364D0A822a88A6e6C61f30EAa6` |
-| Governance (2-of-3) | `0x0AB4Db22A9902B8Ef678aBd408889af22277d24E` |
-| Registry | `0x23c7FB8e6fd932C1078Ff76244470557E5e6bd99` |
+| Staking | `0x5F165997262589B80025A1D210Afcd9CFb404dAE` |
+| CREG Token (tCREG) | `0x28d9D64dC8D360Fb9f33D93E7986C5676A8750eb` |
+| Governance (2-of-3) | `0x2D7cd8Ff9c8641aae6abaab3fd716c86156c0bcf` |
+| Registry | `0x12df892e332dcf6F472B21C1C04c717274a2B19e` |
 
 Addresses from the retired `creg-testnet-1` network (`0x3060…7331`, `0x167A…99E2`,
 `0x0fC1…5D4E`, `0xD0F4…AF3B`) no longer apply.
@@ -138,10 +138,10 @@ An operator can collect Sepolia approvals from the wallets that already hold act
 | `CREG_IS_VALIDATOR` | `true` |
 | `CREG_VALIDATOR_KEY` | Ed25519 private key (hex) |
 | `CREG_NODE_ID` | Your registered node ID |
-| `CREG_CHAIN_ID` | `creg-phase-c-testnet-2026-09-26-r7` (adopted from the signed spec) |
+| `CREG_CHAIN_ID` | `creg-r9-testnet-2026-12-07` (adopted from the signed spec) |
 | `CREG_TESTNET` | `true` |
 | `CREG_DEV_SANDBOX` | **unset or `false`** — never `true` on a public validator |
-| `CREG_CHAIN_SPEC_URL` | Signed spec, e.g. `https://spec.testnet.cregnet.dev/phase-c/r7/chain-spec.json` |
+| `CREG_CHAIN_SPEC_URL` | Signed spec, e.g. `https://spec.testnet.cregnet.dev/r9/chain-spec.json` |
 | `CREG_SPEC_SIGNING_PUBKEY` | **Build-time pin only** (`build.rs` / `option_env`). Runtime env is ignored. Confirm the binary was built with `3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01` |
 | `CREG_P2P_SEEDS` | At least one dialable multiaddr (`CREG_VALIDATOR_P2P_SEEDS` is the fallback name) |
 | `CREG_STAKING_ADDR` | Signed-spec staking contract (validators refuse to boot without a parseable address) |

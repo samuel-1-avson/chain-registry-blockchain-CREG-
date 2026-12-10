@@ -21,14 +21,14 @@ One-page guide for **publishers**, **developers**, and **validators** joining th
 | **Two key types** | **Ed25519** (`creg keygen`) signs packages; **secp256k1 EOA** stakes tCREG on L1. |
 | **Validator UTC clock** | Validator/block-producer hosts must run monitored NTP/chrony. Live PBFT proposals outside the 60-second clock-skew window fail closed. |
 
-**Contract addresses (Sepolia, R7 network — from the signed `testnet/phase-c/r7/chain-spec.json`):**
+**Contract addresses (Sepolia, R9 network — from the signed `r9/chain-spec.json`):**
 
 | Contract | Address |
 |----------|---------|
-| Staking | `0x61c00EBe7C46f0bcE63942F7E15Bcc434DFC9B7C` |
-| CREG Token (tCREG) | `0xbC2a72107C6765364D0A822a88A6e6C61f30EAa6` |
-| Governance (2-of-3) | `0x0AB4Db22A9902B8Ef678aBd408889af22277d24E` |
-| Registry | `0x23c7FB8e6fd932C1078Ff76244470557E5e6bd99` |
+| Staking | `0x5F165997262589B80025A1D210Afcd9CFb404dAE` |
+| CREG Token (tCREG) | `0x28d9D64dC8D360Fb9f33D93E7986C5676A8750eb` |
+| Governance (2-of-3) | `0x2D7cd8Ff9c8641aae6abaab3fd716c86156c0bcf` |
+| Registry | `0x12df892e332dcf6F472B21C1C04c717274a2B19e` |
 
 The addresses of the retired `creg-testnet-1` network (`0x3060…7331`, `0x167A…99E2`, `0x0fC1…5D4E`, `0xD0F4…AF3B`) no longer apply.
 
@@ -117,7 +117,7 @@ creg install npm:lodash@4.17.21
 creg verify npm:lodash@4.17.21 --node-url "$CREG_NODE_URL"
 ```
 
-Release binaries verify against the signed R7 chain spec by default (override with `CREG_CHAIN_SPEC_URL` / `CREG_CHAIN_SPEC_PATH` for other networks). The chain only produces blocks on activity, so on an idle network the proven tip can be older than the default 1-hour freshness bound and verification refuses with a "chain tip is stale" error: pass `--max-tip-age-secs <SECS>` (or set `CREG_MAX_TIP_AGE_SECS`) to explicitly accept an older tip.
+Release binaries verify against the signed R9 chain spec by default (override with `CREG_CHAIN_SPEC_URL` / `CREG_CHAIN_SPEC_PATH` for other networks). The chain only produces blocks on activity, so on an idle network the proven tip can be older than the default 1-hour freshness bound and verification refuses with a "chain tip is stale" error: pass `--max-tip-age-secs <SECS>` (or set `CREG_MAX_TIP_AGE_SECS`) to explicitly accept an older tip.
 
 ### Optional: package-manager shims
 

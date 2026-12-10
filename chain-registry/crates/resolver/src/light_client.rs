@@ -30,11 +30,14 @@ pub const DEFAULT_MAX_TIP_FUTURE_SKEW_SECS: i64 = 300;
 /// Environment toggle matching the Stage 5 `--require-v4-quorum` option.
 pub const REQUIRE_V4_QUORUM_ENV: &str = "CREG_REQUIRE_V4_QUORUM";
 
-/// Default location of the public R7 testnet chain spec, used when
+/// Default location of the public R9 testnet chain spec, used when
 /// neither `CREG_CHAIN_SPEC_URL` nor `CREG_CHAIN_SPEC_PATH` is set.
 /// Trust comes from the binary-pinned signing key, not this URL.
-pub const DEFAULT_CHAIN_SPEC_URL: &str =
-    "https://spec.testnet.cregnet.dev/phase-c/r7/chain-spec.json";
+///
+/// A stale default is not a cosmetic problem: it makes the CLI verify one
+/// network's blocks against another network's validator set, which surfaces as
+/// an opaque "validator set hash mismatch" rather than a configuration error.
+pub const DEFAULT_CHAIN_SPEC_URL: &str = "https://spec.testnet.cregnet.dev/r9/chain-spec.json";
 
 /// Runtime verification knobs for proof-carrying resolution (ADR-019 §4.1,
 /// decision #7).
@@ -354,10 +357,26 @@ pub fn verify_pbft_consensus_with_params(
 ) -> Result<usize> {
     let computed_hash = compute_validator_set_hash(active_validators);
     if computed_hash != block_header.validator_set_hash {
+        // Distinguish "the canonical hashing drifted" from "this validator set
+        // describes a different network". A stale or mismatched chain-spec is
+        // the common cause, and a bare digest delta sends operators hunting for
+        // a consensus bug that does not exist.
+        let proposer_known = active_validators
+            .iter()
+            .any(|v| v.id == block_header.proposer_id);
+        let hint = if proposer_known {
+            ""
+        } else {
+            " - the block's proposer is absent from this validator set, so the \
+             configured chain-spec almost certainly belongs to a different \
+             network; set CREG_CHAIN_SPEC_URL (or CREG_CHAIN_SPEC_PATH) to the \
+             signed spec of the network this node serves"
+        };
         bail!(
-            "Validator set hash mismatch: header has {}, computed {}",
+            "Validator set hash mismatch: header has {}, computed {}{}",
             block_header.validator_set_hash,
-            computed_hash
+            computed_hash,
+            hint
         );
     }
 
@@ -1750,6 +1769,109 @@ mod tests {
     fn header_chain_verifies() {
         let genesis = Checkpoint::genesis();
         verify_header_chain(&[], &genesis).unwrap();
+    }
+
+    fn validator(id: &str) -> Validator {
+        Validator {
+            id: id.into(),
+            alias: id.into(),
+            pubkey: format!("{id:0>64}"),
+            eth_address: format!("0x{}", "0".repeat(40)),
+            stake: 100,
+            status: "active".into(),
+            ..Default::default()
+        }
+    }
+
+    fn consensus_params() -> ConsensusParams {
+        ConsensusParams {
+            consensus_encoding: Some("creg-sorted-json-v1".into()),
+            block_time_seconds: 5,
+            vote_timeout_ms: 120_000,
+            quorum_percentage: 67,
+            min_validator_stake_wei: "100".into(),
+            min_publisher_stake_wei: "10".into(),
+            unbonding_period_seconds: 86_400,
+            slash_penalty_low_bp: 200,
+            slash_penalty_medium_bp: 1_000,
+            slash_penalty_critical_bp: 3_000,
+            max_validators: 50,
+            namespace_authority_activation_height: None,
+            namespace_authority_policies: vec![],
+            hybrid_signature_activation_height: None,
+            vote_v4_quorum: None,
+        }
+    }
+
+    fn header_with(proposer: &str, validator_set_hash: &str) -> BlockHeader {
+        BlockHeader {
+            height: 2,
+            prev_hash: "1".repeat(64),
+            merkle_root: "2".repeat(64),
+            proposer_id: proposer.into(),
+            timestamp: Utc::now(),
+            validator_set_hash: validator_set_hash.into(),
+            vrf_output: None,
+            vrf_proof: None,
+            view_number: 0,
+            view_change_certificate: vec![],
+            status_root: None,
+        }
+    }
+
+    /// The failure operators actually hit: R9 blocks verified against R7's
+    /// spec. The bare hash delta reads like a consensus bug, so the error has
+    /// to name the likely cause.
+    #[test]
+    fn validator_set_hash_mismatch_names_a_wrong_network_spec() {
+        let validators = vec![
+            validator("validator-1"),
+            validator("validator-2"),
+            validator("validator-3"),
+            validator("validator-4"),
+        ];
+        let block_hash = "3".repeat(64);
+
+        let err = verify_pbft_consensus_with_params(
+            &block_hash,
+            &header_with("r9-val-4", "bd3eb190"),
+            &validators,
+            &[],
+            &consensus_params(),
+        )
+        .expect_err("mismatched validator set must fail");
+
+        let message = err.to_string();
+        assert!(message.contains("Validator set hash mismatch"), "{message}");
+        assert!(
+            message.contains("different network"),
+            "error should name the wrong-network cause: {message}"
+        );
+        assert!(message.contains("CREG_CHAIN_SPEC_URL"), "{message}");
+    }
+
+    /// Same hash mismatch, proposer present in the set: say nothing about the
+    /// network, because the set genuinely is this chain's.
+    #[test]
+    fn validator_set_hash_mismatch_stays_quiet_for_a_known_proposer() {
+        let validators = vec![validator("validator-1"), validator("validator-2")];
+        let block_hash = "3".repeat(64);
+
+        let err = verify_pbft_consensus_with_params(
+            &block_hash,
+            &header_with("validator-1", "bd3eb190"),
+            &validators,
+            &[],
+            &consensus_params(),
+        )
+        .expect_err("mismatched validator set must still fail");
+
+        let message = err.to_string();
+        assert!(message.contains("Validator set hash mismatch"), "{message}");
+        assert!(
+            !message.contains("different network"),
+            "no wrong-network hint when the proposer is a member: {message}"
+        );
     }
 
     #[test]
