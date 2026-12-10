@@ -85,7 +85,11 @@ fn read_seed_file(path: &str, what: &str) -> Result<[u8; 32]> {
     let raw = fs::read_to_string(path).with_context(|| format!("read {what} file"))?;
     let trimmed = raw.trim();
     let hex_seed = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-    if hex_seed.len() != 64 || !hex_seed.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+    if hex_seed.len() != 64
+        || !hex_seed
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
         bail!(
             "the {what} file must hold exactly 64 lowercase hex characters (no prefix); it holds {} characters",
             hex_seed.len()
@@ -117,25 +121,33 @@ fn keygen(args: &Args) -> Result<()> {
     write_seed_file(Path::new(&args.ed_out), &ed_hex)?;
     write_seed_file(Path::new(&args.pq_out), &pq_hex)?;
     let public = key.public_key();
-    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
-        "scheme": SCHEME.id(),
-        "key_id": public.key_id(),
-        "ed25519_pubkey": hex::encode(public.ed25519_bytes()),
-        "pq_pubkey": hex::encode(public.mldsa44_bytes().context("mldsa44 half")?),
-        "ed25519_seed_file": args.ed_out,
-        "mldsa44_seed_file": args.pq_out,
-    }))?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "scheme": SCHEME.id(),
+            "key_id": public.key_id(),
+            "ed25519_pubkey": hex::encode(public.ed25519_bytes()),
+            "pq_pubkey": hex::encode(public.mldsa44_bytes().context("mldsa44 half")?),
+            "ed25519_seed_file": args.ed_out,
+            "mldsa44_seed_file": args.pq_out,
+        }))?
+    );
     Ok(())
 }
 
 fn bind(args: &Args) -> Result<()> {
-    if args.ed.is_empty() || args.pq.is_empty() || args.node_id.is_empty() || args.chain_id.is_empty() {
+    if args.ed.is_empty()
+        || args.pq.is_empty()
+        || args.node_id.is_empty()
+        || args.chain_id.is_empty()
+    {
         bail!("bind needs --ed, --pq, --node-id and --chain-id");
     }
     let ed_seed = read_seed_file(&args.ed, "Ed25519 seed")?;
     let pq_seed = read_seed_file(&args.pq, "ML-DSA-44 seed")?;
     let key = SigningKey::hybrid_from_seeds(&ed_seed, &pq_seed);
-    let binding = common::PqKeyBindingV1::sign_with(args.node_id.as_str(), args.chain_id.as_str(), &key)?;
+    let binding =
+        common::PqKeyBindingV1::sign_with(args.node_id.as_str(), args.chain_id.as_str(), &key)?;
     // Refuse to print a binding that does not verify with the node's own verifier.
     let compact = binding.compact_signature();
     let ed_hex = hex::encode(key.public_key().ed25519_bytes());
@@ -148,15 +160,18 @@ fn bind(args: &Args) -> Result<()> {
     )
     .context("the binding this tool just produced does not verify")?;
     let public = key.public_key();
-    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
-        "validator_id": binding.validator_id,
-        "chain_id": args.chain_id,
-        "ed25519_pubkey": hex::encode(public.ed25519_bytes()),
-        "pq_pubkey": binding.pq_pubkey,
-        "pq_binding_signature": binding.compact_signature(),
-        "binding_self_check": "ok",
-        "key_id": public.key_id(),
-    }))?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "validator_id": binding.validator_id,
+            "chain_id": args.chain_id,
+            "ed25519_pubkey": hex::encode(public.ed25519_bytes()),
+            "pq_pubkey": binding.pq_pubkey,
+            "pq_binding_signature": binding.compact_signature(),
+            "binding_self_check": "ok",
+            "key_id": public.key_id(),
+        }))?
+    );
     Ok(())
 }
 

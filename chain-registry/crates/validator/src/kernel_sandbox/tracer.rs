@@ -448,11 +448,7 @@ fn parent_program(
     let mut current = pid;
     for _ in 0..256 {
         if let Some(history) = exec_by_pid.get(&current) {
-            if let Some((_, executable)) = history
-                .iter()
-                .rev()
-                .find(|(index, _)| *index < before)
-            {
+            if let Some((_, executable)) = history.iter().rev().find(|(index, _)| *index < before) {
                 return Some(executable.clone());
             }
         }
@@ -724,9 +720,7 @@ mod tests {
                 "{child} 12:00:00.00010{index} execve(\"{dir}/lsb_release\", [\"lsb_release\", \"-a\"], 0x7ffc) = -1 ENOENT (No such file or directory)\n"
             ));
         }
-        trace.push_str(&format!(
-            "{child} 12:00:00.000200 exit_group(255) = ?\n"
-        ));
+        trace.push_str(&format!("{child} 12:00:00.000200 exit_group(255) = ?\n"));
         trace
     }
 
