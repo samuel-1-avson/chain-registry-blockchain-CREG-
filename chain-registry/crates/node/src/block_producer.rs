@@ -6,7 +6,7 @@ use crate::{chain_store::FinalizedWorkFailureOutcome, finalized_tx, NodeState};
 use anyhow::Context;
 use chrono::Utc;
 use common::{merkle_root, transaction_hash, Block, BlockHeader, PackageStatus, Transaction};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::{interval, Duration};
@@ -684,16 +684,24 @@ async fn drive_pbft_view_changes(state: Arc<RwLock<NodeState>>, p2p_handle: crat
     }
 }
 
-/// Re-publish our own PBFT votes for stuck rounds. Gossipsub delivery is
-/// best-effort: votes sent while the mesh converges can be silently lost,
-/// stranding the round below quorum forever. Only rounds whose phase age
-/// already exceeds the phase timeout are retried, so healthy operation sends
-/// no extra traffic; each retry carries just our highest-phase vote.
+/// Re-publish our own PBFT votes for rounds that have not finalised. Gossipsub
+/// delivery is best-effort: a vote published while the mesh converges is
+/// silently lost, and nothing else ever re-sends it, so the round can sit at
+/// quorum-1 forever. Retries start once a round outlives a block interval
+/// (healthy rounds finalise well before that, so steady state adds no traffic),
+/// re-send the stored signature for both phases, and stop after a fixed number
+/// of attempts so the view-change path owns a wedged round instead of an
+/// endless gossip loop.
 async fn drive_pbft_vote_rebroadcast(
     state: Arc<RwLock<NodeState>>,
     p2p_handle: crate::p2p::P2PHandle,
 ) {
-    let mut ticker = interval(Duration::from_secs(10));
+    const REBROADCAST_INTERVAL: Duration = Duration::from_secs(5);
+    const REBROADCAST_MIN_PHASE_AGE_SECS: f64 = 5.0;
+    const REBROADCAST_MAX_ATTEMPTS: u8 = 6;
+
+    let mut ticker = interval(REBROADCAST_INTERVAL);
+    let mut attempts: HashMap<(String, u32, &'static str), u8> = HashMap::new();
     loop {
         ticker.tick().await;
         let (votes, node_id) = {
@@ -701,75 +709,86 @@ async fn drive_pbft_vote_rebroadcast(
             let votes = s.pbft_engine.own_votes_for_rebroadcast(&s.config.node_id);
             (votes, s.config.node_id.clone())
         };
+        let mut live_rounds: HashSet<String> = HashSet::new();
         for vote in votes {
-            if vote.phase_age_seconds <= vote.phase_timeout_seconds {
+            live_rounds.insert(vote.block_hash.clone());
+            if vote.phase_age_seconds < REBROADCAST_MIN_PHASE_AGE_SECS {
                 continue;
             }
-            let (phase, signed) = if let Some(commit) = vote.commit_sig.as_ref() {
-                (crate::pbft_safety::PbftVotePhase::Commit, commit)
-            } else if let Some(prepare) = vote.prepare_sig.as_ref() {
-                (crate::pbft_safety::PbftVotePhase::Prepare, prepare)
-            } else {
-                continue;
-            };
-            let signature = &signed.signature;
-            let pq_signature = signed.pq_signature.clone();
-            let phase_name = match phase {
-                crate::pbft_safety::PbftVotePhase::Prepare => "prepare",
-                crate::pbft_safety::PbftVotePhase::Commit => "commit",
-                crate::pbft_safety::PbftVotePhase::ViewChange => continue,
-            };
-            let signing_message =
-                consensus::pbft::pbft_signature_message(phase_name, &vote.block_hash);
-            let durable = {
-                let s = state.read().await;
-                s.chain.pbft_safety_journal().and_then(|journal| {
-                    journal.record_decision(
-                        phase,
-                        vote.block_height,
-                        &vote.prev_hash,
-                        vote.view_number,
-                        &vote.block_hash,
-                        &signing_message,
-                        signature,
-                        pq_signature.as_deref(),
-                    )
-                })
-            };
-            if let Err(error) = durable {
-                tracing::error!(block_hash = %vote.block_hash, error = %error, "PBFT vote rebroadcast suppressed because durable lock failed");
-                continue;
-            }
-            let gossip = if phase == crate::pbft_safety::PbftVotePhase::Commit {
-                common::GossipMessage::PbftCommit {
-                    block_hash: vote.block_hash.clone(),
-                    validator_id: node_id.clone(),
-                    signature: signature.clone(),
-                    pq_signature,
+            for (phase, phase_name) in [
+                (crate::pbft_safety::PbftVotePhase::Prepare, "prepare"),
+                (crate::pbft_safety::PbftVotePhase::Commit, "commit"),
+            ] {
+                let signed = match phase {
+                    crate::pbft_safety::PbftVotePhase::Prepare => vote.prepare_sig.as_ref(),
+                    _ => vote.commit_sig.as_ref(),
+                };
+                let Some(signed) = signed else { continue };
+                let signature = signed.signature.clone();
+                let pq_signature = signed.pq_signature.clone();
+                let sent = attempts
+                    .entry((vote.block_hash.clone(), vote.view_number, phase_name))
+                    .or_insert(0);
+                if *sent >= REBROADCAST_MAX_ATTEMPTS {
+                    continue;
                 }
-            } else {
-                common::GossipMessage::PbftPrepare {
-                    block_hash: vote.block_hash.clone(),
-                    validator_id: node_id.clone(),
-                    signature: signature.clone(),
-                    pq_signature,
-                }
-            };
-            if let Ok(data) = serde_json::to_vec(&gossip) {
-                tracing::info!(
-                    "[PBFT] Rebroadcasting own vote for stuck round {} at height {}",
-                    &vote.block_hash[..vote.block_hash.len().min(12)],
-                    vote.block_height
-                );
-                let _ = p2p_handle
-                    .sender
-                    .send(crate::p2p::P2PCommand::Broadcast {
-                        topic: "creg/v1/blocks".into(),
-                        data,
+                // Count the attempt before it can fail: a decision the journal
+                // keeps refusing must not turn into an unbounded log loop.
+                *sent += 1;
+                let signing_message =
+                    consensus::pbft::pbft_signature_message(phase_name, &vote.block_hash);
+                let durable = {
+                    let s = state.read().await;
+                    s.chain.pbft_safety_journal().and_then(|journal| {
+                        journal.record_decision(
+                            phase,
+                            vote.block_height,
+                            &vote.prev_hash,
+                            vote.view_number,
+                            &vote.block_hash,
+                            &signing_message,
+                            &signature,
+                            pq_signature.as_deref(),
+                        )
                     })
-                    .await;
+                };
+                if let Err(error) = durable {
+                    tracing::warn!(block_hash = %vote.block_hash, error = %error, "PBFT vote rebroadcast skipped: durable lock refused the decision");
+                    continue;
+                }
+                let gossip = if phase == crate::pbft_safety::PbftVotePhase::Commit {
+                    common::GossipMessage::PbftCommit {
+                        block_hash: vote.block_hash.clone(),
+                        validator_id: node_id.clone(),
+                        signature,
+                        pq_signature,
+                    }
+                } else {
+                    common::GossipMessage::PbftPrepare {
+                        block_hash: vote.block_hash.clone(),
+                        validator_id: node_id.clone(),
+                        signature,
+                        pq_signature,
+                    }
+                };
+                if let Ok(data) = serde_json::to_vec(&gossip) {
+                    tracing::info!(
+                        "[PBFT] Rebroadcasting own {} vote for live round {} at height {}",
+                        phase_name,
+                        &vote.block_hash[..vote.block_hash.len().min(12)],
+                        vote.block_height
+                    );
+                    let _ = p2p_handle
+                        .sender
+                        .send(crate::p2p::P2PCommand::Broadcast {
+                            topic: "creg/v1/blocks".into(),
+                            data,
+                        })
+                        .await;
+                }
             }
         }
+        attempts.retain(|(block_hash, _, _), _| live_rounds.contains(block_hash));
     }
 }
 
