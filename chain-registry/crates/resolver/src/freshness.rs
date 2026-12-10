@@ -133,6 +133,48 @@ pub struct FreshnessStore {
     inner: StoreInner,
 }
 
+/// Chain this process verified against, recorded once by spec verification.
+///
+/// A CLI invocation talks to exactly one network, so process scope is enough
+/// and avoids threading a chain id through every install-gate signature.
+static ACTIVE_CHAIN_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Record the chain identity established by chain-spec verification.
+///
+/// Anti-rollback state must never cross networks: R7's persisted height 28
+/// would otherwise reject R9 at height 2 as a "freeze/rollback".
+pub fn note_active_chain(chain_id: &str) {
+    let trimmed = chain_id.trim();
+    if !trimmed.is_empty() {
+        let _ = ACTIVE_CHAIN_ID.set(trimmed.to_string());
+    }
+}
+
+fn active_chain_id() -> Option<String> {
+    ACTIVE_CHAIN_ID.get().cloned()
+}
+
+/// Journal file name for a chain. Unscoped (legacy) state is kept under the old
+/// name so an upgrade never reads another network's heights.
+fn journal_file_name(chain_id: Option<&str>) -> String {
+    match chain_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => {
+            let safe: String = id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            format!("freshness-state.{safe}.json")
+        }
+        None => "freshness-state.json".to_string(),
+    }
+}
+
 impl FreshnessStore {
     pub fn memory() -> Self {
         Self {
@@ -153,6 +195,7 @@ impl FreshnessStore {
         if let Ok(path) = std::env::var(FRESHNESS_PATH_ENV) {
             let trimmed = path.trim();
             if !trimmed.is_empty() {
+                // An explicit path is the operator's choice, unscoped by design.
                 return Ok(Self::open_path(PathBuf::from(trimmed)));
             }
         }
@@ -161,7 +204,9 @@ impl FreshnessStore {
             .join("chain-registry");
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create freshness dir {}", dir.display()))?;
-        Ok(Self::open_path(dir.join("freshness-state.json")))
+        Ok(Self::open_path(
+            dir.join(journal_file_name(active_chain_id().as_deref())),
+        ))
     }
 
     pub fn get_package(&self, canonical: &str) -> Result<Option<PackageFreshnessRecord>> {
@@ -422,7 +467,43 @@ fn save_file(path: &Path, state: &FreshnessState) -> Result<()> {
 }
 
 pub fn clear_default_store() -> Result<()> {
-    FreshnessStore::open_default()?.clear()
+    if let Ok(path) = std::env::var(FRESHNESS_PATH_ENV) {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return FreshnessStore::open_path(PathBuf::from(trimmed)).clear();
+        }
+    }
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("chain-registry");
+    sweep_journal_dir(&dir)?;
+    Ok(())
+}
+
+/// Remove every per-chain journal in `dir`.
+///
+/// Journals are per network, so clearing only the unscoped file would leave
+/// another network's stale heights behind to block a later switch - the exact
+/// failure the scoping fixes. Returns how many journals were removed.
+fn sweep_journal_dir(dir: &std::path::Path) -> Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(err).with_context(|| format!("read freshness dir {}", dir.display()))
+        }
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("freshness-state") && name.ends_with(".json") {
+            std::fs::remove_file(entry.path())
+                .with_context(|| format!("remove journal {}", entry.path().display()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -1973,5 +2054,79 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod chain_scoped_journal {
+    use super::journal_file_name;
+
+    #[test]
+    fn networks_do_not_share_a_journal() {
+        assert_ne!(
+            journal_file_name(Some("creg-r9-testnet-2026-12-07")),
+            journal_file_name(Some("creg-phase-c-testnet-2026-09-26-r7")),
+        );
+    }
+
+    #[test]
+    fn legacy_unscoped_state_is_never_reused_for_a_known_chain() {
+        // The unscoped file is exactly what carried R7's height 28 into R9.
+        assert_eq!(journal_file_name(None), "freshness-state.json");
+        assert_ne!(
+            journal_file_name(Some("creg-r9-testnet-2026-12-07")),
+            "freshness-state.json"
+        );
+        assert_eq!(journal_file_name(Some("  ")), "freshness-state.json");
+    }
+
+    #[test]
+    fn chain_ids_cannot_escape_the_cache_directory() {
+        for hostile in ["../../etc/passwd", "a/b", "a b", "x?y=1"] {
+            let name = journal_file_name(Some(hostile));
+            assert!(!name.contains('/'), "{name}");
+            assert!(name.starts_with("freshness-state."), "{name}");
+            assert!(name.ends_with(".json"), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod journal_sweep {
+    use super::sweep_journal_dir;
+
+    #[test]
+    fn clearing_removes_every_networks_journal_and_leaves_other_files() {
+        let dir = std::env::temp_dir().join(format!("creg-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("freshness-state.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("freshness-state.creg-r9-testnet-2026-12-07.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("freshness-state.creg-phase-c-testnet-2026-09-26-r7.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(dir.join("spec-cache.json"), "{}").unwrap();
+
+        let removed = sweep_journal_dir(&dir).expect("sweep");
+        assert_eq!(removed, 3, "all three journals should be removed");
+        assert!(!dir.join("freshness-state.json").exists());
+        assert!(
+            dir.join("spec-cache.json").exists(),
+            "unrelated files must survive"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sweeping_a_missing_directory_is_not_an_error() {
+        let dir = std::env::temp_dir().join("creg-sweep-does-not-exist-xyz");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sweep_journal_dir(&dir).expect("sweep"), 0);
     }
 }
