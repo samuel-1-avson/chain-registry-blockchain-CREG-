@@ -335,7 +335,16 @@ async fn creg_block_number(state: &SharedState) -> Result<String, RpcError> {
 /// large `tip_age_secs` alone means "idle"; with `pending_pool_size > 0` it
 /// suggests a stall.
 async fn creg_health(state: &SharedState) -> Result<Value, RpcError> {
-    let (chain, chain_id, validator_set_sync, lag_blocks, max_peer_tip, peer_count, pending) = {
+    let (
+        chain,
+        chain_id,
+        validator_set_sync,
+        lag_blocks,
+        max_peer_tip,
+        peer_count,
+        pending,
+        peers_configured,
+    ) = {
         let s = state.read().await;
         (
             s.chain.clone(),
@@ -345,6 +354,7 @@ async fn creg_health(state: &SharedState) -> Result<Value, RpcError> {
             s.sync_max_peer_tip,
             s.p2p_status.peers.len(),
             s.pending_pool.len(),
+            !s.config.peers.is_empty(),
         )
     };
     let height = chain.tip_height().map_err(internal_error)?;
@@ -368,7 +378,11 @@ async fn creg_health(state: &SharedState) -> Result<Value, RpcError> {
         "sync": {
             "lag_blocks": lag_blocks,
             "max_peer_tip": max_peer_tip,
-            "healthy": lag_blocks <= SYNC_HEALTHY_MAX_LAG,
+            "peers_configured": peers_configured,
+            // With no HTTP peers the node cannot learn that it has fallen
+            // behind, and `lag_blocks` stays 0 forever. Reporting healthy on
+            // that basis is how a wedged validator passed its health check.
+            "healthy": peers_configured && lag_blocks <= SYNC_HEALTHY_MAX_LAG,
         },
         "validator_set_sync": validator_set_sync,
     }))
@@ -871,7 +885,24 @@ mod tests {
         assert_eq!(health["pending_pool_size"], 0);
         assert_eq!(health["peer_count"], 0);
         assert_eq!(health["sync"]["lag_blocks"], 0);
-        assert_eq!(health["sync"]["healthy"], true);
+        assert_eq!(health["sync"]["peers_configured"], false);
+        assert_eq!(
+            health["sync"]["healthy"], false,
+            "a node with no HTTP sync peers cannot know it is caught up"
+        );
+
+        // A configured peer makes the same zero lag a real signal.
+        {
+            let mut s = state.write().await;
+            s.config.peers.push("http://127.0.0.1:8080".to_string());
+        }
+        let response = call(
+            &state,
+            json!({ "jsonrpc": "2.0", "method": "creg_health", "id": 2 }),
+        )
+        .await;
+        assert_eq!(response["result"]["sync"]["peers_configured"], true);
+        assert_eq!(response["result"]["sync"]["healthy"], true);
         Ok(())
     }
 

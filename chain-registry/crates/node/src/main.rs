@@ -1112,6 +1112,12 @@ async fn main() -> Result<()> {
              CREG_TESTNET=true and CREG_ALLOW_EMPTY_P2P_SEEDS=true."
         );
     }
+    // Gossip delivers votes; it cannot rebuild a block we never received.
+    // Backfill is the only recovery path for a node that fell behind, and it
+    // runs off CREG_PEERS. A validator without them wedges at its own tip the
+    // first time it misses a commit, while /v1/health keeps reporting
+    // lag_blocks 0.
+    config::validate_sync_peers_for_validator(&config)?;
 
     let p2p_identity_path = config.data_dir.join("p2p").join("identity.key");
     let (p2p_node, p2p_handle) =

@@ -624,7 +624,25 @@ pub async fn run(state: Arc<RwLock<NodeState>>) {
     }
 
     let mut ticker = interval(Duration::from_secs(SYNC_INTERVAL_SECS));
-    tracing::info!("Chain sync running (interval: {}s)", SYNC_INTERVAL_SECS);
+    let (peer_count, is_validator) = {
+        let s = state.read().await;
+        (s.config.peers.len(), s.config.is_validator)
+    };
+    if peer_count == 0 {
+        // Block backfill is the only recovery path once commit gossip for a
+        // block is lost (commits are round-scoped), so a validator without
+        // HTTP peers can never rejoin a fleet it fell behind.
+        tracing::warn!(
+            is_validator,
+            "Chain sync has no HTTP peers (CREG_PEERS is empty): this node cannot \
+             backfill blocks it missed. Set CREG_PEERS to the other validators' API URLs."
+        );
+    }
+    tracing::info!(
+        "Chain sync running (interval: {}s, peers: {})",
+        SYNC_INTERVAL_SECS,
+        peer_count
+    );
 
     loop {
         ticker.tick().await;
