@@ -1,0 +1,32 @@
+name: creg-public-explorer-r9
+services:
+  explorer:
+    # Built from explorer/Dockerfile at the R9 commit; VITE_* values are baked at
+    # build time, so this tag must change whenever the spec map or flags change.
+    image: ${CREG_EXPLORER_IMAGE:-ghcr.io/samuel-1-avson/creg-web-explorer:r9-2026-12-07}
+    container_name: creg-explorer-public-r9
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3029:80"
+    environment:
+      # The R9 node whose /v1/public API this explorer reads. Fails closed if
+      # unset: pointing the explorer at an R7 observer would render another
+      # chain's data under the R9 name.
+      CREG_NODE_UPSTREAM: ${CREG_R9_NODE_UPSTREAM:?set CREG_R9_NODE_UPSTREAM to the R9 node host:port}
+      # Real L1 RPC behind the /rpc allowlist; never api.../sepolia, which the
+      # edge routes back into this gateway.
+      CREG_SEPOLIA_RPC_UPSTREAM: ${CREG_EXPLORER_SEPOLIA_RPC_UPSTREAM:-https://ethereum-sepolia-rpc.publicnode.com/}
+      CREG_SEPOLIA_RPC_HOST: ${CREG_EXPLORER_SEPOLIA_RPC_HOST:-ethereum-sepolia-rpc.publicnode.com}
+    networks:
+      public-services:
+        aliases: [web-explorer-r9]
+    volumes:
+      # The signed spec tree, mounted at the path the SPA fetches its chain
+      # identity from. Without it the explorer cannot resolve contract addresses.
+      - ${CREG_R9_SPEC_DIR:?set CREG_R9_SPEC_DIR to the directory containing r9/}/r9:/usr/share/nginx/html/r9:ro
+networks:
+  public-services:
+    external: true
+    # The edge's Caddy network. It is named after the faucet service on this host;
+    # the R7-era "testnet_creg-unified-net" does not exist on the R9 edge.
+    name: ${CREG_EDGE_NETWORK:-creg-r9-faucet}

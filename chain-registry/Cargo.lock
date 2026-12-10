@@ -5848,7 +5848,7 @@ dependencies = [
  "tree-sitter-javascript",
  "tree-sitter-python",
  "tree-sitter-rust",
- "wasmparser 0.254.2",
+ "wasmparser 0.245.1",
  "xxhash-rust",
  "yara-x",
 ]

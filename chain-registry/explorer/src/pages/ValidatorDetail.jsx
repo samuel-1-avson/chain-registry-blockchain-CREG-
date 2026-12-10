@@ -52,6 +52,7 @@ export default function ValidatorDetail() {
 
   const p = profile.data || {}
   const reg = p.registration || null
+  const cm = p.certified_membership || null
   const proposals = (p.recent_proposals || []).map(b => ({ ...b, height: b.header?.height ?? b.height, timestamp: b.header?.timestamp ?? b.timestamp }))
   const allTxs = txs.data?.transactions || []
 
@@ -159,6 +160,13 @@ export default function ValidatorDetail() {
           <Row k="Alias"           v={reg?.alias || '—'} />
           {reg?.identity?.node_id && <Row k="Node ID"         v={<Hash value={reg.identity.node_id} full showCopy />} />}
           {reg?.identity?.ed25519_pubkey && <Row k="Ed25519 pubkey"  v={<Hash value={reg.identity.ed25519_pubkey} full showCopy />} />}
+          {cm?.pq_pubkey && (
+            <Row
+              k="PQ key (ML-DSA-44)"
+              v={<span title={cm.pq_pubkey}>{String(cm.pq_pubkey).slice(0, 16)}…{String(cm.pq_pubkey).slice(-8)}</span>}
+            />
+          )}
+          {cm?.pq_pubkey && <Row k="PQ scheme" v="hybrid-ed25519-mldsa44-v1" />}
           {reg?.status && <Row k="Registration"    v={reg.status} />}
         </section>
       )}

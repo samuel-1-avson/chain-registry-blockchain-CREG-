@@ -120,10 +120,11 @@ pub enum OutputFormat {
 }
 
 fn default_node_url() -> String {
-    // Public R7 testnet API by default so a fresh install works out of
-    // the box; override with --node-url, CREG_NODE_URL, or the config
-    // file (e.g. http://localhost:8080 for a local node) (F-10).
-    "https://api.testnet.cregnet.dev".to_string()
+    // R9's public API. The previous default (api.testnet.cregnet.dev) answers
+    // "R7 retired at height 28", so a fresh install's first command reported a
+    // network that no longer exists. Override with --node-url, CREG_NODE_URL,
+    // or the config file (e.g. http://localhost:8080 for a local node) (F-10).
+    "https://explorer.testnet.cregnet.dev".to_string()
 }
 
 fn default_timeout() -> u64 {
@@ -131,9 +132,11 @@ fn default_timeout() -> u64 {
 }
 
 fn default_ipfs_url() -> String {
-    // Matches the public node default above; local Kubo users set
-    // CREG_IPFS_URL=http://127.0.0.1:5001 (or ipfs.url in config).
-    "https://ipfs.testnet.cregnet.dev".to_string()
+    // No public R9 IPFS gateway exists yet: ipfs.testnet.cregnet.dev answers
+    // 503 "R7 retired", and the published spec still advertises it. Default to
+    // a local Kubo, which is what the R9 fleet runs; set CREG_IPFS_URL (or
+    // ipfs.url in the config) to publish through another endpoint.
+    "http://127.0.0.1:5001".to_string()
 }
 
 fn default_ipfs_timeout() -> u64 {
@@ -279,7 +282,7 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = Config::default();
-        assert_eq!(config.node.url, "https://api.testnet.cregnet.dev");
+        assert_eq!(config.node.url, "https://explorer.testnet.cregnet.dev");
         assert_eq!(config.node.timeout, 30);
         assert!(config.display.colors);
         assert!(config.display.progress);

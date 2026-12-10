@@ -17,8 +17,10 @@ use anyhow::{bail, Context, Result};
 /// R7 testnet staking contract (Sepolia). Kept honest by the golden
 /// test below, which compares these constants against the signed
 /// `chain-registry/testnet/phase-c/r7/chain-spec.json`.
+#[allow(dead_code)] // test-only pin: the CLI no longer defaults to these
 pub const R7_STAKING_ADDR: &str = "0x61c00EBe7C46f0bcE63942F7E15Bcc434DFC9B7C";
 /// R7 testnet CREG token contract (Sepolia).
+#[allow(dead_code)] // test-only pin: the CLI no longer defaults to these
 pub const R7_TOKEN_ADDR: &str = "0xbC2a72107C6765364D0A822a88A6e6C61f30EAa6";
 /// Default Sepolia RPC used when no flag/env overrides it.
 pub const DEFAULT_RPC_URL: &str = "https://explorer.testnet.cregnet.dev/rpc";
@@ -62,8 +64,13 @@ pub fn resolve_rpc_url(explicit: Option<&str>) -> String {
         .unwrap_or_else(|| DEFAULT_RPC_URL.to_string())
 }
 
-/// Resolve a contract address: explicit flag > env vars > R7 default.
-pub fn resolve_staking_addr(explicit: Option<&str>) -> String {
+/// Resolve the staking contract: explicit flag > env vars.
+///
+/// No built-in default on purpose. The old fallback pointed `stake-publisher` at
+/// the retired R7 staking contract, so an operator who missed one variable staked
+/// into the wrong network and saw only "publisher stake failed". Failing closed
+/// with the fix in the message is the honest behaviour.
+pub fn resolve_staking_addr(explicit: Option<&str>) -> Result<String> {
     resolve_addr(
         explicit,
         &[
@@ -72,13 +79,25 @@ pub fn resolve_staking_addr(explicit: Option<&str>) -> String {
             "TESTNET_STAKING_ADDR",
         ],
     )
-    .unwrap_or_else(|_| R7_STAKING_ADDR.to_string())
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "staking contract not configured.\n  \
+             Pass --staking-addr, or set CREG_STAKING_ADDR to `contracts.staking` from the \
+             signed chain spec of the network you are joining.\n  \
+             There is no default: a stale one would stake into a retired network."
+        )
+    })
 }
 
-/// Resolve the token address: explicit flag > env vars > R7 default.
-pub fn resolve_token_addr(explicit: Option<&str>) -> String {
-    resolve_addr(explicit, &["CREG_TOKEN_ADDR", "TESTNET_TOKEN_ADDR"])
-        .unwrap_or_else(|_| R7_TOKEN_ADDR.to_string())
+/// Resolve the token contract: explicit flag > env vars. No default (see above).
+pub fn resolve_token_addr(explicit: Option<&str>) -> Result<String> {
+    resolve_addr(explicit, &["CREG_TOKEN_ADDR", "TESTNET_TOKEN_ADDR"]).map_err(|_| {
+        anyhow::anyhow!(
+            "token contract not configured.\n  \
+             Pass --token-addr, or set CREG_TOKEN_ADDR to `contracts.creg_token` from the \
+             signed chain spec of the network you are joining."
+        )
+    })
 }
 
 fn resolve_addr(explicit: Option<&str>, env_keys: &[&str]) -> Result<String> {
@@ -124,9 +143,25 @@ pub async fn run(
         );
     }
 
+    // The key is a precondition for sending. Check it before resolving the
+    // network so a forgotten key reports that, rather than a missing address.
+    let key = if print_commands {
+        None
+    } else {
+        let key = key.context(
+            "a staking key is required: pass --key-file <path> or --key-ref env:VAR|file:PATH, or --print-commands to print the cast commands without sending",
+        )?;
+        if crate::keygen::looks_like_creg_ed25519_secret_hex(key.trim()) {
+            crate::keygen::print_ed25519_derived_eth_warning();
+            bail!(
+                "The key looks like a CREG Ed25519 secret from `creg keygen`. Staking needs a standard Ethereum wallet private key (32-byte secp256k1), not your Ed25519 validator/publisher key. Fund and use a separate EOA. See docs/WALLET_KEY_DERIVATION.md."
+            );
+        }
+        Some(key)
+    };
     let rpc = resolve_rpc_url(rpc_url);
-    let staking = resolve_staking_addr(staking_addr);
-    let token = resolve_token_addr(token_addr);
+    let staking = resolve_staking_addr(staking_addr)?;
+    let token = resolve_token_addr(token_addr)?;
     let wei = amount_wei.to_string();
     let stake_sig = match role {
         StakeRole::Publisher => "stakeAsPublisher(uint256)",
@@ -159,19 +194,7 @@ pub async fn run(
         return Ok(());
     }
 
-    let key = key.context(
-        "a staking key is required: pass --key-file <path> or --key-ref env:VAR|file:PATH, \
-         or --print-commands to print the cast commands without sending",
-    )?;
-    if crate::keygen::looks_like_creg_ed25519_secret_hex(key.trim()) {
-        crate::keygen::print_ed25519_derived_eth_warning();
-        bail!(
-            "The key looks like a CREG Ed25519 secret from `creg keygen`.\n\
-             Staking needs a standard Ethereum wallet private key (32-byte secp256k1), \
-             not your Ed25519 validator/publisher key. Fund and use a separate EOA. \
-             See docs/WALLET_KEY_DERIVATION.md."
-        );
-    }
+    let key = key.expect("a key is resolved above whenever commands are actually sent");
 
     println!("\n  [1/2] Approving token spend...");
     let (approve_hash, stake_hash) = execute_stake(&key, &rpc, &token, &staking, amount_wei, role)
@@ -371,8 +394,10 @@ mod tests {
                 StakeRole::Validator,
                 None,
                 None,
-                None,
-                None,
+                // Printing a real transaction needs a real target: with no
+                // address configured the command must fail, not print R7's.
+                Some(R7_STAKING_ADDR),
+                Some(R7_TOKEN_ADDR),
                 true,
             ))
             .unwrap();
