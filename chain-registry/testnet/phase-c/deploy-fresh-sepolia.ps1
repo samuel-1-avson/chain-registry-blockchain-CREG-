@@ -67,7 +67,7 @@ $env:DEPLOYER_KEY = $key
 $key = $null
 try {
     Push-Location $repoRoot
-    $actualDeployer = (& node -e 'const {ethers}=require("./scripts/evm-tool/node_modules/ethers");try{console.log(new ethers.Wallet((process.env.DEPLOYER_KEY||"").trim()).address)}catch{console.error("Invalid deployer key");process.exitCode=1}').Trim()
+    $actualDeployer = (& node -e 'const {ethers}=require(`./scripts/evm-tool/node_modules/ethers`);try{console.log(new ethers.Wallet((process.env.DEPLOYER_KEY||``).trim()).address)}catch{console.error(`Invalid deployer key`);process.exitCode=1}').Trim()
     if ($LASTEXITCODE -ne 0 -or $actualDeployer.ToLowerInvariant() -ne $expectedDeployer.ToLowerInvariant()) {
         throw 'Secret Manager deployer key does not match the approved Phase C address.'
     }
@@ -81,9 +81,9 @@ try {
     [Environment]::SetEnvironmentVariable('FAUCET_ADDRESS', $null, 'Process')
     [Environment]::SetEnvironmentVariable('FINALIZE_RELAY_ADDRESS', $null, 'Process')
 
-    $chainId = (& node -e 'const {ethers}=require("./scripts/evm-tool/node_modules/ethers");const p=new ethers.JsonRpcProvider(process.env.SEPOLIA_RPC_URL);p.getNetwork().then(n=>console.log(String(n.chainId))).catch(e=>{console.error(e.message);process.exitCode=1})').Trim()
+    $chainId = (& node -e 'const {ethers}=require(`./scripts/evm-tool/node_modules/ethers`);const p=new ethers.JsonRpcProvider(process.env.SEPOLIA_RPC_URL);p.getNetwork().then(n=>console.log(String(n.chainId))).catch(e=>{console.error(e.message);process.exitCode=1})').Trim()
     if ($LASTEXITCODE -ne 0 -or $chainId -ne '11155111') { throw 'RPC is not live Ethereum Sepolia.' }
-    $balance = (& node -e 'const {ethers}=require("./scripts/evm-tool/node_modules/ethers");try{const p=new ethers.JsonRpcProvider(process.env.SEPOLIA_RPC_URL);p.getBalance(new ethers.Wallet((process.env.DEPLOYER_KEY||"").trim()).address).then(x=>console.log(String(x))).catch(()=>{console.error("Balance query failed");process.exitCode=1})}catch{console.error("Invalid deployer key");process.exitCode=1}').Trim()
+    $balance = (& node -e 'const {ethers}=require(`./scripts/evm-tool/node_modules/ethers`);try{const p=new ethers.JsonRpcProvider(process.env.SEPOLIA_RPC_URL);p.getBalance(new ethers.Wallet((process.env.DEPLOYER_KEY||``).trim()).address).then(x=>console.log(String(x))).catch(()=>{console.error(`Balance query failed`);process.exitCode=1})}catch{console.error(`Invalid deployer key`);process.exitCode=1}').Trim()
     if ($LASTEXITCODE -ne 0 -or [System.Numerics.BigInteger]::Parse($balance) -le 0) {
         throw "Fresh deployer $expectedDeployer needs real Sepolia ETH before broadcast."
     }
