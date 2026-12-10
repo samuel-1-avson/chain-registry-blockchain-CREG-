@@ -10,10 +10,10 @@ use chrono::{DateTime, Utc};
 use common::crypto::PublicKey;
 use common::status_tree::{hex32, split_canonical};
 use common::{
-    sha256_hex, AuthenticatedValidatorSetSnapshot, Block, BlockHeader, BlockSignature, ChainRecord,
-    ChainSpec, ConsensusParams, CregFindingCategoryV1, DisplayText, PackageStatus,
-    QuarantineOutcomeV1, StatusLeafStateV1, Transaction, TriggerWitnessV1, TrustVerdict, Validator,
-    ValidatorSet, VerdictStatus,
+    sha256_hex, AuthenticatedValidatorSetSnapshot, Block, BlockHeader, BlockSignature,
+    ChainRecord, ChainSpec, CommitteeQuorumCertificateV1, ConsensusParams, CregFindingCategoryV1,
+    DisplayText, PackageStatus, QuarantineOutcomeV1, StatusLeafStateV1, Transaction,
+    TriggerWitnessV1, TrustVerdict, Validator, ValidatorSet, VerdictStatus,
 };
 use registry_view::{
     PackageStatusViewV1, ProofBundleV2, QuorumLabelV1, RevocationAuthorityV1, MAX_REASON_CHARS,
@@ -652,6 +652,11 @@ pub struct VerifiedProofBundle {
     pub publication_height: u64,
     pub publication_block_hash: String,
     pub record: ChainRecord,
+    /// Approval quorum certificate carried by the proven publication
+    /// transaction, when the transaction is a v4 `PublishAuthorizedV1`.
+    /// Surfaced so callers can report the certificate's hybrid-signature
+    /// coverage rather than inferring PQ use from per-vote entries.
+    pub committee_qc: Option<CommitteeQuorumCertificateV1>,
     pub status: VerdictStatus,
     pub status_view: PackageStatusViewV1,
     pub quorum: QuorumLabelV1,
@@ -1503,6 +1508,11 @@ pub fn verify_proof_bundle(
         verify_pre_activation_status(canonical, bundle, &record, &timeline, &params)?
     };
 
+    let committee_qc = match &bundle.publication_transaction {
+        Transaction::PublishAuthorizedV1 { committee_qc, .. } => committee_qc.clone(),
+        _ => None,
+    };
+
     Ok(VerifiedProofBundle {
         canonical: canonical.to_string(),
         tip_height: bundle.tip_height,
@@ -1511,6 +1521,7 @@ pub fn verify_proof_bundle(
         publication_height: bundle.publication_height,
         publication_block_hash: bundle.publication_block_hash.clone(),
         record,
+        committee_qc,
         status: status_state.status,
         status_view: status_state.status_view,
         quorum: derived_quorum,

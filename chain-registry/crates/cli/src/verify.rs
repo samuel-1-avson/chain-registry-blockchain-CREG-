@@ -264,6 +264,7 @@ mod tests {
             publication_height: 45,
             publication_block_hash: "cc".repeat(32),
             record,
+            committee_qc: None,
             status: VerdictStatus::Verified {
                 content_hash: "aa".repeat(32),
                 block_hash: "cc".repeat(32),

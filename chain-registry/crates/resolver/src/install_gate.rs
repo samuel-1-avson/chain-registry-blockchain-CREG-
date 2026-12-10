@@ -1009,6 +1009,7 @@ mod tests {
                 content_hash: "hash".into(),
                 ..Default::default()
             },
+            committee_qc: None,
             status: VerdictStatus::Revoked {
                 reason: "committee revoked".into(),
                 findings: vec![],
