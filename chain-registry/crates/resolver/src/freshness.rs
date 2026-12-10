@@ -467,7 +467,43 @@ fn save_file(path: &Path, state: &FreshnessState) -> Result<()> {
 }
 
 pub fn clear_default_store() -> Result<()> {
-    FreshnessStore::open_default()?.clear()
+    if let Ok(path) = std::env::var(FRESHNESS_PATH_ENV) {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return FreshnessStore::open_path(PathBuf::from(trimmed)).clear();
+        }
+    }
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("chain-registry");
+    sweep_journal_dir(&dir)?;
+    Ok(())
+}
+
+/// Remove every per-chain journal in `dir`.
+///
+/// Journals are per network, so clearing only the unscoped file would leave
+/// another network's stale heights behind to block a later switch - the exact
+/// failure the scoping fixes. Returns how many journals were removed.
+fn sweep_journal_dir(dir: &std::path::Path) -> Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(err).with_context(|| format!("read freshness dir {}", dir.display()))
+        }
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("freshness-state") && name.ends_with(".json") {
+            std::fs::remove_file(entry.path())
+                .with_context(|| format!("remove journal {}", entry.path().display()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -2052,5 +2088,45 @@ mod chain_scoped_journal {
             assert!(name.starts_with("freshness-state."), "{name}");
             assert!(name.ends_with(".json"), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod journal_sweep {
+    use super::sweep_journal_dir;
+
+    #[test]
+    fn clearing_removes_every_networks_journal_and_leaves_other_files() {
+        let dir = std::env::temp_dir().join(format!("creg-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("freshness-state.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("freshness-state.creg-r9-testnet-2026-12-07.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("freshness-state.creg-phase-c-testnet-2026-09-26-r7.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(dir.join("spec-cache.json"), "{}").unwrap();
+
+        let removed = sweep_journal_dir(&dir).expect("sweep");
+        assert_eq!(removed, 3, "all three journals should be removed");
+        assert!(!dir.join("freshness-state.json").exists());
+        assert!(
+            dir.join("spec-cache.json").exists(),
+            "unrelated files must survive"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sweeping_a_missing_directory_is_not_an_error() {
+        let dir = std::env::temp_dir().join("creg-sweep-does-not-exist-xyz");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sweep_journal_dir(&dir).expect("sweep"), 0);
     }
 }
