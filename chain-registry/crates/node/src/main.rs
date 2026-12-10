@@ -1192,21 +1192,49 @@ async fn main() -> Result<()> {
 
     // Start P2P node in background
     let p2p_handle_for_seeds = p2p_handle.clone();
+    let state_for_seeds = Arc::clone(&state);
+    let validator_count = config.validator_set.validators.len();
     tokio::spawn(async move {
         if dialable_seeds.is_empty() {
             return;
         }
 
-        let mut seed_redial = interval(Duration::from_secs(10));
-        loop {
-            seed_redial.tick().await;
+        // Seeds are the only outbound path, so the mesh is only as complete as
+        // the seed list. With fewer seeds than peers, the fleet can split into
+        // two components that each hold less than a quorum and both wedge.
+        let expected_peers = validator_count.saturating_sub(1);
+        if dialable_seeds.len() < expected_peers {
+            tracing::warn!(
+                seeds = dialable_seeds.len(),
+                expected = expected_peers,
+                "P2P seed list is shorter than the validator set: the fleet will \
+                 form a partial mesh, and quorum is only reachable while the \
+                 connected component holds 2f+1 validators"
+            );
+        }
 
+        // Re-dial actively, but back off while nothing changes: an unreachable
+        // seed otherwise produces a Dial-error every 10s forever.
+        let base_backoff = Duration::from_secs(10);
+        let max_backoff = Duration::from_secs(300);
+        let mut backoff = base_backoff;
+        let mut last_peer_count = 0usize;
+        loop {
             for addr in &dialable_seeds {
                 let _ = p2p_handle_for_seeds
                     .sender
                     .send(p2p::P2PCommand::Dial { addr: addr.clone() })
                     .await;
             }
+            tokio::time::sleep(backoff).await;
+
+            let peer_count = state_for_seeds.read().await.p2p_status.peers.len();
+            if peer_count > last_peer_count {
+                backoff = base_backoff;
+            } else if peer_count < expected_peers {
+                backoff = (backoff * 2).min(max_backoff);
+            }
+            last_peer_count = peer_count;
         }
     });
 
