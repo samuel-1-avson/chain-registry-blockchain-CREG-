@@ -1301,8 +1301,10 @@ mod determinism_tests {
         // `pip install --target` unpacks into `pip-target-XXXXXXXX`; a killed
         // install leaves that tree in the /tmp overlay snapshot. The random
         // suffix must not reach the digest.
-        let first = normalize_volatile_text("/tmp/pip-target-4f2a9c1b/creg_corpus_m13b/__init__.py");
-        let second = normalize_volatile_text("/tmp/pip-target-9c7d1e0a/creg_corpus_m13b/__init__.py");
+        let first =
+            normalize_volatile_text("/tmp/pip-target-4f2a9c1b/creg_corpus_m13b/__init__.py");
+        let second =
+            normalize_volatile_text("/tmp/pip-target-9c7d1e0a/creg_corpus_m13b/__init__.py");
         assert_eq!(first, "/tmp/<run>/creg_corpus_m13b/__init__.py");
         assert_eq!(second, first);
     }
