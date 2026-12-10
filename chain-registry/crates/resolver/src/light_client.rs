@@ -277,6 +277,7 @@ pub async fn load_verified_chain_spec() -> Result<ChainSpec> {
             bail!("signed genesis differs from configured pin");
         }
     }
+    crate::freshness::note_active_chain(&spec.chain_id);
     cache_verified_spec(&raw);
     Ok(spec)
 }
