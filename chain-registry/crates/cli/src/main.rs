@@ -99,6 +99,12 @@ struct Cli {
         value_parser = clap::value_parser!(i64).range(1..)
     )]
     max_tip_age_secs: Option<i64>,
+
+    /// Fail when the proven chain tip is older than the freshness limit.
+    /// By default an idle chain warns and still reports the verified result
+    /// (exit code 3); this makes staleness a hard error.
+    #[arg(long, global = true)]
+    strict_freshness: bool,
 }
 
 fn verify_options_from_cli(cli: &Cli) -> resolver::light_client::VerifyOptions {
@@ -1178,6 +1184,7 @@ async fn run(cli: Cli) -> Result<()> {
             // Strict resolution (F-04): transport/proof failures are
             // errors with a non-zero exit, not an UNKNOWN verdict.
             // UNKNOWN from here means the node answered: no record.
+            let mut stale_relaxed = None;
             let verdict = match resolver::resolve_strict_with_options(
                 &package,
                 ecosystem.as_deref(),
@@ -1188,7 +1195,10 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 Ok(verdict) => verdict,
                 Err(err) => {
-                    if let Some(stale) = resolver::light_client::stale_tip_from_error(&err) {
+                    let Some(stale) = resolver::light_client::stale_tip_from_error(&err) else {
+                        return Err(err);
+                    };
+                    if cli.strict_freshness {
                         anyhow::bail!(
                             "chain tip is stale ({}s old > {}s limit): pass --max-tip-age-secs <SECS> \
                              or set CREG_MAX_TIP_AGE_SECS to check against an older tip",
@@ -1196,13 +1206,33 @@ async fn run(cli: Cli) -> Result<()> {
                             stale.max_age_secs,
                         );
                     }
-                    return Err(err);
+                    // An on-demand chain is quiet between publications, which
+                    // is not a verification failure. Re-check against the
+                    // proven tip and report the result with a warning.
+                    let mut relaxed = verify_opts;
+                    relaxed.max_tip_age_secs = stale.age_secs.saturating_add(60);
+                    let verdict = resolver::resolve_strict_with_options(
+                        &package,
+                        ecosystem.as_deref(),
+                        cli.node_url.as_deref(),
+                        &relaxed,
+                    )
+                    .await?;
+                    stale_relaxed = Some((stale.age_secs, stale.max_age_secs));
+                    verdict
                 }
             };
             if json || json_out {
                 println!("{}", serde_json::to_string_pretty(&verdict)?);
             } else {
                 output::print_verdict(&verdict);
+            }
+            if let Some((age_secs, max_age_secs)) = stale_relaxed {
+                eprintln!(
+                    "note: proven tip is {age_secs}s old, over the {max_age_secs}s freshness limit; \
+                     result reported against the proven tip. Pass --strict-freshness to fail instead."
+                );
+                std::process::exit(3);
             }
         }
 
@@ -1738,17 +1768,47 @@ async fn run(cli: Cli) -> Result<()> {
             checkpoint,
             json,
         } => {
+            let checkpoint = checkpoint
+                .as_ref()
+                .and_then(|p: &std::path::PathBuf| p.to_str());
+            let outcome = verify::run(
+                &package,
+                ecosystem.as_deref(),
+                cli.node_url.as_deref(),
+                checkpoint,
+                json || json_out,
+                &verify_opts,
+            )
+            .await;
+            let (stale_age, stale_max) = match outcome {
+                Err(err) => match resolver::light_client::stale_tip_from_error(&err) {
+                    Some(stale) if !cli.strict_freshness => (stale.age_secs, stale.max_age_secs),
+                    Some(stale) => anyhow::bail!(
+                        "chain tip is stale ({}s old > {}s limit): pass --max-tip-age-secs <SECS> \
+                         or set CREG_MAX_TIP_AGE_SECS to check against an older tip",
+                        stale.age_secs,
+                        stale.max_age_secs,
+                    ),
+                    None => return Err(err),
+                },
+                Ok(()) => return Ok(()),
+            };
+            let mut relaxed = verify_opts;
+            relaxed.max_tip_age_secs = stale_age.saturating_add(60);
             verify::run(
                 &package,
                 ecosystem.as_deref(),
                 cli.node_url.as_deref(),
-                checkpoint
-                    .as_ref()
-                    .and_then(|p: &std::path::PathBuf| p.to_str()),
+                checkpoint,
                 json || json_out,
-                &verify_opts,
+                &relaxed,
             )
             .await?;
+            eprintln!(
+                "note: proven tip is {stale_age}s old, over the {stale_max}s freshness limit; \
+                 result reported against the proven tip. Pass --strict-freshness to fail instead."
+            );
+            std::process::exit(3);
         }
         Commands::Witness { command } => match command {
             WitnessCommands::Run {

@@ -10,10 +10,10 @@ use chrono::{DateTime, Utc};
 use common::crypto::PublicKey;
 use common::status_tree::{hex32, split_canonical};
 use common::{
-    sha256_hex, AuthenticatedValidatorSetSnapshot, Block, BlockHeader, BlockSignature,
-    ChainRecord, ChainSpec, CommitteeQuorumCertificateV1, ConsensusParams, CregFindingCategoryV1,
-    DisplayText, PackageStatus, QuarantineOutcomeV1, StatusLeafStateV1, Transaction,
-    TriggerWitnessV1, TrustVerdict, Validator, ValidatorSet, VerdictStatus,
+    sha256_hex, AuthenticatedValidatorSetSnapshot, Block, BlockHeader, BlockSignature, ChainRecord,
+    ChainSpec, CommitteeQuorumCertificateV1, ConsensusParams, CregFindingCategoryV1, DisplayText,
+    PackageStatus, QuarantineOutcomeV1, StatusLeafStateV1, Transaction, TriggerWitnessV1,
+    TrustVerdict, Validator, ValidatorSet, VerdictStatus,
 };
 use registry_view::{
     PackageStatusViewV1, ProofBundleV2, QuorumLabelV1, RevocationAuthorityV1, MAX_REASON_CHARS,

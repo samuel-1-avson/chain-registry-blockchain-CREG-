@@ -812,8 +812,7 @@ mod tests {
 
         let line = format_certificate_line(&qc);
         assert_eq!(
-            line,
-            "  certificate 1/2 hybrid · creg-approval-qc-v1",
+            line, "  certificate 1/2 hybrid · creg-approval-qc-v1",
             "certificate coverage must count pq_signature presence, not vote entries"
         );
     }

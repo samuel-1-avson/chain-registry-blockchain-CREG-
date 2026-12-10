@@ -210,18 +210,25 @@ pub async fn run(
         }
         Err(err) => {
             let msg = format!("{err:#}");
-            if json_out {
-                let pcv = unproven_verdict(&canonical, &msg);
-                println!("{}", serde_json::to_string_pretty(&pcv)?);
-            } else {
-                println!(
-                    "\n  {} {} — proof verification FAILED: {}",
-                    "✗".red().bold(),
-                    evidence_panel::safe_text(&canonical).red(),
-                    evidence_panel::safe_text(&msg).red()
-                );
+            // A stale tip is recoverable by the caller (it retries with a relaxed
+            // bound and prints the verified panel); printing here first would
+            // duplicate the panel and, with --json, emit two verdicts.
+            if resolver::light_client::stale_tip_from_error(&err).is_none() {
+                if json_out {
+                    let pcv = unproven_verdict(&canonical, &msg);
+                    println!("{}", serde_json::to_string_pretty(&pcv)?);
+                } else {
+                    println!(
+                        "\n  {} {} — proof verification FAILED: {}",
+                        "✗".red().bold(),
+                        evidence_panel::safe_text(&canonical).red(),
+                        evidence_panel::safe_text(&msg).red()
+                    );
+                }
             }
-            bail!("Light-client verification failed: {err:#}");
+            // Keep the typed error (a bail! would flatten it into a string and
+            // the caller could no longer recognise the stale-tip case).
+            return Err(err.context("Light-client verification failed"));
         }
     }
 }
