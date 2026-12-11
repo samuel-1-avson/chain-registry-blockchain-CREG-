@@ -628,7 +628,16 @@ async fn main() -> Result<()> {
             // ADR-017 §10.10: a binary that pins the hybrid spec key also
             // requires the hybrid signature over the same spec, published as
             // `.hybrid.sig` next to `.sig`.
-            if let Some(hybrid_pin) = option_env!("CREG_SPEC_HYBRID_SIGNING_PUBKEY") {
+            //
+            // `option_env!` sees the variable whenever it is present in the
+            // build environment, including as an empty string — the official
+            // Dockerfile always exports it (defaulting to ""), so an unset or
+            // empty pin must mean "no hybrid pin" or every image built from
+            // this source refuses to boot.
+            let hybrid_pin = option_env!("CREG_SPEC_HYBRID_SIGNING_PUBKEY")
+                .map(str::trim)
+                .filter(|pin| !pin.is_empty());
+            if let Some(hybrid_pin) = hybrid_pin {
                 let hybrid_url = std::env::var("CREG_SPEC_HYBRID_SIGNATURE_URL")
                     .unwrap_or_else(|_| common::hybrid_spec_signature_location(&sig_url));
                 let hybrid_path = std::env::var_os("CREG_CHAIN_SPEC_HYBRID_SIG_PATH")
