@@ -21,7 +21,7 @@
     "react-is": "^19.3.1",
     "react-router-dom": "^7.18.6",
     "recharts": "^3.11.3",
-    "viem": "^2.58.8"
+    "viem": "^2.58.11"
   },
   "devDependencies": {
     "@lhci/cli": "^0.16.1",
