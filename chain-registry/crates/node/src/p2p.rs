@@ -1537,11 +1537,12 @@ impl P2PNode {
                                         }
                                     };
                                     let pbft_authority: consensus::ValidatorSet = authority.into();
-                                    let (result, validator_id, new_view, height) = {
+                                    let (result, validator_id, new_view, height, prev_hash) = {
                                         let mut s = state.write().await;
                                         let validator_id = vote.validator_id.clone();
                                         let new_view = vote.new_view;
                                         let height = vote.height;
+                                        let prev_hash = vote.prev_hash.clone();
                                         let result = (|| -> anyhow::Result<_> {
                                             let tip_height = s.chain.tip_height()?;
                                             let tip_hash = s.chain.tip_hash()?;
@@ -1559,7 +1560,7 @@ impl P2PNode {
                                             }
                                             s.pbft_engine.receive_view_change(vote, &pbft_authority)
                                         })();
-                                        (result, validator_id, new_view, height)
+                                        (result, validator_id, new_view, height, prev_hash)
                                     };
                                     match result {
                                         Ok(certificate) => {
@@ -1582,6 +1583,30 @@ impl P2PNode {
                                                     validators = certificate.len(),
                                                     "[PBFT] Applied quorum-certified view change"
                                                 );
+                                                let certified = {
+                                                    let s = state.read().await;
+                                                    if s.config.is_validator {
+                                                        s.chain.pbft_safety_journal().and_then(
+                                                            |journal| {
+                                                                journal.record_certified_view(
+                                                                    height,
+                                                                    &prev_hash,
+                                                                    new_view,
+                                                                )
+                                                            },
+                                                        )
+                                                    } else {
+                                                        Ok(())
+                                                    }
+                                                };
+                                                if let Err(error) = certified {
+                                                    tracing::warn!(
+                                                        height,
+                                                        view = new_view,
+                                                        error = %error,
+                                                        "Failed to persist the certified view floor"
+                                                    );
+                                                }
                                             }
                                         }
                                         Err(error) => {

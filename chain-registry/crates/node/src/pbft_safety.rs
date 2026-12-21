@@ -203,8 +203,15 @@ impl PbftSigningJournal {
         )
     }
 
-    /// Persist the signing lock, view floor and complete recoverable vote in
-    /// one synchronous write before applying or broadcasting the local vote.
+    /// Persist the signing lock and the complete recoverable vote in one
+    /// synchronous write before applying or broadcasting the local vote.
+    ///
+    /// This deliberately does **not** move the durable view floor: a lone
+    /// replica that volunteers a view change (idle timeout, restart, skew)
+    /// would otherwise refuse the network's legitimate lower-view proposals
+    /// until somebody certified a change. Safety against preparing a stale
+    /// value is held by the prepared and COMMIT locks; the view floor is
+    /// raised only by [`Self::record_certified_view`].
     pub fn record_local_view_change(
         &self,
         vote: &ViewChangeVote,
@@ -227,6 +234,49 @@ impl PbftSigningJournal {
             None,
             Some(vote),
         )
+    }
+
+    /// Raise the durable view floor for a height once a view change is
+    /// **quorum-certified**. Only a certification may move the floor: it is
+    /// evidence that the fleet actually left the lower view, so refusing a
+    /// stale PREPARE afterwards is sound rather than a unilateral guess.
+    pub fn record_certified_view(
+        &self,
+        height: u64,
+        prev_hash: &str,
+        view_number: u32,
+    ) -> Result<()> {
+        if height == 0 {
+            bail!("PBFT certified view has invalid height zero");
+        }
+        let prev_hash = normalize_hash(prev_hash, "PBFT parent hash")?;
+        let key = local_view_key(height, &prev_hash);
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PBFT safety write lock was poisoned"))?;
+        let current = self
+            .db
+            .get(&key)
+            .context("read durable local PBFT view lock before certifying")?
+            .map(|bytes| {
+                let raw: &[u8] = bytes.as_ref();
+                let bytes: [u8; 4] = raw
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("durable local PBFT view lock is malformed"))?;
+                Ok::<u32, anyhow::Error>(u32::from_be_bytes(bytes))
+            })
+            .transpose()?
+            .unwrap_or(0);
+        if view_number <= current {
+            return Ok(());
+        }
+        let mut options = WriteOptions::default();
+        options.set_sync(true);
+        self.db
+            .put_opt(key, view_number.to_be_bytes().to_vec(), &options)
+            .context("sync durable certified PBFT view floor")?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -381,9 +431,6 @@ impl PbftSigningJournal {
                     vote: vote.clone(),
                 })?,
             );
-        }
-        if phase == PbftVotePhase::ViewChange && view_number > local_view_lock {
-            batch.put(local_view_key, view_number.to_be_bytes());
         }
         self.db
             .write_opt(batch, &options)
@@ -629,7 +676,6 @@ impl PbftSigningJournal {
     }
 
     fn validate_recovered_decisions(&self) -> Result<()> {
-        let mut expected_local_view_locks = std::collections::HashMap::<Vec<u8>, u32>::new();
         for entry in self.db.iterator(rocksdb::IteratorMode::Start) {
             let (key, value) = entry.context("scan durable PBFT decisions")?;
             if !key.starts_with(DECISION_PREFIX) {
@@ -678,27 +724,42 @@ impl PbftSigningJournal {
                 {
                     bail!("durable view-change payload does not match its signing decision");
                 }
-                let key = local_view_key(decision.height, &decision.prev_hash);
-                expected_local_view_locks
-                    .entry(key)
-                    .and_modify(|current| *current = (*current).max(decision.view_number))
-                    .or_insert(decision.view_number);
             }
         }
-        let mut actual_local_view_locks = std::collections::HashMap::<Vec<u8>, u32>::new();
-        for entry in self.db.iterator(rocksdb::IteratorMode::Start) {
+        // View floors are only written when a change is certified, and a
+        // certification needs votes, so every floor must be backed by at least
+        // one persisted vote at that view. A floor with no vote behind it is
+        // corruption (or a journal written by a build that guessed).
+        let mut voted_views = std::collections::HashSet::<(String, u32)>::new();
+        for entry in self.db.prefix_iterator(RECEIVED_VIEW_CHANGE_PREFIX) {
+            let (key, _) = entry.context("scan received view-change votes")?;
+            if !key.starts_with(RECEIVED_VIEW_CHANGE_PREFIX) {
+                break;
+            }
+            let rest =
+                String::from_utf8_lossy(&key[RECEIVED_VIEW_CHANGE_PREFIX.len()..]).to_string();
+            let fields: Vec<&str> = rest.split('/').collect();
+            if fields.len() < 3 {
+                continue;
+            }
+            if let Ok(view) = fields[2].parse::<u32>() {
+                voted_views.insert((format!("{}/{}", fields[0], fields[1]), view));
+            }
+        }
+        for entry in self.db.prefix_iterator(LOCAL_VIEW_LOCK_PREFIX) {
             let (key, value) = entry.context("scan durable PBFT local view locks")?;
             if !key.starts_with(LOCAL_VIEW_LOCK_PREFIX) {
-                continue;
+                break;
             }
             let raw: &[u8] = value.as_ref();
             let bytes: [u8; 4] = raw
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("durable local PBFT view lock is malformed"))?;
-            actual_local_view_locks.insert(key.to_vec(), u32::from_be_bytes(bytes));
-        }
-        if actual_local_view_locks != expected_local_view_locks {
-            bail!("durable local PBFT view locks do not match recovered view-change decisions");
+            let floor = u32::from_be_bytes(bytes);
+            let rest = String::from_utf8_lossy(&key[LOCAL_VIEW_LOCK_PREFIX.len()..]).to_string();
+            if !voted_views.contains(&(rest, floor)) {
+                bail!("durable local PBFT view floor has no recorded view-change vote");
+            }
         }
         self.recovered_prepared()?;
         self.recovered_view_change_votes()?;
@@ -908,7 +969,7 @@ fn verify_signature(
 
 #[cfg(test)]
 mod tests {
-    use super::{PbftSigningJournal, PbftVotePhase};
+    use super::{local_view_key, PbftSigningJournal, PbftVotePhase};
     use common::ViewChangeVote;
     use ed25519_dalek::{Signer, SigningKey};
     use tempfile::tempdir;
@@ -1124,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn local_view_lock_survives_restart_and_blocks_stale_prepare() {
+    fn local_view_change_vote_does_not_raise_the_durable_view_floor() {
         let dir = tempdir().unwrap();
         let key = SigningKey::from_bytes(&[43; 32]);
         let (validator_id, pubkey) = identity(&key);
@@ -1152,6 +1213,81 @@ mod tests {
         journal
             .record_local_view_change(&vote, &authority, consensus::pbft::PbftRules::default())
             .unwrap();
+
+        // A lone vote volunteers a view; it is not evidence the fleet left the
+        // lower one, so it must not become a durable floor that rejects the
+        // network's legitimate view-1 proposal.
+        assert!(journal
+            .db
+            .get(local_view_key(7, &parent))
+            .unwrap()
+            .is_none());
+        let value = "cc".repeat(32);
+        let message = consensus::pbft::pbft_signature_message("prepare", &value);
+        assert!(journal
+            .record_decision(
+                PbftVotePhase::Prepare,
+                7,
+                &parent,
+                1,
+                &value,
+                &message,
+                &hex::encode(key.sign(message.as_bytes()).to_bytes()),
+                None,
+            )
+            .is_ok());
+        drop(journal);
+
+        // Recovery keeps the same stance: the journal opens and still accepts
+        // a lower-view PREPARE, because no certification moved the floor.
+        let recovered =
+            PbftSigningJournal::open(dir.path(), &"aa".repeat(32), &validator_id, &pubkey).unwrap();
+        let other = "dd".repeat(32);
+        let other_message = consensus::pbft::pbft_signature_message("prepare", &other);
+        assert!(recovered
+            .record_decision(
+                PbftVotePhase::Prepare,
+                7,
+                &parent,
+                1,
+                &other,
+                &other_message,
+                &hex::encode(key.sign(other_message.as_bytes()).to_bytes()),
+                None,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn certified_view_floor_survives_restart_and_blocks_stale_prepare() {
+        let dir = tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[43; 32]);
+        let (validator_id, pubkey) = identity(&key);
+        let journal =
+            PbftSigningJournal::open(dir.path(), &"aa".repeat(32), &validator_id, &pubkey).unwrap();
+        let parent = "bb".repeat(32);
+        let authority = common::ValidatorSet::new(vec![common::Validator {
+            id: validator_id.clone(),
+            pubkey: pubkey.clone(),
+            stake: 100,
+            reputation: 100,
+            status: "active".into(),
+            ..Default::default()
+        }])
+        .into();
+        let mut vote = ViewChangeVote {
+            height: 7,
+            prev_hash: parent.clone(),
+            new_view: 2,
+            validator_id: validator_id.clone(),
+            prepared: None,
+            signature: String::new(),
+        };
+        vote.signature = hex::encode(key.sign(vote.signing_message().as_bytes()).to_bytes());
+        journal
+            .record_local_view_change(&vote, &authority, consensus::pbft::PbftRules::default())
+            .unwrap();
+        journal.record_certified_view(7, &parent, 2).unwrap();
         drop(journal);
 
         let recovered =
@@ -1282,6 +1418,25 @@ mod tests {
                 None,
             )
             .is_ok());
+    }
+
+    #[test]
+    fn view_floor_without_a_recorded_vote_is_refused_on_open() {
+        let dir = tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[43; 32]);
+        let (validator_id, pubkey) = identity(&key);
+        let journal =
+            PbftSigningJournal::open(dir.path(), &"aa".repeat(32), &validator_id, &pubkey).unwrap();
+        let parent = "bb".repeat(32);
+        journal
+            .db
+            .put(local_view_key(7, &parent), 5u32.to_be_bytes())
+            .unwrap();
+        drop(journal);
+
+        assert!(
+            PbftSigningJournal::open(dir.path(), &"aa".repeat(32), &validator_id, &pubkey).is_err()
+        );
     }
 
     #[test]
