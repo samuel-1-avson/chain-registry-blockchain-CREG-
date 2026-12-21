@@ -181,33 +181,73 @@ impl Gossip {
 
     // ── Vote fan-out ──────────────────────────────────────────────────────────
 
-    /// Broadcast a PBFT vote to all known peers concurrently.
+    /// Broadcast an evidence vote to every configured peer over HTTP.
+    ///
+    /// This is the deterministic delivery path. Gossipsub only reaches peers it
+    /// has grafted onto the topic mesh, so a validator that is not grafted (NAT,
+    /// firewall, freshly re-dialed link) never sees the vote and the round times
+    /// out with fewer votes than quorum even though every peer approved. Blocks
+    /// survive that because they also re-sync over HTTP; votes had no second
+    /// path. Receivers dedupe by validator id, so double delivery counts once.
+    ///
     /// Failures are logged but do not propagate — a peer being down is expected.
     /// Fan-out is bounded by `config.max_concurrent_fanout` to avoid overwhelming
     /// the local network stack in large validator sets.
-    pub async fn broadcast_vote(&self, vote: &VoteGossip) {
+    ///
+    /// Returns the number of peers that accepted the vote.
+    pub async fn broadcast_vote(&self, vote: &VoteGossip) -> usize {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
             self.config.max_concurrent_fanout,
         ));
 
-        let tasks: Vec<_> = self
+        let targets: Vec<&String> = self
             .peer_urls
+            .iter()
+            .filter(|url| !url.trim().is_empty())
+            .collect();
+
+        let tasks: Vec<_> = targets
             .iter()
             .map(|url| {
                 let client = self.client.clone();
-                let url = format!("{}/v1/consensus/vote", url.trim_end_matches('/'));
+                let url = format!("{}/v1/consensus/vote", url.trim().trim_end_matches('/'));
                 let body = vote.clone();
                 let sem = sem.clone();
                 tokio::spawn(async move {
                     let _permit = sem.acquire().await;
-                    if let Err(e) = client.post(&url).json(&body).send().await {
-                        tracing::debug!("Vote gossip to {} failed: {}", url, e);
+                    match client.post(&url).json(&body).send().await {
+                        Ok(resp) if resp.status().is_success() => true,
+                        Ok(resp) => {
+                            tracing::debug!(
+                                peer = %url,
+                                status = %resp.status(),
+                                "Vote fan-out rejected by peer"
+                            );
+                            false
+                        }
+                        Err(e) => {
+                            tracing::debug!(peer = %url, error = %e, "Vote fan-out failed");
+                            false
+                        }
                     }
                 })
             })
             .collect();
 
-        futures::future::join_all(tasks).await;
+        let delivered = futures::future::join_all(tasks)
+            .await
+            .into_iter()
+            .filter(|result| matches!(result, Ok(true)))
+            .count();
+
+        if delivered == 0 && !targets.is_empty() {
+            tracing::warn!(
+                peers = targets.len(),
+                "Vote fan-out reached no peer; this round relies on gossipsub alone"
+            );
+        }
+
+        delivered
     }
 
     // ── Block announcement ────────────────────────────────────────────────────
@@ -284,5 +324,123 @@ impl Gossip {
 
     pub fn peer_count(&self) -> usize {
         self.peer_urls.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Clone, Default)]
+    struct VoteSink {
+        hits: Arc<AtomicUsize>,
+        bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    type SinkState = (VoteSink, StatusCode);
+
+    async fn record_vote(
+        State((sink, status)): State<SinkState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> StatusCode {
+        sink.hits.fetch_add(1, Ordering::SeqCst);
+        sink.bodies
+            .lock()
+            .expect("vote sink mutex poisoned")
+            .push(body);
+        status
+    }
+
+    /// Start a stand-in peer that records every vote it is pushed.
+    async fn spawn_sink(status: StatusCode) -> (String, VoteSink) {
+        let sink = VoteSink::default();
+        let app = Router::new()
+            .route("/v1/consensus/vote", post(record_vote))
+            .with_state((sink.clone(), status));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind vote sink");
+        let addr = listener.local_addr().expect("vote sink addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), sink)
+    }
+
+    fn vote_fixture() -> VoteGossip {
+        VoteGossip {
+            consensus_subject: "npm:creg-self-test-benign@1.0.3".into(),
+            content_hash: "aa".repeat(32),
+            publisher_authorization_digest: "bb".repeat(32),
+            validator_id: "r9-val-4".into(),
+            validator_pubkey: "cc".repeat(32),
+            ml_model_version: "deep-scan-v1".into(),
+            analysis_bundles: Default::default(),
+            evidence_digest: "dd".repeat(32),
+            deterministic_risk: Default::default(),
+            phase: "commit".into(),
+            approved: true,
+            reject_reason: None,
+            signature: "ee".repeat(64),
+            is_mandatory: true,
+            committee_qc_signature: None,
+            committee_qc_domain: None,
+            vote_v4: None,
+        }
+    }
+
+    /// Every configured peer must receive the vote: this is the whole point of
+    /// the HTTP path — a vote that only some of the fleet sees cannot reach
+    /// quorum while the mesh is partially connected.
+    #[tokio::test]
+    async fn broadcast_vote_reaches_every_configured_peer() {
+        let (url_a, sink_a) = spawn_sink(StatusCode::OK).await;
+        let (url_b, sink_b) = spawn_sink(StatusCode::OK).await;
+        let (url_c, sink_c) = spawn_sink(StatusCode::OK).await;
+
+        let gossip = Gossip::new(vec![url_a, url_b, url_c]);
+        let delivered = gossip.broadcast_vote(&vote_fixture()).await;
+
+        assert_eq!(delivered, 3, "all three peers must accept the vote");
+        for (name, sink) in [("a", &sink_a), ("b", &sink_b), ("c", &sink_c)] {
+            assert_eq!(sink.hits.load(Ordering::SeqCst), 1, "sink {name}");
+            let bodies = sink.bodies.lock().expect("vote sink mutex poisoned");
+            assert_eq!(bodies.len(), 1, "sink {name} body count");
+            assert_eq!(
+                bodies[0]["consensus_subject"],
+                serde_json::json!("npm:creg-self-test-benign@1.0.3"),
+                "sink {name} must receive the vote payload, not just any POST"
+            );
+            assert_eq!(bodies[0]["validator_id"], serde_json::json!("r9-val-4"));
+        }
+    }
+
+    /// A peer that rejects the vote is not a delivery, and a blank entry in
+    /// `CREG_PEERS` must not turn into a request to `/v1/consensus/vote`.
+    #[tokio::test]
+    async fn broadcast_vote_counts_only_accepted_peers() {
+        let (ok_url, ok_sink) = spawn_sink(StatusCode::OK).await;
+        let (rejecting_url, rejecting_sink) = spawn_sink(StatusCode::FORBIDDEN).await;
+
+        let gossip = Gossip::new(vec![ok_url, "  ".into(), rejecting_url]);
+        let delivered = gossip.broadcast_vote(&vote_fixture()).await;
+
+        assert_eq!(delivered, 1, "only the accepting peer counts");
+        assert_eq!(ok_sink.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(rejecting_sink.hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// An unreachable peer must not abort the fan-out to the reachable ones.
+    #[tokio::test]
+    async fn broadcast_vote_survives_an_unreachable_peer() {
+        let (ok_url, ok_sink) = spawn_sink(StatusCode::OK).await;
+        let gossip = Gossip::new(vec!["http://127.0.0.1:1".into(), ok_url]);
+        let delivered = gossip.broadcast_vote(&vote_fixture()).await;
+
+        assert_eq!(delivered, 1, "reachable peer still receives the vote");
+        assert_eq!(ok_sink.hits.load(Ordering::SeqCst), 1);
     }
 }

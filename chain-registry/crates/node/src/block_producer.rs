@@ -653,12 +653,27 @@ async fn drive_pbft_view_changes(state: Arc<RwLock<NodeState>>, p2p_handle: crat
         };
         let (vote, result) = local_vote;
         match result {
-            Ok(Some(certificate)) => tracing::warn!(
-                height,
-                view = vote.new_view,
-                votes = certificate.len(),
-                "[PBFT] Local timeout vote completed a certified view change"
-            ),
+            Ok(Some(certificate)) => {
+                tracing::warn!(
+                    height,
+                    view = vote.new_view,
+                    votes = certificate.len(),
+                    "[PBFT] Local timeout vote completed a certified view change"
+                );
+                let s = state.read().await;
+                if let Ok(journal) = s.chain.pbft_safety_journal() {
+                    if let Err(error) =
+                        journal.record_certified_view(height, &vote.prev_hash, vote.new_view)
+                    {
+                        tracing::warn!(
+                            height,
+                            view = vote.new_view,
+                            error = %error,
+                            "Failed to persist the certified view floor"
+                        );
+                    }
+                }
+            }
             Ok(None) => tracing::info!(
                 height,
                 view = vote.new_view,

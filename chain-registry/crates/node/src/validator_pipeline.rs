@@ -23,18 +23,92 @@ pub async fn run(
     let mut ticker = interval(Duration::from_secs(POLL_INTERVAL_SECS));
     tracing::info!("Validator pipeline started");
 
+    // Deterministic vote delivery. Gossipsub is a probabilistic mesh, so a
+    // validator that is not grafted onto `creg/v1/votes` never sees a peer's
+    // vote and the round times out short of quorum even though every peer
+    // approved (observed as `votes=2 ... quorum=3` across a 4-validator fleet).
+    // Blocks survive that because they also re-sync over HTTP; votes had no
+    // second path until now. Receivers dedupe by validator, so the overlap with
+    // gossipsub costs nothing.
+    let http_vote_gossip = {
+        let peers = state.read().await.config.peers.clone();
+        let enabled = http_vote_fanout_enabled();
+        match http_vote_fanout_peers(&peers, enabled) {
+            Some(peers) => {
+                tracing::info!(
+                    peers = peers.len(),
+                    "HTTP vote fan-out enabled (deterministic vote delivery)"
+                );
+                Some(Arc::new(crate::gossip::Gossip::new(peers)))
+            }
+            None => {
+                tracing::info!(
+                    configured = peers.len(),
+                    enabled,
+                    "HTTP vote fan-out disabled; evidence votes rely on gossipsub only"
+                );
+                None
+            }
+        }
+    };
+
     loop {
         ticker.tick().await;
-        if let Err(e) = tick(Arc::clone(&state), &tx_out, p2p_handle.clone()).await {
+        if let Err(e) = tick(
+            Arc::clone(&state),
+            &tx_out,
+            p2p_handle.clone(),
+            http_vote_gossip.clone(),
+        )
+        .await
+        {
             tracing::error!("Validator pipeline error: {}", e);
         }
     }
+}
+
+/// `CREG_HTTP_VOTE_FANOUT` — default on; set to `0`/`false`/`off`/`no` to
+/// disable when gossipsub alone is trusted for the deployment.
+fn http_vote_fanout_enabled() -> bool {
+    match std::env::var("CREG_HTTP_VOTE_FANOUT") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Peers above which HTTP vote fan-out is off: full fan-out is quadratic and
+/// does not scale to a large validator set (gossipsub carries those).
+const HTTP_VOTE_FANOUT_MAX_PEERS: usize = 64;
+
+/// Decide the exact peer list to push votes to, or `None` to stay on gossipsub.
+///
+/// Pure so the policy is testable: disabled, no peers, or a set too large for
+/// full fan-out all yield `None`.
+fn http_vote_fanout_peers(peers: &[String], enabled: bool) -> Option<Vec<String>> {
+    if !enabled {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let urls: Vec<String> = peers
+        .iter()
+        .map(|peer| peer.trim().trim_end_matches('/').to_string())
+        .filter(|peer| !peer.is_empty())
+        .filter(|peer| seen.insert(peer.clone()))
+        .collect();
+    if urls.is_empty() || urls.len() > HTTP_VOTE_FANOUT_MAX_PEERS {
+        return None;
+    }
+    Some(urls)
 }
 
 async fn tick(
     state: Arc<RwLock<NodeState>>,
     tx_out: &FinalizedTxSender,
     p2p_handle: crate::p2p::P2PHandle,
+    http_vote_gossip: Option<Arc<crate::gossip::Gossip>>,
 ) -> anyhow::Result<()> {
     // Observer nodes sync validator-set state from L1 but do not run local
     // validation. Draining the pending pool here would remove submissions with
@@ -59,8 +133,9 @@ async fn tick(
             let state = Arc::clone(&state);
             let sender = tx_out.clone();
             let p2p_handle = p2p_handle.clone();
+            let http_vote_gossip = http_vote_gossip.clone();
             tokio::spawn(async move {
-                process_package(state, req, sender, p2p_handle).await;
+                process_package(state, req, sender, p2p_handle, http_vote_gossip.as_deref()).await;
             })
         })
         .collect();
@@ -95,6 +170,7 @@ async fn process_package(
     req: PublishRequest,
     tx_out: FinalizedTxSender,
     p2p_handle: crate::p2p::P2PHandle,
+    http_vote_gossip: Option<&crate::gossip::Gossip>,
 ) {
     let _permit = match PIPELINE_SEMAPHORE.acquire().await {
         Ok(permit) => permit,
@@ -615,9 +691,26 @@ async fn process_package(
         committee_qc_domain: None,
         vote_v4: vote_v4.clone(),
     };
-    if should_analyze && !broadcast_vote(&p2p_handle, &gossip_vote, &canonical).await {
-        cleanup(&state, &canonical).await;
-        return;
+    if should_analyze {
+        let gossip_delivered = broadcast_vote(&p2p_handle, &gossip_vote, &canonical).await;
+        // Push the same signed vote straight to every configured peer: gossipsub
+        // alone loses votes on a partially connected mesh, which is exactly how
+        // a round ends up at `votes=2 quorum=3` with every peer approved. This
+        // runs even when the libp2p broadcast reports failure — a node that is
+        // not on the mesh is the case the HTTP path exists for.
+        let mut http_delivered = 0;
+        if let Some(http_gossip) = http_vote_gossip {
+            http_delivered = http_gossip.broadcast_vote(&gossip_vote).await;
+            tracing::debug!(
+                canonical = %canonical,
+                delivered = http_delivered,
+                "HTTP vote fan-out complete"
+            );
+        }
+        if !gossip_delivered && http_delivered == 0 {
+            cleanup(&state, &canonical).await;
+            return;
+        }
     }
 
     // ── WAIT FOR QUORUM OUTCOME ───────────────────────────────────────────────
@@ -794,6 +887,9 @@ async fn process_package(
                     hold_vote.committee_qc_signature = Some(signature);
                     hold_vote.committee_qc_domain = Some(common::QUARANTINE_QC_DOMAIN.to_string());
                     broadcast_vote(&p2p_handle, &hold_vote, &canonical).await;
+                    if let Some(http_gossip) = http_vote_gossip {
+                        http_gossip.broadcast_vote(&hold_vote).await;
+                    }
                 }
                 None => tracing::warn!(
                     canonical = %canonical,
@@ -1387,6 +1483,64 @@ mod shielded_tests {
         assert_eq!(
             super::precheck_fetched_tarball_drop_reason(false, false, "AA", "aa"),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod vote_fanout_tests {
+    use super::http_vote_fanout_peers;
+
+    fn peers(list: &[&str]) -> Vec<String> {
+        list.iter().map(|peer| peer.to_string()).collect()
+    }
+
+    #[test]
+    fn fanout_targets_every_configured_peer_once() {
+        let configured = peers(&[
+            "http://10.0.0.1:8081/",
+            "http://10.0.0.2:8081",
+            " http://10.0.0.2:8081/ ",
+            "",
+        ]);
+        let planned = http_vote_fanout_peers(&configured, true).expect("fan-out should be on");
+        assert_eq!(
+            planned,
+            vec![
+                "http://10.0.0.1:8081".to_string(),
+                "http://10.0.0.2:8081".to_string()
+            ],
+            "trailing slashes trimmed and duplicates collapsed"
+        );
+    }
+
+    #[test]
+    fn fanout_is_off_without_peers() {
+        assert_eq!(http_vote_fanout_peers(&[], true), None);
+        assert_eq!(http_vote_fanout_peers(&peers(&["", "  "]), true), None);
+    }
+
+    #[test]
+    fn fanout_can_be_disabled_explicitly() {
+        assert_eq!(
+            http_vote_fanout_peers(&peers(&["http://10.0.0.1:8081"]), false),
+            None
+        );
+    }
+
+    /// Full fan-out is quadratic: above the cap the deployment must rely on
+    /// gossipsub again rather than flooding every peer from every validator.
+    #[test]
+    fn fanout_is_off_above_the_peer_cap() {
+        let too_many: Vec<String> = (0..super::HTTP_VOTE_FANOUT_MAX_PEERS + 1)
+            .map(|index| format!("http://10.0.{}.{}:8081", index / 250, index % 250))
+            .collect();
+        assert_eq!(http_vote_fanout_peers(&too_many, true), None);
+
+        let at_cap: Vec<String> = too_many[..super::HTTP_VOTE_FANOUT_MAX_PEERS].to_vec();
+        assert_eq!(
+            http_vote_fanout_peers(&at_cap, true).map(|urls| urls.len()),
+            Some(super::HTTP_VOTE_FANOUT_MAX_PEERS)
         );
     }
 }
