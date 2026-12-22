@@ -30,7 +30,9 @@ async fn detect_environment() -> EnvironmentInfo {
 }
 
 #[tauri::command]
-async fn open_validator_onboarding(container_name: Option<String>) -> Result<(), String> {
+async fn open_validator_onboarding(
+    container_name: Option<String>,
+) -> Result<Option<String>, String> {
     runtime::open_validator_onboarding(container_name.as_deref())
         .await
         .map_err(|error| format!("{error:#}"))

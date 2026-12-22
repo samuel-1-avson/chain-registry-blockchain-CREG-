@@ -509,7 +509,7 @@ export const desktopApi = {
     invoke<ExportResult>("export_logs", { kind, id, tail }),
   createSupportBundle: () => invoke<ExportResult>("create_support_bundle"),
   openValidatorOnboarding: (containerName?: string) =>
-    invoke<void>("open_validator_onboarding", { containerName }),
+    invoke<string | null>("open_validator_onboarding", { containerName }),
   getR7RuntimeStatus: () => invoke<R7RuntimeStatus[]>("get_r7_runtime_status"),
   getR7Admission: () => invoke<R7AdmissionRow[]>("get_r7_admission"),
   resolveRuntimeTarget: (args: {

@@ -649,23 +649,28 @@ fn normalize_address(address: &str) -> Result<String, ApiError> {
     Ok(address.to_ascii_lowercase())
 }
 
+async fn get_json<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    node: &Url,
+    path: &str,
+) -> Result<T> {
+    Ok(client
+        .get(node.join(path)?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
 impl Enrollment {
     async fn get<T: serde::de::DeserializeOwned>(&self, node: &Url, path: &str) -> Result<T> {
-        Ok(self
-            .client
-            .get(node.join(path)?)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        get_json(&self.client, node, path).await
     }
 
     async fn network_stats(&self) -> Result<ChainStats> {
         let stats: ChainStats = self.get(&self.network, "/v1/public/chain/stats").await?;
-        if stats.chain_id != self.config.chain_id || !stats.spec_signature_verified {
-            bail!("The selected node is not serving the signed R7 network");
-        }
+        require_r7_network(&stats, &self.config.chain_id)?;
         Ok(stats)
     }
 
@@ -698,12 +703,16 @@ impl Enrollment {
     }
 
     async fn certified_identity(&self, lookup: &str) -> Result<Option<ValidatorIdentity>> {
-        let response = self
-            .client
-            .get(
-                self.network
-                    .join(&format!("/v1/public/validators/{lookup}"))?,
-            )
+        Self::fetch_certified_identity(&self.client, &self.network, lookup).await
+    }
+
+    async fn fetch_certified_identity(
+        client: &Client,
+        network: &Url,
+        lookup: &str,
+    ) -> Result<Option<ValidatorIdentity>> {
+        let response = client
+            .get(network.join(&format!("/v1/public/validators/{lookup}"))?)
             .send()
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
@@ -776,19 +785,17 @@ impl Enrollment {
         network_height: u64,
         admitted: bool,
     ) -> &'static str {
-        let (stats, health) = tokio::join!(
-            self.get::<ChainStats>(local_node, "/v1/public/chain/stats"),
-            self.get::<LocalHealth>(local_node, "/v1/health")
-        );
-        let (Ok(stats), Ok(health)) = (stats, health) else {
-            return LOCAL_NODE_UNAVAILABLE;
-        };
-        if stats.chain_id != self.config.chain_id
-            || !stats.spec_signature_verified
-            || health.node_id != self.config.node_id
+        let (stats, health) = match inspect_local_r7(
+            &self.client,
+            local_node,
+            &self.config.chain_id,
+            &self.config.node_id,
+        )
+        .await
         {
-            return LOCAL_NODE_MISMATCH;
-        }
+            Ok(details) => details,
+            Err(status) => return status,
+        };
         if stats.validator_set_sync_state != "synced"
             || stats.finalized_height < network_height
             || stats.peer_count == 0
@@ -1296,6 +1303,31 @@ fn app(state: Enrollment) -> Router {
         .with_state(state)
 }
 
+fn require_r7_network(stats: &ChainStats, expected_chain: &str) -> Result<()> {
+    anyhow::ensure!(
+        stats.chain_id == expected_chain && stats.spec_signature_verified,
+        "The selected node is not serving the signed R7 network"
+    );
+    Ok(())
+}
+
+async fn inspect_local_r7(
+    client: &Client,
+    local_node: &Url,
+    expected_chain: &str,
+    expected_node_id: &str,
+) -> Result<(ChainStats, LocalHealth), &'static str> {
+    let (stats, health) = tokio::try_join!(
+        get_json::<ChainStats>(client, local_node, "/v1/public/chain/stats"),
+        get_json::<LocalHealth>(client, local_node, "/v1/health")
+    )
+    .map_err(|_| LOCAL_NODE_UNAVAILABLE)?;
+    if require_r7_network(&stats, expected_chain).is_err() || health.node_id != expected_node_id {
+        return Err(LOCAL_NODE_MISMATCH);
+    }
+    Ok((stats, health))
+}
+
 pub async fn run(
     node_id: Option<String>,
     key_file: Option<PathBuf>,
@@ -1310,16 +1342,49 @@ pub async fn run(
     }
     let storage_id = node_id.as_deref().unwrap_or(DEFAULT_NODE_ID);
     validate_node_id(storage_id)?;
-    let network = node_origin(node_url.as_deref().unwrap_or(R7_API), false)?;
+    let network = node_origin(
+        node_url
+            .as_deref()
+            .context("Select an R7 node with --node-url")?,
+        false,
+    )?;
     let local_node = node_origin(local_node_url.as_deref().unwrap_or(LOCAL_NODE), true)?;
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let spec: ChainSpec = serde_json::from_str(R7_SPEC)?;
+    spec.verify_signature(R7_SIGNATURE.trim(), R7_SPEC_SIGNER)
+        .context("The bundled R7 chain specification could not be verified")?;
+    let stats: ChainStats = get_json(&client, &network, "/v1/public/chain/stats").await?;
+    // Check before loading or creating keys, binding a listener or starting the wallet flow.
+    require_r7_network(&stats, &spec.chain_id)?;
+    let certified = if manage_existing {
+        let selected = node_id
+            .as_deref()
+            .filter(|_| local_node_url.is_some())
+            .context("Managing an existing validator requires its node ID and local HTTP URL")?;
+        inspect_local_r7(&client, &local_node, &spec.chain_id, selected)
+            .await
+            .map_err(|status| {
+                anyhow::anyhow!("Could not verify the selected local R7 node: {status}")
+            })?;
+        let binding = Enrollment::fetch_certified_identity(&client, &network, selected).await?;
+        anyhow::ensure!(
+            binding
+                .as_ref()
+                .is_none_or(|binding| binding.node_id == selected),
+            "The network returned a different certified node ID"
+        );
+        binding
+    } else {
+        None
+    };
     let key_path = match &key_file {
         Some(path) => path.clone(),
         None if node_id.is_none() => runtime_key_path(storage_id)?.with_file_name("onboarding.key"),
         None => runtime_key_path(storage_id)?,
     };
-    if manage_existing && (node_id.is_none() || local_node_url.is_none()) {
-        bail!("Managing an existing validator requires its node ID and local HTTP URL");
-    }
     let key = runtime_key(&key_path, key_file.is_none() && !manage_existing)?;
     let node_id = node_id.unwrap_or_else(|| {
         format!(
@@ -1329,6 +1394,15 @@ pub async fn run(
     });
     let mut config = browser_config(node_id, &key)?;
     config.manage_existing = manage_existing;
+    if let Some(binding) = certified {
+        anyhow::ensure!(
+            config
+                .public_key
+                .eq_ignore_ascii_case(&binding.ed25519_pubkey),
+            "The local key file does not match the certified public key for {}",
+            config.node_id
+        );
+    }
     // ADR-017: a new or existing validator gets an independent ML-DSA-44 seed
     // and proves possession of it with its registration. A rotation keeps the
     // current seed and registers a new one next to it.
@@ -1357,10 +1431,7 @@ pub async fn run(
         signing_key: Arc::new(key),
         pq_binding: Some(Arc::new(pq_binding)),
         pq_rotation: None,
-        client: Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .build()?,
+        client,
         network,
         local_node,
         config,
@@ -1371,44 +1442,22 @@ pub async fn run(
         launcher,
         launch_status: Arc::new(Mutex::new("idle")),
     };
-    if manage_existing {
-        let (network, local_status, binding) = tokio::join!(
-            state.network_stats(),
-            state.local_status(&state.local_node, 0, false),
-            state.certified_identity(&state.config.node_id),
-        );
-        network?;
-        anyhow::ensure!(
-            !matches!(local_status, LOCAL_NODE_UNAVAILABLE | LOCAL_NODE_MISMATCH),
-            "Could not verify the selected local R7 node"
-        );
-        if let Some(binding) = binding? {
-            anyhow::ensure!(
-                state
-                    .config
-                    .public_key
-                    .eq_ignore_ascii_case(&binding.ed25519_pubkey),
-                "The local key file does not match the certified public key for {}",
-                state.config.node_id
-            );
-        }
-        if rotate_pq_key {
-            let current_seed = runtime_seed(&current_pq_path, false, "current ML-DSA-44 seed")?;
-            let certified = state.certified_pq_pubkey(&state.config.node_id).await?;
-            let binding = state
-                .pq_binding
-                .as_deref()
-                .context("missing ML-DSA-44 key binding")?;
-            let rotation = pq_key_rotation(
-                &state.signing_key,
-                &current_seed,
-                certified.as_deref(),
-                binding,
-                &state.config.node_id,
-                &state.config.chain_id,
-            )?;
-            state.pq_rotation = Some(Arc::new(rotation));
-        }
+    if rotate_pq_key {
+        let current_seed = runtime_seed(&current_pq_path, false, "current ML-DSA-44 seed")?;
+        let certified = state.certified_pq_pubkey(&state.config.node_id).await?;
+        let binding = state
+            .pq_binding
+            .as_deref()
+            .context("missing ML-DSA-44 key binding")?;
+        let rotation = pq_key_rotation(
+            &state.signing_key,
+            &current_seed,
+            certified.as_deref(),
+            binding,
+            &state.config.node_id,
+            &state.config.chain_id,
+        )?;
+        state.pq_rotation = Some(Arc::new(rotation));
     }
     let url = format!("{}/#{}", state.origin, state.session);
     if !no_browser {
@@ -1689,6 +1738,58 @@ mod tests {
     use super::*;
     use ed25519_dalek::Verifier;
     use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn rejects_the_wrong_managed_node_before_loading_key_files() {
+        let spec: ChainSpec = serde_json::from_str(R7_SPEC).unwrap();
+        let router = Router::new()
+            .route(
+                "/v1/public/chain/stats",
+                get(move || {
+                    let chain_id = spec.chain_id.clone();
+                    async move {
+                        Json(json!({
+                            "chain_id": chain_id, "spec_signature_verified": true,
+                            "finalized_height": 5, "peer_count": 2,
+                            "validator_set_sync_state": "synced"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/health",
+                get(|| async {
+                    Json(json!({
+                        "node_id": "different-validator", "is_validator": true,
+                        "sandbox": { "isolated": true, "dev_bypass": false, "degraded": false },
+                        "sync": { "lag_blocks": 0 }
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let error = run(
+            Some("selected-validator".into()),
+            Some(dir.path().join("missing")),
+            Some(origin.clone()),
+            Some(origin),
+            true,
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        server.abort();
+        assert!(
+            error
+                .to_string()
+                .contains("Could not verify the selected local R7 node"),
+            "{error:#}"
+        );
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
 
     #[test]
     fn discovers_only_the_matching_docker_loopback_port() {

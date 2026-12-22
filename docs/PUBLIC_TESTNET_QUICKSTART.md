@@ -176,13 +176,16 @@ https://explorer.testnet.cregnet.dev
 > active set. See [VALIDATOR_ONBOARDING_R9.md](./VALIDATOR_ONBOARDING_R9.md)
 > and [operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md).
 
-The high-level steps for an independent operator are:
+Start with `creg validator preflight`. It verifies the signed R9.1 profile and
+compares the public API's self-reported network stats to the expected values.
+It also checks your workstation without creating keys, opening a wallet, or
+requesting admission. Then follow these steps on a validator host:
 
 1. **Prepare a fresh hybrid identity** — generate new Ed25519 **and** ML-DSA-44
    seed files with `validator_pq_keytool` (hybrid signatures are mandatory from
-   height 1), run `bind --node-id <id> --chain-id creg-r9-testnet-2026-12-21`
-   and verify `ok`; derive a fresh EVM `eth_address`. Never reuse R7 keys or a
-   publisher key.
+   height 1). [Bind both seed files to your agreed node ID](./VALIDATOR_ONBOARDING_R9.md#phase-1--generate-the-hybrid-validator-identity),
+   use that same ID for `CREG_NODE_ID`, and derive a fresh EVM `eth_address`.
+   Never reuse R7 keys or a publisher key.
 2. **Sync a candidate** with the R9.1 image pinned by digest
    (`ghcr.io/samuel-1-avson/creg-node@sha256:18b3f59b9c852cbc56bbf38cc24877a541e7f1a0036ee63d10b29fc9b54f5d6d`),
    real nsjail/gVisor sandbox, loopback-local Kubo, operator-provided P2P
