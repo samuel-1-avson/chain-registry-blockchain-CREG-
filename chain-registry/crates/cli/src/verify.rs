@@ -228,7 +228,7 @@ pub async fn run(
             }
             // Keep the typed error (a bail! would flatten it into a string and
             // the caller could no longer recognise the stale-tip case).
-            return Err(err.context("Light-client verification failed"));
+            Err(err.context("Light-client verification failed"))
         }
     }
 }
