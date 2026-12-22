@@ -52,6 +52,24 @@ The node exposes Prometheus metrics at `GET /metrics`
    `testnet/gcp/verify-monitoring.ps1`. Prometheus listens on `127.0.0.1:9090`
    on the edge VM (use IAP SSH port-forward to browse).
 
+### R9.1 public metrics-history notes (2026-12-22)
+
+- Public edge `/metrics` intentionally stays **404** (ADR-019 ECA-39); do not
+  proxy raw node metrics through the edge. Public observation uses
+  `GET /v1/public/metrics/history?range={5m,30m,1h,6h,24h,7d}`.
+- The history handler reads Prometheus through `CREG_PROMETHEUS_URL`. On R9.1
+  the public API node points it at an edge-internal `/prom-internal/*` query
+  path allowlisted to that node's source address only (404 from every other
+  client). The edge Prometheus scrapes the public API node's authenticated
+  `/metrics` with a root-only token file and attaches labels `chain_id`,
+  `network_genesis_hash` (the signed-spec commitment, lowercase, no `0x`), and
+  `metrics_source="explorer-primary"`. Without those labels the history
+  endpoint returns 503/empty even when Prometheus is reachable.
+- Validator `CREG_P2P_SEEDS` entries must include `/p2p/<peer_id>`. Bare
+  `/ip4/<ip>/tcp/9001` seeds cause the 10 s re-dial loop to redial connected
+  peers and flood `P2P Outgoing connection error` logs (see the 2026-12-22 R9.1
+  network audit, §11).
+
 ### Alerts (see `creg-alerts.yml`)
 Node down, block production stalled (15m), PBFT quorum at risk
 (`active_validators < 2`), L2 reorg observed, L1 sync degraded/errored/reorg-
