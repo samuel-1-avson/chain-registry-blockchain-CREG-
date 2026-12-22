@@ -11,7 +11,7 @@ These documents explain how the system functions conceptually, architecturally, 
 | Document | Description | Target Audience |
 |:---|:---|:---|
 | **[CREG-COMPLETE-DOCUMENTATION.md](./CREG-COMPLETE-DOCUMENTATION.md)** | **Complete Documentation (start here):** system architecture, workflow, blockchain structure, consensus, validator architecture, tokenomics, publisher / validator / consumer flows, security model, status and roadmap. Every capability is tagged Live, Built, Design or Retired. | Everyone |
-| **[CREG-DEEP-DIVE-AUDIT-2026-11-14.md](./CREG-DEEP-DIVE-AUDIT-2026-11-14.md)** | **Current audit:** live state, findings register (AUD-01…27), ratings and the recommended implementation route. | Maintainers, Auditors |
+| **[CREG-DEEP-DIVE-AUDIT-2026-11-14.md](./CREG-DEEP-DIVE-AUDIT-2026-11-14.md)** | **Earlier deep-dive audit (2026-11-14; predates R9.1):** findings register (AUD-01…27), ratings and the recommended implementation route. See [R9.1 network audit](./operations/R9_1_NETWORK_AUDIT_2026-12-22.md) for the current live snapshot. | Maintainers, Auditors |
 | **[USER_AND_SYSTEM_WORKFLOW_GUIDE.md](./USER_AND_SYSTEM_WORKFLOW_GUIDE.md)** | **Workflow Guide (predates R7; see its status notice):** walkthroughs for running a validator node and publishing packages. | Developers, Operators, Stakeholders |
 | **[REMOTE_INSTALLATION_GUIDE.md](./REMOTE_INSTALLATION_GUIDE.md)** | **Universal Remote Installation:** 1-line curl/powershell scripts, precompiled binaries, and Docker shims for external machines. | All External Users & Operators |
 | **[DEEP_SYSTEM_ANALYSIS_AND_PROGRESS_REPORT.md](./archive/DEEP_SYSTEM_ANALYSIS_AND_PROGRESS_REPORT.md)** (archived 2026-09-19) | **System Audit & Scorecard (Rating: 9.7/10):** Full architectural review, pros/cons, rating matrix, and subsystem deep dives. | Architects, Security Auditors |
@@ -41,9 +41,12 @@ Step-by-step guides for external community operators to run nodes, stake tokens,
 
 | Document | Role | Primary Commands |
 |:---|:---|:---|
-| **[VALIDATOR_ONBOARDING_CHECKLIST.md](./VALIDATOR_ONBOARDING_CHECKLIST.md)** | **Validator Operators:** Prerequisites, hardware sizing, 100 tCREG staking, and dual-key registration. | `creg stake`, `./testnet/start-external-validator.sh` |
+| **[PUBLISHER_ONBOARDING_R9.md](./PUBLISHER_ONBOARDING_R9.md)** | **Package Publishers (R9.1, verified live):** key generation, Sepolia staking, local Kubo, publish, status, pilot evidence and troubleshooting. | `creg stake`, `creg publish`, `creg status` |
+| **[VALIDATOR_ONBOARDING_R9.md](./VALIDATOR_ONBOARDING_R9.md)** | **Validator Operators (R9.1):** hybrid Ed25519 + ML-DSA-44 keys, candidate sync, cohort terms, quorum-certified set transition, verification and operating rules. | `validator_pq_keytool`, `POST /v1/validator/set-transitions` |
+| **[VALIDATOR_ONBOARDING_CHECKLIST.md](./VALIDATOR_ONBOARDING_CHECKLIST.md)** | **Validator Operators (legacy R7 checklist):** prerequisites, hardware sizing, L1 staking and dual-key registration; use the R9 guide for current admission. | `creg stake`, `./testnet/start-external-validator.sh` |
 | **[operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md)** | **Validator Operators:** Adding or rotating a live validator with a quorum-certified `AuthenticatedValidatorSetSnapshot` (no re-signed chain spec). | `POST /v1/validator/set-transitions` |
-| **[PUBLIC_TESTNET_QUICKSTART.md](./PUBLIC_TESTNET_QUICKSTART.md)** | **Package Developers:** Publishing packages, testing the CLI, and checking the explorer. | `creg publish`, `creg install` |
+| **[PUBLIC_TESTNET_QUICKSTART.md](./PUBLIC_TESTNET_QUICKSTART.md)** | **Package Developers & Operators:** R9.1 quick reference for publishing, testing the CLI, faucet, explorer and validator links. | `creg publish`, `creg install`, `creg stake` |
+| **[operations/R9_1_NETWORK_AUDIT_2026-12-22.md](./operations/R9_1_NETWORK_AUDIT_2026-12-22.md)** | **Operators & Auditors:** Live R9.1 snapshot — five-validator health, consensus/signing evidence, transition, packages, services, log audit and prioritized findings. | Read-only audit evidence |
 | **[WITNESS_OPERATOR_ONBOARDING.md](./WITNESS_OPERATOR_ONBOARDING.md)** | **Witness Operators:** Independent tree head consistency checking to prevent split-view attacks. | `creg witness run` |
 | **[WITNESS_KEY_CEREMONY.md](./WITNESS_KEY_CEREMONY.md)** | **Key Ceremony:** Cryptographic key generation standards for log signers and witnesses. | Ed25519 ceremony protocols |
 | **[WALLET_KEY_DERIVATION.md](./WALLET_KEY_DERIVATION.md)** | **Key Standards:** Differences between secp256k1 EVM wallets and Ed25519 consensus keys. | Key separation standards |
