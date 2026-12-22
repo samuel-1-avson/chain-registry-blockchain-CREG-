@@ -42,6 +42,7 @@ Step-by-step guides for external community operators to run nodes, stake tokens,
 | Document | Role | Primary Commands |
 |:---|:---|:---|
 | **[VALIDATOR_ONBOARDING_CHECKLIST.md](./VALIDATOR_ONBOARDING_CHECKLIST.md)** | **Validator Operators:** Prerequisites, hardware sizing, 100 tCREG staking, and dual-key registration. | `creg stake`, `./testnet/start-external-validator.sh` |
+| **[operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md)** | **Validator Operators:** Adding or rotating a live validator with a quorum-certified `AuthenticatedValidatorSetSnapshot` (no re-signed chain spec). | `POST /v1/validator/set-transitions` |
 | **[PUBLIC_TESTNET_QUICKSTART.md](./PUBLIC_TESTNET_QUICKSTART.md)** | **Package Developers:** Publishing packages, testing the CLI, and checking the explorer. | `creg publish`, `creg install` |
 | **[WITNESS_OPERATOR_ONBOARDING.md](./WITNESS_OPERATOR_ONBOARDING.md)** | **Witness Operators:** Independent tree head consistency checking to prevent split-view attacks. | `creg witness run` |
 | **[WITNESS_KEY_CEREMONY.md](./WITNESS_KEY_CEREMONY.md)** | **Key Ceremony:** Cryptographic key generation standards for log signers and witnesses. | Ed25519 ceremony protocols |
