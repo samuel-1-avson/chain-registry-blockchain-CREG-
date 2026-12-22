@@ -176,11 +176,12 @@ enum Commands {
         json: bool,
     },
 
-    /// Publish a package to the pending pool.
+    /// Publish a package: validate the tarball and authorization locally, save
+    /// and announce it on IPFS, then sign and submit it to the pending pool.
     Publish {
         /// Path to the tarball.
         tarball: std::path::PathBuf,
-        /// Path to the package manifest TOML/JSON.
+        /// Path to the package manifest JSON (optional).
         #[arg(short, long)]
         manifest: Option<std::path::PathBuf>,
         /// Path to file containing publisher's Ed25519 private key (hex-encoded).
@@ -193,7 +194,9 @@ enum Commands {
         /// Experimental threshold encryption (requires CREG_SHIELDED_PUBLISH_ENABLED on CLI and node).
         #[arg(long, hide = true)]
         shield: bool,
-        /// Publisher EVM address with active on-chain stake.
+        /// Publisher EVM address with active on-chain stake. The EVM signing
+        /// key (CREG_PUBLISHER_EVM_KEY / CREG_PUBLISHER_EVM_SIGNATURE) must
+        /// control this address.
         /// Defaults to active profile wallet address if omitted.
         #[arg(long, env = "CREG_PUBLISHER_ADDRESS")]
         publisher_address: Option<String>,

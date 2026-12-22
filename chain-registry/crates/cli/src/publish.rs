@@ -185,6 +185,129 @@ fn load_namespace_authority_material() -> Result<(
     Ok((proof, certificate))
 }
 
+/// Derive the Ethereum address controlled by a secp256k1 private key without
+/// sending the key anywhere. Used to catch a `--publisher-address` / EVM-key
+/// mismatch before the package is uploaded.
+fn evm_address_from_private_key(private_key_hex: &str) -> Result<String> {
+    use k256::ecdsa::SigningKey;
+
+    let key_bytes = hex::decode(
+        private_key_hex
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
+    )
+    .context("CREG_PUBLISHER_EVM_KEY must be hex")?;
+    let signing_key = SigningKey::from_slice(&key_bytes)
+        .context("CREG_PUBLISHER_EVM_KEY is not a valid secp256k1 key")?;
+    let public_key = signing_key.verifying_key().to_encoded_point(false);
+    let digest = Keccak256::digest(&public_key.as_bytes()[1..]);
+    Ok(format!("0x{}", hex::encode(&digest[12..])))
+}
+
+/// Pure check used by the early preflight and unit tests.
+fn validate_publisher_evm_proof_inputs(
+    publisher_address: &str,
+    authorization_version: u16,
+    private_key_hex: Option<&str>,
+    external_signature: Option<&str>,
+) -> Result<()> {
+    if authorization_version != 4 {
+        return Ok(());
+    }
+    let key = private_key_hex
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let signature = external_signature
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    match (key, signature) {
+        (None, None) => bail!(
+            "Publisher authorization v4 requires an EVM proof-of-possession. Set \
+             CREG_PUBLISHER_EVM_KEY to the 32-byte hex private key of the staking EOA, or \
+             CREG_PUBLISHER_EVM_SIGNATURE to a signature produced by that EOA. The address \
+             must match --publisher-address / CREG_PUBLISHER_ADDRESS and hold at least the \
+             minimum stake on the configured staking contract."
+        ),
+        (Some(key), _) => {
+            let derived = evm_address_from_private_key(key)?;
+            if !derived.eq_ignore_ascii_case(publisher_address) {
+                bail!(
+                    "CREG_PUBLISHER_EVM_KEY derives EVM address {derived}, but the publisher \
+                     address is {publisher_address}. Use the private key of the same EOA passed \
+                     as --publisher-address / CREG_PUBLISHER_ADDRESS; that is the address whose \
+                     tCREG stake admission checks."
+                );
+            }
+        }
+        (None, Some(_)) => {
+            // Signature was produced elsewhere (KMS/hardware wallet); the node
+            // recovers the signer and compares it with publisher_address.
+        }
+    }
+    Ok(())
+}
+
+fn preflight_publisher_evm_proof(
+    publisher_address: &str,
+    authorization_version: u16,
+) -> Result<()> {
+    let key = std::env::var("CREG_PUBLISHER_EVM_KEY").ok();
+    let signature = std::env::var("CREG_PUBLISHER_EVM_SIGNATURE").ok();
+    validate_publisher_evm_proof_inputs(
+        publisher_address,
+        authorization_version,
+        key.as_deref(),
+        signature.as_deref(),
+    )
+}
+
+/// Ask the local Kubo daemon to publish a DHT provider record for the CID as
+/// soon as the bytes are pinned, so validators can fetch them during admission.
+/// Failure is reported clearly but is not fatal: Kubo's reprovider and a
+/// manual `routing/provide` call can still announce it later.
+async fn announce_ipfs_cid(ipfs_base: &str, cid: &str) {
+    let url = format!(
+        "{}/api/v0/routing/provide?arg={}",
+        ipfs_base.trim_end_matches('/'),
+        urlencoding::encode(cid)
+    );
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            println!("  ⚠ Could not build IPFS announce client: {error}");
+            return;
+        }
+    };
+    match client.post(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            println!("  ✓ Provider record announced to the IPFS DHT");
+            tracing::debug!(cid = %cid, "IPFS routing/provide succeeded");
+        }
+        Ok(resp) => {
+            println!(
+                "  ⚠ IPFS provider announce returned HTTP {}. The CID is pinned locally; announce it manually:\n    curl -s -X POST \"{}/api/v0/routing/provide?arg={}\"",
+                resp.status(),
+                ipfs_base.trim_end_matches('/'),
+                urlencoding::encode(cid)
+            );
+            tracing::warn!(cid = %cid, status = %resp.status(), "IPFS routing/provide returned non-success");
+        }
+        Err(error) => {
+            println!(
+                "  ⚠ Could not announce IPFS provider record ({error}). The CID is pinned locally; announce it manually:\n    curl -s -X POST \"{}/api/v0/routing/provide?arg={}\"",
+                ipfs_base.trim_end_matches('/'),
+                urlencoding::encode(cid)
+            );
+            tracing::warn!(cid = %cid, %error, "IPFS routing/provide failed");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     tarball_path: &Path,
@@ -208,7 +331,9 @@ pub async fn run(
         );
     }
 
-    // ── 1. Read and hash the tarball ─────────────────────────────────────────
+    println!("  [1/5] Local preflight (tarball, manifest, publisher authorization)");
+
+    // ── 1. Read, hash and validate the package before touching IPFS ───────────
     let tarball_bytes = std::fs::read(tarball_path)
         .with_context(|| format!("Cannot read tarball: {}", tarball_path.display()))?;
 
@@ -216,48 +341,40 @@ pub async fn run(
     println!("  tarball:  {}", tarball_path.display());
     println!("  sha256:   {}", content_hash);
 
-    // ── 2. Pin to IPFS (via local IPFS daemon or fleet gateway) ───────────────
-    let ipfs_base = crate::config_file::effective_ipfs_url(ipfs_url);
-    let pb = create_progress_bar(tarball_bytes.len() as u64, "Uploading to IPFS");
-    let ipfs_cid = pin_to_ipfs_with_progress(&tarball_bytes, &ipfs_base, &pb).await?;
-    best_effort_pin_add(&ipfs_base, &ipfs_cid).await;
-    pb.finish_with_message("✓ Upload complete");
-    println!("  IPFS CID: {}", ipfs_cid);
+    let pkg_id = detect_package_id(&tarball_bytes).context(
+        "Package preflight failed: expected a .tgz/.tar.gz containing package.json, \
+         pyproject.toml, or Cargo.toml",
+    )?;
+    println!("  package:  {}", pkg_id.canonical());
 
-    // ── 2.5. Optional Encryption (Shielding) ─────────────────────────────────
-    let mut final_ipfs_cid = ipfs_cid.clone();
-    let mut key_bundle = None;
-
-    if shield {
-        println!("  Shielding package with AES-256-GCM...");
-        let (encrypted_bytes, bundle) = encrypt_for_validators(&tarball_bytes)?;
-
-        let pb_shield =
-            create_progress_bar(encrypted_bytes.len() as u64, "Uploading encrypted shield");
-        final_ipfs_cid =
-            pin_to_ipfs_with_progress(&encrypted_bytes, &ipfs_base, &pb_shield).await?;
-        best_effort_pin_add(&ipfs_base, &final_ipfs_cid).await;
-        pb_shield.finish_with_message("✓ Shield upload complete");
-
-        key_bundle = Some(bundle);
-        println!("  Shielded CID: {}", final_ipfs_cid);
-    }
-
-    // ── 3. Load manifest (or use defaults) ───────────────────────────────────
     let manifest: PackageManifest = match manifest_path {
         Some(p) => {
-            let raw = std::fs::read_to_string(p)?;
-            serde_json::from_str(&raw)?
+            let raw = std::fs::read_to_string(p)
+                .with_context(|| format!("Cannot read manifest: {}", p.display()))?;
+            serde_json::from_str(&raw)
+                .with_context(|| format!("Invalid manifest JSON: {}", p.display()))?
         }
         None => PackageManifest::default(),
     };
-
-    // ── 4. Parse package identity from tarball ────────────────────────────────
-    let pkg_id = detect_package_id(&tarball_bytes)?;
-    println!("  package:  {}", pkg_id.canonical());
-
     let manifest_hash_hex =
         common::sha256_hex(&serde_json::to_vec(&manifest).context("Failed to serialize manifest")?);
+
+    let configured_authorization_version = if publisher_authorization_config.is_some() {
+        4
+    } else {
+        0
+    };
+    preflight_publisher_evm_proof(&publisher_address, configured_authorization_version)?;
+    let (primary_pubkey, signers) = load_publisher_signers(
+        privkey_hex,
+        extra_privkeys,
+        configured_authorization_version,
+    )?;
+    let publisher_pubkeys: Vec<String> = signers.iter().map(|(key, _)| key.clone()).collect();
+    let threshold = if publisher_pubkeys.len() >= 2 { 2 } else { 1 };
+    // Optional PGP material is hashed into publisher authorization v4.
+    let (pgp_signature, pgp_public_key) = sign_with_pgp_if_configured(&tarball_bytes)?;
+
     let (
         publisher_chain_id,
         publisher_genesis_hash,
@@ -288,14 +405,38 @@ pub async fn run(
     let source_hash = std::env::var("CREG_SOURCE_HASH").unwrap_or_else(|_| content_hash.clone());
     let (ownership_proof, namespace_authority_certificate) = namespace_authority_material;
 
-    // Optional PGP material is hashed into publisher authorization v4.
-    let (pgp_signature, pgp_public_key) = sign_with_pgp_if_configured(&tarball_bytes)?;
+    // ── 2. Save early to IPFS (add + pin + announce provider record) ──────────
+    println!("  [2/5] Saving package to IPFS (add + pin + provide)");
+    let ipfs_base = crate::config_file::effective_ipfs_url(ipfs_url);
+    let pb = create_progress_bar(tarball_bytes.len() as u64, "Uploading to IPFS");
+    let ipfs_cid = pin_to_ipfs_with_progress(&tarball_bytes, &ipfs_base, &pb).await?;
+    best_effort_pin_add(&ipfs_base, &ipfs_cid).await;
+    announce_ipfs_cid(&ipfs_base, &ipfs_cid).await;
+    pb.finish_with_message("✓ Upload complete");
+    println!("  IPFS CID: {}", ipfs_cid);
 
-    // ── 5. Sign with every publisher key (Ed25519, or hybrid under v4) ────────
-    let (primary_pubkey, signers) =
-        load_publisher_signers(privkey_hex, extra_privkeys, publisher_authorization_version)?;
-    let publisher_pubkeys: Vec<String> = signers.iter().map(|(key, _)| key.clone()).collect();
-    let threshold = if publisher_pubkeys.len() >= 2 { 2 } else { 1 };
+    // ── 2.5. Optional Encryption (Shielding) ─────────────────────────────────
+    let mut final_ipfs_cid = ipfs_cid.clone();
+    let mut key_bundle = None;
+
+    if shield {
+        println!("  Shielding package with AES-256-GCM...");
+        let (encrypted_bytes, bundle) = encrypt_for_validators(&tarball_bytes)?;
+
+        let pb_shield =
+            create_progress_bar(encrypted_bytes.len() as u64, "Uploading encrypted shield");
+        final_ipfs_cid =
+            pin_to_ipfs_with_progress(&encrypted_bytes, &ipfs_base, &pb_shield).await?;
+        best_effort_pin_add(&ipfs_base, &final_ipfs_cid).await;
+        announce_ipfs_cid(&ipfs_base, &final_ipfs_cid).await;
+        pb_shield.finish_with_message("✓ Shield upload complete");
+
+        key_bundle = Some(bundle);
+        println!("  Shielded CID: {}", final_ipfs_cid);
+    }
+
+    // ── 3. Sign with every publisher key (Ed25519, or hybrid under v4) ────────
+    println!("  [3/5] Signing publisher authorization");
     let key_bundle_sha256 = key_bundle
         .as_ref()
         .map(|value| common::sha256_hex(value.as_bytes()))
@@ -403,6 +544,7 @@ pub async fn run(
         retired_publisher_zk_attestation();
 
     // ── 6. Submit via gRPC (Primary High-Speed Tunnel) ────────────────────────
+    println!("  [4/5] Submitting to node (gRPC streaming + REST fallback)");
     let grpc_url = resolve_grpc_url(node_url, grpc_url);
 
     println!("  Submitting via gRPC to {} ...", grpc_url);
@@ -499,6 +641,7 @@ pub async fn run(
     }
 
     // ── 7. Fallback to REST (Legacy) ──────────────────────────────────────────
+    println!("  [5/5] Submitting to node (REST)");
     let url = publisher_packages_url(node_url).to_string();
 
     let pb_submit = ProgressBar::with_draw_target(Some(0), ProgressDrawTarget::stderr());
@@ -541,10 +684,18 @@ pub async fn run(
 
         // Provide user-friendly error messages
         let error_msg = match status.as_u16() {
-            403 => "Insufficient stake. Stake 1 CREG as publisher: creg stake --amount 1 --role publisher --key-file <EOA_KEY>".to_string(),
+            403 => concat!(
+                "Publisher not authorized by admission. This normally means the EVM address ",
+                "has no active stake on the configured staking contract, or the proof-of-possession ",
+                "did not recover to that address. Approve and stake at least the minimum tCREG first:\n",
+                "  creg stake 1 --role publisher --staking-addr <contracts.staking> ",
+                "--token-addr <contracts.creg_token> --rpc-url <sepolia-rpc-url> --key-file <EOA_KEY>\n",
+                "Use the exact addresses from the signed chain spec, then retry with the same EOA's ",
+                "EVM key in CREG_PUBLISHER_EVM_KEY and --publisher-address."
+            ).to_string(),
             409 => "Package already exists. Use a different version.".to_string(),
             400 => format!("Invalid request: {}", body),
-            401 => "Unauthorized: Invalid signature or key.".to_string(),
+            401 => "Unauthorized: publisher signature or EVM proof-of-possession did not verify. Check --key-file, CREG_PUBLISHER_EVM_KEY/SIGNATURE, and --publisher-address.".to_string(),
             429 => "Rate limited. Please wait before submitting again.".to_string(),
             500..=599 => "Server error. Please try again later.".to_string(),
             _ => format!("HTTP {}: {}", status, body),
@@ -599,7 +750,7 @@ async fn pin_to_ipfs_with_progress(
     ipfs_base: &str,
     pb: &ProgressBar,
 ) -> Result<String> {
-    let add_url = format!("{}/api/v0/add", ipfs_base.trim_end_matches('/'));
+    let add_url = format!("{}/api/v0/add?pin=true", ipfs_base.trim_end_matches('/'));
 
     // We do not simulate progress here anymore. Instead, we let reqwest handle the actual network transfer.
     pb.set_style(
@@ -1058,39 +1209,50 @@ pub async fn sign_offline(
     let publisher_authorization_config = load_publisher_authorization_config()?;
     let namespace_authority_material = load_namespace_authority_material()?;
 
-    // 1. Read and hash the tarball
+    // 1. Local preflight before any IPFS upload
     let tarball_bytes = std::fs::read(tarball_path)
         .with_context(|| format!("Cannot read tarball: {}", tarball_path.display()))?;
     let content_hash = common::sha256_hex(&tarball_bytes);
 
-    // 2. Pin to IPFS (IPFS must still be available)
-    let ipfs_cid = pin_to_ipfs(&tarball_bytes, ipfs_url).await?;
-    let mut final_ipfs_cid = ipfs_cid.clone();
-    let mut key_bundle = None;
+    let pkg_id = detect_package_id(&tarball_bytes).context(
+        "Package preflight failed: expected a .tgz/.tar.gz containing package.json, \
+         pyproject.toml, or Cargo.toml",
+    )?;
 
-    if shield {
-        let (encrypted_bytes, bundle) = encrypt_for_validators(&tarball_bytes)?;
-        final_ipfs_cid = pin_to_ipfs(&encrypted_bytes, ipfs_url).await?;
-        key_bundle = Some(bundle);
-    }
-
-    // 3. Load manifest
     let manifest: PackageManifest = match manifest_path {
-        Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
+        Some(p) => {
+            let raw = std::fs::read_to_string(p)
+                .with_context(|| format!("Cannot read manifest: {}", p.display()))?;
+            serde_json::from_str(&raw)
+                .with_context(|| format!("Invalid manifest JSON: {}", p.display()))?
+        }
         None => PackageManifest::default(),
     };
-
-    // 4. Detect package identity
-    let pkg_id = detect_package_id(&tarball_bytes)?;
     let manifest_hash =
         common::sha256_hex(&serde_json::to_vec(&manifest).context("Failed to serialize manifest")?);
+
+    let configured_authorization_version = if publisher_authorization_config.is_some() {
+        4
+    } else {
+        0
+    };
+    preflight_publisher_evm_proof(&publisher_address, configured_authorization_version)?;
+    let (primary_pubkey, signers) = load_publisher_signers(
+        privkey_hex,
+        extra_privkeys,
+        configured_authorization_version,
+    )?;
+    let publisher_pubkeys: Vec<String> = signers.iter().map(|(key, _)| key.clone()).collect();
+    let threshold = if publisher_pubkeys.len() >= 2 { 2 } else { 1 };
+    let (pgp_signature, pgp_public_key) = sign_with_pgp_if_configured(&tarball_bytes)?;
+
     let (chain_id, genesis_hash, staking_contract, authorization_version) =
         match publisher_authorization_config {
             Some(config) => (
                 config.chain_id,
                 config.genesis_hash,
                 config.staking_contract,
-                4,
+                configured_authorization_version,
             ),
             None => (String::new(), String::new(), String::new(), 0),
         };
@@ -1109,13 +1271,25 @@ pub async fn sign_offline(
     };
     let source_hash = std::env::var("CREG_SOURCE_HASH").unwrap_or_else(|_| content_hash.clone());
     let (ownership_proof, namespace_authority_certificate) = namespace_authority_material;
-    let (pgp_signature, pgp_public_key) = sign_with_pgp_if_configured(&tarball_bytes)?;
 
-    // 5. Sign with every publisher key (Ed25519, or hybrid under v4)
-    let (primary_pubkey, signers) =
-        load_publisher_signers(privkey_hex, extra_privkeys, authorization_version)?;
-    let publisher_pubkeys: Vec<String> = signers.iter().map(|(key, _)| key.clone()).collect();
-    let threshold = if publisher_pubkeys.len() >= 2 { 2 } else { 1 };
+    // 2. Pin to IPFS (IPFS must still be available)
+    let ipfs_cid = pin_to_ipfs(&tarball_bytes, ipfs_url).await?;
+    announce_ipfs_cid(&crate::config_file::effective_ipfs_url(ipfs_url), &ipfs_cid).await;
+    let mut final_ipfs_cid = ipfs_cid.clone();
+    let mut key_bundle = None;
+
+    if shield {
+        let (encrypted_bytes, bundle) = encrypt_for_validators(&tarball_bytes)?;
+        final_ipfs_cid = pin_to_ipfs(&encrypted_bytes, ipfs_url).await?;
+        announce_ipfs_cid(
+            &crate::config_file::effective_ipfs_url(ipfs_url),
+            &final_ipfs_cid,
+        )
+        .await;
+        key_bundle = Some(bundle);
+    }
+
+    // 3. Sign with every publisher key (Ed25519, or hybrid under v4)
     let key_bundle_sha256 = key_bundle
         .as_ref()
         .map(|value| common::sha256_hex(value.as_bytes()))
@@ -1323,10 +1497,52 @@ fn resolve_grpc_url(node_url: Option<&str>, grpc_url: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_package_id, load_publisher_signers, package_id_from_pyproject,
-        publisher_authorization_config, publisher_packages_url, resolve_grpc_url,
-        retired_publisher_zk_attestation, sign_publisher_keyset,
+        detect_package_id, evm_address_from_private_key, load_publisher_signers,
+        package_id_from_pyproject, publisher_authorization_config, publisher_packages_url,
+        resolve_grpc_url, retired_publisher_zk_attestation, sign_publisher_keyset,
+        validate_publisher_evm_proof_inputs,
     };
+
+    fn test_evm_key_hex() -> String {
+        hex::encode([
+            0xacu8, 0x09, 0x74, 0xbe, 0xc3, 0x9a, 0x17, 0xe3, 0x6b, 0xa4, 0xa6, 0xb4, 0xd2, 0x38,
+            0xff, 0x94, 0x4b, 0xac, 0xb4, 0x78, 0xcb, 0xed, 0x5e, 0xfc, 0xae, 0x78, 0x4d, 0x7b,
+            0xf4, 0xf2, 0xff, 0x80,
+        ])
+    }
+
+    #[test]
+    fn evm_address_derivation_matches_known_secp256k1_key() {
+        assert_eq!(
+            evm_address_from_private_key(&test_evm_key_hex()).unwrap(),
+            "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+        );
+    }
+
+    #[test]
+    fn publisher_v4_preflight_requires_and_matches_evm_proof() {
+        let key = test_evm_key_hex();
+        let address = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+
+        let missing = validate_publisher_evm_proof_inputs(address, 4, None, None)
+            .expect_err("missing proof must fail before upload");
+        assert!(missing.to_string().contains("EVM proof-of-possession"));
+
+        assert!(validate_publisher_evm_proof_inputs(address, 4, Some(&key), None).is_ok());
+        assert!(
+            validate_publisher_evm_proof_inputs(address, 4, None, Some("external-sig")).is_ok()
+        );
+        assert!(validate_publisher_evm_proof_inputs(address, 0, None, None).is_ok());
+
+        let mismatch = validate_publisher_evm_proof_inputs(
+            "0x0000000000000000000000000000000000000001",
+            4,
+            Some(&key),
+            None,
+        )
+        .expect_err("key/address mismatch must fail before upload");
+        assert!(mismatch.to_string().contains("derives EVM address"));
+    }
 
     /// ADR-017 §10.11: a v2 hybrid key file signs hybrid, binds its key id
     /// into the message and is identified by its Ed25519 half; an
