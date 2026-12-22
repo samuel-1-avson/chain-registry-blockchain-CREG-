@@ -845,6 +845,12 @@ pub(crate) fn rest_api_ready(app: &App) -> bool {
 
 pub(crate) fn apply_data_update(app: &mut App, update: DataUpdate) {
     match update {
+        DataUpdate::ValidatorPreflight(result) => match result {
+            Ok(summary) => app.push_toast(ToastKind::Info, summary),
+            Err(error) => {
+                app.push_toast(ToastKind::Error, format!("R9.1 preflight failed: {error}"))
+            }
+        },
         DataUpdate::Stats(stats) => {
             if stats.genesis_hash != app.stats.genesis_hash {
                 app.blocks.clear();

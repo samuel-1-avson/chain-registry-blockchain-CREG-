@@ -1076,7 +1076,7 @@ pub(crate) fn draw_operator(f: &mut Frame, app: &App, area: Rect) {
         ]));
         identity_lines.push(Line::from(vec![
             Span::styled("Action:    ", Style::default().fg(Theme::text_dim())),
-            Span::raw("Copy these values to the Web Explorer to register your identity."),
+            Span::raw("R9.1 admission needs an incumbent validator quorum."),
         ]));
     } else {
         identity_lines.push(Line::from(Span::styled(
@@ -1098,8 +1098,8 @@ pub(crate) fn draw_operator(f: &mut Frame, app: &App, area: Rect) {
     let commands = Paragraph::new(vec![
         Line::from("Browser explorer:  http://localhost:3007"),
         Line::from("Node health:        creg testnet status --node-url http://localhost:8080"),
-        Line::from("Join R7:            press : and select Join R7 as a validator"),
-        Line::from("CLI onboarding:     creg validator onboard"),
+        Line::from("R9.1 onboarding:    press : and select Check R9.1 validator onboarding"),
+        Line::from("CLI preflight:      creg validator preflight"),
         Line::from("Diagnostics:        press p for preflight, x to export a redacted report"),
     ])
     .block(

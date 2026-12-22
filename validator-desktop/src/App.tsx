@@ -85,6 +85,7 @@ export function App() {
   const admissionInFlight = useRef(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [onboardingStatus, setOnboardingStatus] = useState<string | null>(null);
+  const [preflightResult, setPreflightResult] = useState<{ text: string; failed: boolean } | null>(null);
   const [envError, setEnvError] = useState<string | null>(null);
 
   const [r7UpdatedAt, setR7UpdatedAt] = useState<number | null>(null);
@@ -217,12 +218,26 @@ export function App() {
     rememberNodeUrl(url);
   };
 
-  const openOnboarding = async (containerName?: string) => {
-    setBusy("Opening R7 onboarding…");
+  const runR91Preflight = async () => {
+    setBusy("Checking R9.1 candidate prerequisites…");
+    setPreflightResult(null);
+    try {
+      const report = await desktopApi.openValidatorOnboarding();
+      if (!report) throw new Error("The CLI did not return a preflight report.");
+      setPreflightResult({ text: report, failed: false });
+    } catch (error) {
+      setPreflightResult({ text: String(error), failed: true });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const openOnboarding = async (containerName: string) => {
+    setBusy("Starting legacy R7 management…");
     setOnboardingStatus(null);
     try {
       await desktopApi.openValidatorOnboarding(containerName);
-      setOnboardingStatus("R7 onboarding is open in your browser. Keep this window open while you complete the steps.");
+      setOnboardingStatus("The legacy R7 management session started. Check your browser. This does not enroll a validator on R9.1.");
     } catch (error) {
       setOnboardingStatus(String(error));
     } finally {
@@ -297,7 +312,20 @@ export function App() {
           {tab === "zones" && (
             <>
               <section className="card panel-stack">
-                <h2>Local R7 validators</h2>
+                <h2>Join the R9.1 testnet</h2>
+                <p>Run a read-only preflight to verify the signed chain spec, compare the public API’s reported network, and check this workstation. Run the validator on a supported Linux x86_64 host; this console does not start one.</p>
+                <p>Existing validators must approve your membership. Confirm any staking requirement with operators before using a wallet.</p>
+                <div>
+                  <button type="button" className="btn btn-primary" disabled={!isTauriRuntime() || Boolean(busy)} onClick={() => void runR91Preflight()}>
+                    Run R9.1 candidate preflight
+                  </button>
+                </div>
+                {preflightResult && (preflightResult.failed
+                  ? <p className="alert alert-warn" role="alert">{preflightResult.text}</p>
+                  : <pre role="status" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{preflightResult.text}</pre>)}
+              </section>
+              <section className="card panel-stack">
+                <h2>Legacy R7 local validators</h2>
                 {r7Error && (
                   <div className="alert alert-warn">
                     Refresh failed: {r7Error}
@@ -355,7 +383,7 @@ export function App() {
                                 <button type="button" className="btn"
                                   disabled={!node.health || Boolean(busy)}
                                   onClick={() => void openOnboarding(node.container_name)}>
-                                  Manage existing validator
+                                  Manage legacy R7 validator
                                 </button>
                                 <button type="button" className="btn" onClick={() => showValidatorLogs(node)}
                                   aria-label={`Show logs for ${node.node_id}`}>
@@ -378,16 +406,6 @@ export function App() {
                     ))}</ul>
                   </details>
                 )}
-                <div>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={!isTauriRuntime() || Boolean(busy)}
-                    onClick={() => void openOnboarding()}
-                  >
-                    Enroll a new validator
-                  </button>
-                </div>
               </section>
               <ZonesView
                 env={env}
