@@ -83,7 +83,7 @@ All four records return `verified`:
 
 | Canonical | Status | Notes |
 |---|---|---|
-| `npm:creg-pilot-hello@1.0.0` | verified | External-style pilot; block 4 (`0xb965a172…`), `published_at=2026-12-22T04:00:51.858925750Z` |
+| `npm:creg-pilot-hello@1.0.0` | verified | External-style pilot; block 4 (`0xb965a172…`), `published_at=2026-12-22T04:00:51.858925750+00:00` |
 | `npm:creg-self-test-benign@1.0.0` | verified | Internal self-test |
 | `npm:creg-self-test-benign@1.0.1` | verified | Internal self-test |
 | `npm:creg-self-test-benign@1.0.2` | verified | Internal self-test |
@@ -114,7 +114,7 @@ Pilot proof:
 ## 7. L1 / Sepolia posture
 
 - Validator-set sync: enabled, chain-authoritative, `synced`, last finalized
-  source block **12,387,443**, no error.
+  source block **12,387,443** (probe time; cursor advancing), no error.
 - Legacy L1 anchoring: `l1_block=0`, checkpointing disabled by the Phase 0 safety
   freeze (expected for R9.1).
 - Feature flags: `ml_validation=true`, `wasm_sandbox=true`,
@@ -122,7 +122,7 @@ Pilot proof:
   `zk_validation` disabled.
 - R9.1 contracts: staking `0x5F165997262589B80025A1D210Afcd9CFb404dAE`, tCREG
   token `0x28d9D64dC8D360Fb9f33D93E7986C5676A8750eb`; registry
-  `0x12df892e332dc6F472B21C1C04c717274a2B19e`; governance
+  `0x12df892e332dcf6F472B21C1C04c717274a2B19e`; governance
   `0x2D7cd8Ff9c8641aae6abaab3fd716c86156c0bcf`; reputation
   `0xE7f2C4B764D73c975c554c4E2d78E9e39bF364dD`.
 
