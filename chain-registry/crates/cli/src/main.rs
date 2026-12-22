@@ -204,6 +204,11 @@ enum Commands {
         /// IPFS API URL for upload/pin. Overrides `CREG_IPFS_URL` and config file.
         #[arg(long, env = "CREG_IPFS_URL")]
         ipfs_url: Option<String>,
+        /// Ethereum RPC URL for the early on-chain publisher stake preflight
+        /// (runs before any IPFS upload; when omitted, SEPOLIA_RPC_URL or
+        /// CREG_ETH_RPC is used if set, otherwise the check is skipped with a warning).
+        #[arg(long)]
+        rpc_url: Option<String>,
         /// Offline signing: produce a signed JSON file instead of
         /// submitting to the node.  Use `creg submit-signed <file>` later.
         #[arg(long)]
@@ -1379,6 +1384,7 @@ async fn run(cli: Cli) -> Result<()> {
             shield,
             publisher_address,
             ipfs_url,
+            rpc_url,
             offline,
         } => {
             let (key_str, resolved_publisher_address) = profile::resolve_publisher_credentials(
@@ -1403,6 +1409,7 @@ async fn run(cli: Cli) -> Result<()> {
                     shield,
                     ipfs_url.as_deref(),
                     &output_path,
+                    rpc_url.as_deref(),
                 )
                 .await?;
             } else {
@@ -1416,6 +1423,7 @@ async fn run(cli: Cli) -> Result<()> {
                     cli.grpc_url.as_deref(),
                     ipfs_url.as_deref(),
                     shield,
+                    rpc_url.as_deref(),
                 )
                 .await?;
             }

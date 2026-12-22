@@ -368,6 +368,9 @@ async fn run_basic(options: DoctorOptions<'_>) -> Result<()> {
         DoctorCheck::fail("Publisher key", false, key_msg)
     });
 
+    let stake_rpc = publisher_stake_rpc_url(&options);
+    checks.push(publisher_stake_check(stake_rpc.as_deref()).await);
+
     let (cfg_ok, cfg_msg) = check_config_file();
     checks.push(if cfg_ok {
         DoctorCheck::pass("Config file", false, cfg_msg)
@@ -647,6 +650,8 @@ async fn run_testnet(options: DoctorOptions<'_>) -> Result<()> {
         ));
     }
 
+    checks.push(publisher_stake_check(Some(&eth_rpc)).await);
+
     // TX-014: CREG_TESTNET flag check — running multiple nodes on the same machine
     // requires PID-lock to be disabled via CREG_TESTNET=true (docker compose sets this).
     {
@@ -852,6 +857,7 @@ fn check_category(name: &str) -> &'static str {
         "PBFT small-cluster quorum"
         | "Vote timeout"
         | "Bootstrap contracts"
+        | "Publisher stake"
         | "Faucet health"
         | "Faucet reserve"
         | "Explorer frontend"
@@ -1278,6 +1284,70 @@ async fn check_ipfs(ipfs: &str) -> (bool, String) {
     }
 }
 
+fn publisher_stake_rpc_url(options: &DoctorOptions<'_>) -> Option<String> {
+    options
+        .eth_rpc_url
+        .map(str::to_string)
+        .or_else(|| std::env::var("SEPOLIA_RPC_URL").ok())
+        .or_else(|| std::env::var("CREG_ETH_RPC").ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Optional publisher-readiness check: only active when the operator sets
+/// `CREG_PUBLISHER_ADDRESS`, then fails closed on missing config or low stake.
+async fn publisher_stake_check(rpc_url: Option<&str>) -> DoctorCheck {
+    let raw = std::env::var("CREG_PUBLISHER_ADDRESS")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let Some(raw) = raw else {
+        return DoctorCheck::skipped(
+            "Publisher stake",
+            false,
+            "CREG_PUBLISHER_ADDRESS not set; set it (plus CREG_STAKING_ADDR and \
+             SEPOLIA_RPC_URL or --eth-rpc-url) to verify on-chain publisher stake",
+        );
+    };
+    let publisher = match crate::publish::canonicalize_publisher_address(&raw) {
+        Ok(address) => address,
+        Err(error) => {
+            return DoctorCheck::fail(
+                "Publisher stake",
+                true,
+                format!("CREG_PUBLISHER_ADDRESS is invalid: {error:#}"),
+            );
+        }
+    };
+    let staking = match crate::stake::resolve_staking_addr(None) {
+        Ok(address) => address,
+        Err(error) => {
+            return DoctorCheck::fail("Publisher stake", true, format!("{error:#}"));
+        }
+    };
+    let Some(rpc) = rpc_url.map(str::trim).filter(|value| !value.is_empty()) else {
+        return DoctorCheck::fail(
+            "Publisher stake",
+            true,
+            "No RPC URL for the publisher stake check. Pass --eth-rpc-url or set \
+             SEPOLIA_RPC_URL (or CREG_ETH_RPC).",
+        );
+    };
+    match crate::stake::preflight_publisher_stake(&publisher, &staking, rpc).await {
+        Ok(status) => DoctorCheck::pass(
+            "Publisher stake",
+            true,
+            format!(
+                "publisher {publisher} has {} staked (contract minimum {}) at {staking} on chain {}",
+                crate::stake::format_creg_amount(status.staked),
+                crate::stake::format_creg_amount(status.minimum),
+                status.chain_id,
+            ),
+        ),
+        Err(error) => DoctorCheck::fail("Publisher stake", true, format!("{error:#}")),
+    }
+}
+
 fn check_publisher_key() -> (bool, String) {
     // Check env var first, then config file default location.
     if let Ok(path) = std::env::var("CREG_PUBLISHER_KEY") {
@@ -1509,6 +1579,48 @@ mod tests {
         assert!(check.message.contains("from CREG_YARA_RULES_DIR"));
         assert!(!check.message.contains("current directory"));
         assert!(!check.message.contains("absolute path"));
+    }
+
+    #[test]
+    fn publisher_stake_check_is_skipped_without_publisher_address() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var("CREG_PUBLISHER_ADDRESS").ok();
+        std::env::remove_var("CREG_PUBLISHER_ADDRESS");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let check = runtime.block_on(publisher_stake_check(Some("http://127.0.0.1:1")));
+
+        match previous {
+            Some(value) => std::env::set_var("CREG_PUBLISHER_ADDRESS", value),
+            None => std::env::remove_var("CREG_PUBLISHER_ADDRESS"),
+        }
+        assert_eq!(check.status, "skipped");
+        assert!(!check.required);
+        assert!(check.message.contains("CREG_PUBLISHER_ADDRESS"));
+    }
+
+    #[test]
+    fn publisher_stake_check_rejects_invalid_publisher_address() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var("CREG_PUBLISHER_ADDRESS").ok();
+        std::env::set_var("CREG_PUBLISHER_ADDRESS", "not-an-address");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let check = runtime.block_on(publisher_stake_check(Some("http://127.0.0.1:1")));
+
+        match previous {
+            Some(value) => std::env::set_var("CREG_PUBLISHER_ADDRESS", value),
+            None => std::env::remove_var("CREG_PUBLISHER_ADDRESS"),
+        }
+        assert_eq!(check.status, "fail");
+        assert!(check.required);
+        assert!(check.message.contains("CREG_PUBLISHER_ADDRESS is invalid"));
     }
 
     #[test]

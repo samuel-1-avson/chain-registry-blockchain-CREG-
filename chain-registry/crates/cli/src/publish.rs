@@ -308,6 +308,60 @@ async fn announce_ipfs_cid(ipfs_base: &str, cid: &str) {
     }
 }
 
+/// Resolve an explicitly configured RPC for the early publish stake preflight.
+/// Unlike the staking commands, publishing has no historical default RPC, so
+/// an unset environment must remain distinguishable (warn instead of silently
+/// checking an unintended network).
+fn publish_stake_rpc_url(explicit: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("SEPOLIA_RPC_URL")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("CREG_ETH_RPC")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+}
+
+/// Fail fast on an unstaked or misconfigured publisher before any IPFS upload.
+async fn early_publisher_stake_preflight(
+    publisher_address: &str,
+    authorization_version: u16,
+    staking_contract: &str,
+    rpc_url: Option<&str>,
+) -> Result<()> {
+    if authorization_version != 4 {
+        return Ok(());
+    }
+    let Some(rpc) = publish_stake_rpc_url(rpc_url) else {
+        println!(
+            "  stake:    not checked early (set --rpc-url or SEPOLIA_RPC_URL to verify before IPFS upload); \
+             node admission still enforces staking"
+        );
+        return Ok(());
+    };
+    let status = crate::stake::preflight_publisher_stake(publisher_address, staking_contract, &rpc)
+        .await
+        .with_context(|| {
+            format!("Early on-chain publisher stake preflight failed for {publisher_address}")
+        })?;
+    println!(
+        "  stake:    {} staked (contract minimum {}) on chain {}",
+        crate::stake::format_creg_amount(status.staked),
+        crate::stake::format_creg_amount(status.minimum),
+        status.chain_id,
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     tarball_path: &Path,
@@ -319,6 +373,7 @@ pub async fn run(
     grpc_url: Option<&str>,
     ipfs_url: Option<&str>,
     shield: bool,
+    rpc_url: Option<&str>,
 ) -> Result<()> {
     let publisher_address = canonicalize_publisher_address(publisher_address)?;
     let publisher_authorization_config = load_publisher_authorization_config()?;
@@ -404,6 +459,14 @@ pub async fn run(
     };
     let source_hash = std::env::var("CREG_SOURCE_HASH").unwrap_or_else(|_| content_hash.clone());
     let (ownership_proof, namespace_authority_certificate) = namespace_authority_material;
+
+    early_publisher_stake_preflight(
+        &publisher_address,
+        publisher_authorization_version,
+        &publisher_staking_contract,
+        rpc_url,
+    )
+    .await?;
 
     // ── 2. Save early to IPFS (add + pin + announce provider record) ──────────
     println!("  [2/5] Saving package to IPFS (add + pin + provide)");
@@ -1204,6 +1267,7 @@ pub async fn sign_offline(
     shield: bool,
     ipfs_url: Option<&str>,
     output_path: &Path,
+    rpc_url: Option<&str>,
 ) -> Result<()> {
     let publisher_address = canonicalize_publisher_address(publisher_address)?;
     let publisher_authorization_config = load_publisher_authorization_config()?;
@@ -1271,6 +1335,14 @@ pub async fn sign_offline(
     };
     let source_hash = std::env::var("CREG_SOURCE_HASH").unwrap_or_else(|_| content_hash.clone());
     let (ownership_proof, namespace_authority_certificate) = namespace_authority_material;
+
+    early_publisher_stake_preflight(
+        &publisher_address,
+        authorization_version,
+        &staking_contract,
+        rpc_url,
+    )
+    .await?;
 
     // 2. Pin to IPFS (IPFS must still be available)
     let ipfs_cid = pin_to_ipfs(&tarball_bytes, ipfs_url).await?;
