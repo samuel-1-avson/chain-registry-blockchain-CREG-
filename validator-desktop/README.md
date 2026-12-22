@@ -3,7 +3,8 @@
 Native Tauri v2 + React/TypeScript operator desktop application for the CREG four-zone validator node (`creg-gateway`, `creg-consensusd`, `creg-sandboxd`, `creg-agent-runner`).
 
 ## Features
-- **R7 operation:** **Zones & Runtime** lists running validators and inactive containers. Use **Manage existing validator** to open the wallet flow for a running node with its existing local key, or **Logs** for that container's `docker logs`. Use **Enroll a new validator** for a new identity. Review the connected Sepolia wallet, node ID, and public key together before signing.
+- **R9.1 onboarding:** **Zones & Runtime → Run R9.1 candidate preflight** verifies the signed chain spec, compares the public API's self-reported stats to the expected network, and lists prerequisites. It does not start a validator, open a wallet, or request admission. Use a supported Linux host and follow the [R9.1 operator runbook](../docs/VALIDATOR_ONBOARDING_R9.md) for incumbent approval.
+- **Legacy R7 operation:** **Zones & Runtime** lists older R7 containers separately. Use **Manage legacy R7 validator** to open the legacy wallet flow for a verified running R7 node, or **Logs** for that container's `docker logs`. This does not enroll a validator on R9.1.
 - **Admission status with provenance:** each row shows one coherent snapshot from the local node or the public observer (whichever is at the later finalized height), with its source, chain height and age. A Sepolia transaction's hash, status and block always come from one record. Empty applicant lists, endpoints that do not expose admission status, unreachable sources, identity conflicts and stale snapshots each have their own state. Health refreshes every 15 s; admission every 60 s or on **Refresh admission**.
 - **Node selection:** **Settings → Verified R7 node** remembers the selected endpoint for monitoring and evidence queries.
 - **Advanced four-zone runtime:** select a target first. A Docker Compose target pins the Docker context, project and expected services; a native target must be `creg-node-supervisor`. Status (with per-service readiness), **Start**, **Stop** (keeps containers), **Tear down…** (`docker compose down`, after confirmation) and logs apply only to the selected target. The supervisor publishes `supervisor-status.json` next to the operator key bundle, so the console reattaches after a restart and can request a graceful stop.
@@ -17,7 +18,7 @@ Native Tauri v2 + React/TypeScript operator desktop application for the CREG fou
 
 The desktop management action looks for an existing key at
 `%USERPROFILE%\.creg-validator-<node-id>\validator.key`. For a node with a
-different key location, run `creg validator onboard --manage-existing --node-id <node-id> --local-node-url <url> --key-file <path>`.
+different key location, run `creg validator onboard --legacy-r7 --node-url <r7-node-origin> --manage-existing --node-id <node-id> --local-node-url <url> --key-file <path>`.
 
 ```powershell
 cd validator-desktop

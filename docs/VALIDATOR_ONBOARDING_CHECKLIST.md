@@ -22,18 +22,18 @@ For R9.1, start with [VALIDATOR_ONBOARDING_R9.md](./VALIDATOR_ONBOARDING_R9.md).
 
 ## Guided R7 enrollment (legacy — not used for R9.1 admission)
 
-> **Deprecated for R9.1.** The console/`creg validator onboard` flow below
+> **Deprecated for R9.1.** The legacy R7 wallet flow below
 > enrolled validators on the retired R7 chain through L1 registration. It does
 > not add a validator to R9.1. Use
 > [VALIDATOR_ONBOARDING_R9.md](./VALIDATOR_ONBOARDING_R9.md) and the
 > quorum-certified transition runbook instead.
 
-- Windows Validator Console users can select **Open validator onboarding**. The console uses a `creg` binary with `validator onboard` support.
-- In `creg console`, press `:` and select **Join R7 as a validator**. From the CLI, run `creg validator onboard`.
+- A verified, running local R7 container can be opened via **Manage legacy R7 validator** in the Windows Validator Console.
+- From a CLI build that supports `creg validator preflight`, run `creg validator onboard --legacy-r7 --node-url <r7-node-origin>` only when working with an R7 deployment. Use `creg validator preflight` for R9.1.
 
 The flow opens a local browser page for an Ethereum wallet extension. The wallet approves the R7 token transfer and signs its half of the registration. The CLI keeps the enrollment key at `~/.creg-validator/onboarding.key`, signs the same challenge, and submits both proofs. Reopening the flow with that key restores the same validator identity. Keep the session open to see on-chain approval, local node sync, and any matching commit observed in recent finalized blocks.
 
-Open the flow from the CREG checkout and select **Start local R7 sync**. The launcher uses the reviewed R7 image and scanner bundle to sync an observer with the registered node ID. The enrollment key stays on the host. If Docker cannot pull the image, import the maintainer-provided image. Existing operators can use `creg validator onboard --node-id <id> --key-file <path>` to watch their own validator. Keep an established validator's data and signing journal together.
+Open the legacy flow from the CREG checkout and select **Start local R7 sync**. The launcher uses the reviewed R7 image and scanner bundle to sync an observer with the registered node ID. The enrollment key stays on the host. If Docker cannot pull the image, import the maintainer-provided image. Existing operators can use `creg validator onboard --legacy-r7 --node-url <r7-node-origin> --node-id <id> --key-file <path>` to watch their own validator. Keep an established validator's data and signing journal together.
 
 The deployed R7 image starts voting nodes from the original signed roster. The external signing path in source also accepts a prior-set quorum certificate for the node's exact identity, anchored to its local canonical chain. A voting trial requires that runtime and a coordinated certified validator-set transition. Confirm observer readiness and the transition plan before changing governance or quorum.
 

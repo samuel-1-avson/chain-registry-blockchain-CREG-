@@ -43,6 +43,7 @@ mod update;
 mod validator_concentration;
 mod validator_onboarding;
 mod validator_ops;
+mod validator_preflight;
 mod validator_transition;
 mod verify;
 mod watch;
@@ -650,18 +651,21 @@ enum AiCommands {
 
 #[derive(Subcommand, Debug, Clone)]
 enum ValidatorCommands {
-    /// Open guided R7 wallet staking and dual-signed validator registration.
+    /// Run the read-only R9.1 candidate preflight; legacy R7 is opt-in.
     Onboard {
-        /// Existing operator node ID. Omit to derive an ID from the local validator key.
+        /// Open the legacy wallet flow for an explicitly selected R7 endpoint only.
         #[arg(long)]
+        legacy_r7: bool,
+        /// Existing operator node ID. Omit to derive an ID from the local validator key.
+        #[arg(long, requires = "legacy_r7")]
         node_id: Option<String>,
 
         /// Existing runtime Ed25519 key file. The default is managed in your home directory.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", requires = "legacy_r7")]
         key_file: Option<std::path::PathBuf>,
 
         /// Override the automatically detected local validator HTTP origin.
-        #[arg(long, value_name = "URL")]
+        #[arg(long, value_name = "URL", requires = "legacy_r7")]
         local_node_url: Option<String>,
 
         /// Manage the selected identity using its existing key and local node.
@@ -675,10 +679,12 @@ enum ValidatorCommands {
         #[arg(long, requires = "manage_existing")]
         rotate_pq_key: bool,
 
-        /// Print the local session link without opening it.
-        #[arg(long)]
+        /// Print the legacy session link without opening it.
+        #[arg(long, requires = "legacy_r7")]
         no_browser: bool,
     },
+    /// Check the pinned R9.1 public network and workstation without opening a wallet.
+    Preflight,
     /// Show live validator admission progress, approvals, Sepolia tx, activation height, and first vote.
     Status {
         /// Public or validator node HTTP URL (defaults to https://explorer.testnet.cregnet.dev or --node-url).
@@ -1543,6 +1549,7 @@ async fn run(cli: Cli) -> Result<()> {
             let global_json = matches!(cli.output, OutputFormat::Json);
             match command {
                 ValidatorCommands::Onboard {
+                    legacy_r7,
                     node_id,
                     key_file,
                     local_node_url,
@@ -1550,16 +1557,23 @@ async fn run(cli: Cli) -> Result<()> {
                     rotate_pq_key,
                     no_browser,
                 } => {
-                    validator_onboarding::run(
-                        node_id,
-                        key_file,
-                        cli.node_url,
-                        local_node_url,
-                        manage_existing,
-                        rotate_pq_key,
-                        no_browser,
-                    )
-                    .await?;
+                    if legacy_r7 {
+                        validator_onboarding::run(
+                            node_id,
+                            key_file,
+                            cli.node_url,
+                            local_node_url,
+                            manage_existing,
+                            rotate_pq_key,
+                            no_browser,
+                        )
+                        .await?;
+                    } else {
+                        validator_preflight::run(cli.node_url.as_deref(), global_json).await?;
+                    }
+                }
+                ValidatorCommands::Preflight => {
+                    validator_preflight::run(cli.node_url.as_deref(), global_json).await?;
                 }
                 ValidatorCommands::Status {
                     node_url,

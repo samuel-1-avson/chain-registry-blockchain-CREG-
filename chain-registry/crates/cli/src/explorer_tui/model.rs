@@ -459,6 +459,7 @@ pub(crate) struct App {
 
 #[derive(Debug)]
 pub(crate) enum DataUpdate {
+    ValidatorPreflight(Result<String, String>),
     Stats(NetworkStats),
     Block(BlockInfo),
     Validators(Vec<ValidatorInfo>),
