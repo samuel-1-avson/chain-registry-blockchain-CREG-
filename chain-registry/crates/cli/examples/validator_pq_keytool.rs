@@ -21,7 +21,7 @@ use common::crypto::{SignatureScheme, SigningKey};
 use rand::rngs::OsRng;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const SCHEME: SignatureScheme = SignatureScheme::HybridEd25519MlDsa44V1;
 
@@ -105,7 +105,7 @@ fn keygen(args: &Args) -> Result<()> {
     if args.ed_out.is_empty() || args.pq_out.is_empty() {
         bail!("keygen needs --ed-out and --pq-out");
     }
-    if PathBuf::from(&args.ed_out) == PathBuf::from(&args.pq_out) {
+    if Path::new(&args.ed_out) == Path::new(&args.pq_out) {
         bail!("--ed-out and --pq-out must be different files");
     }
     let key = SigningKey::generate(SCHEME, &mut OsRng);

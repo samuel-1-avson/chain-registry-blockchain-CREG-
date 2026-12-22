@@ -57,9 +57,12 @@ operators **before** you buy infrastructure or stake:
    self-activate.
 
 For the current five-validator set, quorum is 4-of-5 (initially 3-of-4 for the
-genesis four). The transition must use `boundary_height = current_finalized + margin`
-(the validated runbook used a 20-block margin, measured from the finalised head,
-not just the tip) so all honest nodes observe the certificate before activation.
+genesis four). The transition uses `effective_from_height = tip_height + 1`
+with `previous_block_hash = tip_hash`. There is no delayed finalised-head
+margin: the CLI verifies the certified transition history from the signed
+chain spec, and the node accepts a certificate only for the exact next block.
+If the tip advances before submission, rebuild at the new tip and re-collect
+the prior-set witnesses; never edit the snapshot by hand or re-sign the spec.
 
 ## Host and key prerequisites
 
@@ -188,25 +191,64 @@ Once the candidate is synced, give the operators the exact tuple from Phase 1:
 - P2P listen address and reachable public endpoint.
 
 The operators then execute the **prior-set** signing and submission described
-in [`operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md`](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md):
+in [`operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md`](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md)
+using the first-class CLI:
 
-1. Build the new `ValidatorSetSnapshot` including your entry (five existing
-   validators plus your fresh identity for a six-validator set, or replacing a
-   rotated member).
-2. Choose `boundary_height = current_finalized + 20` (or a larger margin), not
-   from the unfinalised tip.
-3. Collect `ValidatorSetTransition` signatures from a quorum of the **prior**
-   set and post the transition with `POST /v1/validator/set-transitions`; never
-   re-sign or mutate the published `chain-spec.json`.
-4. Wait for finalisation of the boundary height, then verify
-   `GET /v1/validator/set-transitions` shows `Committed` and the new validator
-   appears in the active set (`GET /v1/validators`), with the sixth validator
-   contributing to quorum once activated.
+1. Read the common network tip (`GET /v1/chain/stats`) and build the unsigned
+   snapshot at **`effective_from_height = tip_height + 1`**, anchored to
+   `previous_block_hash = tip_hash`; there is no delayed `finalized + 20`
+   boundary. The CLI replays the signed chain spec plus the certified
+   transition history, so `chain-spec.json` is never edited or re-signed:
 
-Your candidate with `CREG_ADMISSION_AUTO_ACTIVATE=true` activates at the
-boundary height. It does not sign before that height. Watch its logs for the
-foreground progress messages (`Activated`, `Signed`, `Finalized`) and the
-chain for increasing height with your signer in the quorum.
+   ```bash
+   creg validator transition build \
+     --spec chain-spec.json \
+     --node-url https://api.testnet.cregnet.dev \
+     --add-validator your-roster-entry.json \
+     --effective-height <tip_height + 1> \
+     --previous-block-hash <tip_hash> \
+     --out transition-unsigned.json
+   ```
+
+   Use `--replace-validator <old_id>` with `--add-validator` to rotate a
+   member, or `--remove-validator <id>` to remove one. The CLI verifies every
+   prior transition and enforces canonical hashes and hybrid ML-DSA-44 keys
+   at or above activation height.
+2. Each chosen prior-set witness host signs the same unsigned snapshot locally
+   (`creg validator transition sign --snapshot transition-unsigned.json
+   --validator-id <id> --ed ... --pq ... --expected-pubkey <roster-ed25519> --out
+   witness-<id>.json`). Seed files stay on their own host and are never copied
+   between hosts or passed as CLI values.
+3. The coordinator collects a prior-set quorum (`floor(2n/3) + 1`; 4 of 5 for
+   R9.1), combines the witnesses, verifies the certificate, and submits it to
+   an active validator's private RPC:
+
+   ```bash
+   creg validator transition combine --snapshot transition-unsigned.json \
+     --witness witness-<id1>.json --witness witness-<id2>.json \
+     --witness witness-<id3>.json --witness witness-<id4>.json \
+     --spec chain-spec.json --node-url https://api.testnet.cregnet.dev \
+     --out transition-certified.json
+   creg validator transition verify --certificate transition-certified.json \
+     --spec chain-spec.json --node-url https://api.testnet.cregnet.dev
+   creg validator transition submit --certificate transition-certified.json \
+     --validator-url http://127.0.0.1:8081   # SSH tunnel or on the host; never public 8081
+   ```
+
+   If any block lands before submission, the node rejects the certificate
+   (`409 Conflict`): rebuild at the new `tip + 1` and re-collect witnesses.
+   A successful submission returns `202 Accepted`.
+4. The new validator activates at `effective_from_height` (the anchored next
+   block), not after an extra waiting window. Confirm
+   `GET /v1/validator/set-transitions` shows the transition `Committed`, the
+   new validator appears in the active set (`GET /v1/validators`), and its
+   signer id appears in subsequent blocks' approvals as quorum rotation
+   proceeds.
+
+Your candidate with `CREG_ADMISSION_AUTO_ACTIVATE=true` activates at
+`effective_from_height`. It does not sign before that height. Watch its logs
+for the foreground progress messages (`Activated`, `Signed`, `Finalized`) and
+the chain for increasing height with your signer in the quorum.
 
 ## Phase 4 — Post-activation verification
 
@@ -217,7 +259,7 @@ Run these checks from your own host before announcing readiness:
 | Local status | Verified recent block, finalised head advancing on activity; hybrid `ml_dsa` evidence present. |
 | Peer mesh | Connected to the operator seeds/peers; no isolated partition; per-subnet cap exceeds fleet size. |
 | Validator set | `GET /v1/validators` (or the public API through the edge) lists your node ID, Ed25519/PQ keys, and the expected stake. |
-| Transition record | `GET /v1/validator/set-transitions` shows your transition `Committed` at the intended boundary. |
+| Transition record | `GET /v1/validator/set-transitions` shows your transition `Committed` at the effective height. |
 | Package smoke test | A cooperative publisher package reaches the normal evidence/quorum path with your validator participating. Do not publish a test package to the public network without agreeing it with the operators first. |
 | Restart safety | Rolling restart of **your** node (never all validators at once) returns to the same finalised head without double-signing. |
 | Monitoring | Alert on height stall, finalised lag, peer count drop, missed signing windows, disk pressure, and sandbox degradation. |

@@ -43,6 +43,7 @@ mod update;
 mod validator_concentration;
 mod validator_onboarding;
 mod validator_ops;
+mod validator_transition;
 mod verify;
 mod watch;
 mod witness;
@@ -734,6 +735,11 @@ enum ValidatorCommands {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Build, witness-sign, combine, verify, and submit validator-set transitions.
+    Transition {
+        #[command(subcommand)]
+        command: validator_transition::ValidatorTransitionCommands,
     },
 }
 
@@ -1601,6 +1607,9 @@ async fn run(cli: Cli) -> Result<()> {
                     if exit_code != 0 {
                         std::process::exit(exit_code);
                     }
+                }
+                ValidatorCommands::Transition { command } => {
+                    validator_transition::run(command, global_json).await?;
                 }
             }
         }
@@ -2580,5 +2589,181 @@ mod tests {
             }
             _ => panic!("slash-proposal did not parse as an evidence subcommand"),
         }
+    }
+
+    #[test]
+    fn cli_parses_validator_transition_workflow_commands() {
+        let build = Cli::try_parse_from([
+            "creg",
+            "validator",
+            "transition",
+            "build",
+            "--spec",
+            "/tmp/chain-spec.json",
+            "--node-url",
+            "https://api.example.test",
+            "--replace-validator",
+            "r9-val-1",
+            "--add-validator",
+            "/tmp/new-member.json",
+            "--effective-height",
+            "5",
+            "--previous-block-hash",
+            "ab",
+            "--out",
+            "/tmp/transition-unsigned.json",
+            "--json",
+        ])
+        .expect("build parses");
+        match build.command {
+            Commands::Validator {
+                command:
+                    ValidatorCommands::Transition {
+                        command:
+                            validator_transition::ValidatorTransitionCommands::Build {
+                                spec,
+                                node_url,
+                                replace_validator,
+                                add_validator,
+                                effective_height,
+                                json,
+                                ..
+                            },
+                    },
+            } => {
+                assert_eq!(spec.to_string_lossy(), "/tmp/chain-spec.json");
+                assert_eq!(node_url.as_deref(), Some("https://api.example.test"));
+                assert_eq!(replace_validator.as_deref(), Some("r9-val-1"));
+                assert_eq!(
+                    add_validator
+                        .as_deref()
+                        .map(|path| path.to_string_lossy().into_owned()),
+                    Some("/tmp/new-member.json".to_string())
+                );
+                assert_eq!(effective_height, 5);
+                assert!(json);
+            }
+            _ => panic!("validator transition build did not parse"),
+        }
+
+        let combine = Cli::try_parse_from([
+            "creg",
+            "validator",
+            "transition",
+            "combine",
+            "--snapshot",
+            "/tmp/transition-unsigned.json",
+            "--witness",
+            "/tmp/w1.json",
+            "--witness",
+            "/tmp/w2.json",
+            "--spec",
+            "/tmp/chain-spec.json",
+            "--history",
+            "/tmp/history.json",
+            "--out",
+            "/tmp/transition-certified.json",
+        ])
+        .expect("combine parses");
+        match combine.command {
+            Commands::Validator {
+                command:
+                    ValidatorCommands::Transition {
+                        command:
+                            validator_transition::ValidatorTransitionCommands::Combine {
+                                witness, ..
+                            },
+                    },
+            } => assert_eq!(witness.len(), 2),
+            _ => panic!("validator transition combine did not parse"),
+        }
+
+        let sign = Cli::try_parse_from([
+            "creg",
+            "validator",
+            "transition",
+            "sign",
+            "--snapshot",
+            "/tmp/transition-unsigned.json",
+            "--validator-id",
+            "r9-val-1",
+            "--ed",
+            "/run/creg/ed.key",
+            "--pq",
+            "/run/creg/pq.key",
+            "--out",
+            "/tmp/w1.json",
+        ])
+        .expect("sign parses");
+        match sign.command {
+            Commands::Validator {
+                command:
+                    ValidatorCommands::Transition {
+                        command: validator_transition::ValidatorTransitionCommands::Sign { pq, .. },
+                    },
+            } => assert!(pq.is_some()),
+            _ => panic!("validator transition sign did not parse"),
+        }
+
+        let verify = Cli::try_parse_from([
+            "creg",
+            "validator",
+            "transition",
+            "verify",
+            "--certificate",
+            "/tmp/transition-certified.json",
+            "--spec",
+            "/tmp/chain-spec.json",
+            "--history",
+            "/tmp/history.json",
+            "--json",
+        ])
+        .expect("verify parses");
+        assert!(matches!(
+            verify.command,
+            Commands::Validator {
+                command: ValidatorCommands::Transition {
+                    command: validator_transition::ValidatorTransitionCommands::Verify {
+                        json: true,
+                        ..
+                    }
+                }
+            }
+        ));
+
+        let submit = Cli::try_parse_from([
+            "creg",
+            "validator",
+            "transition",
+            "submit",
+            "--certificate",
+            "/tmp/transition-certified.json",
+            "--validator-url",
+            "http://127.0.0.1:8081",
+        ])
+        .expect("submit parses");
+        assert!(matches!(
+            submit.command,
+            Commands::Validator {
+                command: ValidatorCommands::Transition {
+                    command: validator_transition::ValidatorTransitionCommands::Submit { .. }
+                }
+            }
+        ));
+
+        let incomplete = Cli::try_parse_from([
+            "creg",
+            "validator",
+            "transition",
+            "build",
+            "--spec",
+            "/tmp/chain-spec.json",
+            "--replace-validator",
+            "r9-val-1",
+        ]);
+        assert!(
+            incomplete.is_err(),
+            "replace-validator requires add-validator"
+        );
     }
 }

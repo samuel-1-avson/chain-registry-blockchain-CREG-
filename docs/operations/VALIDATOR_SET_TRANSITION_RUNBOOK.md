@@ -65,32 +65,112 @@ This runbook is drawn from the first live execution on R9.1 (2026-12-22, adding
    replace the key/identity fields with the new member's public output. Keep
    the rest of the set byte-identical.
 
-## 3. Build, certify, and submit
+## 3. Build, certify, and submit (CLI)
 
-1. **Build the unsigned snapshot** with a small helper linking the `common`
-   crate so `previous_validator_set_hash` and `validator_set_hash` come from
-   `canonical_validator_set_hash` and the field set is exact
-   (`#[serde(deny_unknown_fields)]` rejects extras). Set
-   `effective_from_height = tip_height + 1`, `previous_block_hash = tip_hash`.
-   Serialize as JSON.
-2. **Collect witness signatures without moving keys.** Copy the unsigned
-   snapshot to each chosen witness host. On each host, sign
-   `validator_set_transition_message(snapshot)` with that validator's Ed25519
-   key and (above activation height) its ML-DSA-44 key, producing one
+Use `creg validator transition` rather than ad-hoc helper scripts. The CLI
+replays and cryptographically verifies the certified transition history from
+the immutable chain-spec bootstrap set, so it never edits or re-signs
+`chain-spec.json`. Every subcommand accepts `--json` for a machine-readable
+report.
+
+1. **Sync the anchor and prepare the roster entry.** Read `/v1/chain/stats`
+   (or `/v1/blocks/:height`) on every validator; all must report the same
+   `tip_height` and `tip_hash`. Record the tip hash and freeze new package
+   submissions until the transition is accepted. Save the new member's
+   `Validator` JSON (`id`, `alias`, `pubkey`, `eth_address`, `stake`,
+   `reputation`, `status`, `performance_score`, `contribution_count`,
+   `pq_pubkey`). `pq_pubkey` is mandatory at or above hybrid activation. For a
+   rotation pass `--replace-validator <old_id>` with the replacement's
+   `--add-validator` file; for a removal use `--remove-validator <id>`.
+
+2. **Build the unsigned snapshot at `tip_height + 1`.**
+
+   ```bash
+   creg validator transition build \
+     --spec chain-spec.json \
+     --node-url https://api.testnet.cregnet.dev \
+     --add-validator new-member.json \
+     --effective-height <tip_height + 1> \
+     --previous-block-hash <tip_hash> \
+     --out transition-unsigned.json
+   ```
+
+   `--node-url` fetches `/v1/public/validator-set-transitions` and verifies
+   every certificate locally. For an offline build, fetch that endpoint once
+   and pass `--history transition-history.json` instead. `--previous-set
+   prior-set.json` is an advanced escape hatch that supplies the current
+   `ValidatorSet` directly; `--bootstrap` is only for a chain that has no
+   certified transitions. The command rejects an `effective_height` at or
+   below the latest certified transition height, checks canonical hashes and
+   hybrid rules, and prints the prior-set quorum and new set hash. The node
+   requires `effective_from_height == tip_height + 1` and
+   `previous_block_hash == tip_hash`; if any block lands before submission,
+   rebuild at the new tip instead of editing the snapshot.
+
+3. **Collect witness signatures without moving keys.** Copy only the unsigned
+   snapshot to each chosen witness host. On each host, sign with that
+   validator's locally available seed files:
+
+   ```bash
+   creg validator transition sign \
+     --snapshot transition-unsigned.json \
+     --validator-id <validator-id> \
+     --ed /run/creg/validator-ed25519.key \
+     --pq /run/creg/validator-mldsa44.key \
+     --expected-pubkey <roster-ed25519-pubkey> \
+     --out witness-<validator-id>.json
+   ```
+
+   Below hybrid activation, omit `--pq`; at or above activation every witness
+   must carry both the Ed25519 and ML-DSA-44 components. Never copy seeds
+   between hosts and never pass seed values as arguments or environment
+   values. `--expected-pubkey` makes the command refuse to sign if the local
+   seed does not match the expected roster key. Each witness is one
    `ValidatorSetTransitionSignature { validator_id, validator_pubkey, signature,
-   pq_signature }` per signer. Never copy seeds between hosts.
-3. **Combine and verify offline.** Merge the signature entries into
-   `transition_signatures`, then run the node's
-   `AuthenticatedValidatorSetSnapshot::validate_against(previous_set,
-   activation_height)` on the assembled certificate and confirm it passes.
-   Print both `validator_snapshot_certificate_hash` (log it for the change
-   record) and `validator_snapshot_witness_hash`.
-4. **Start the candidate.** On the new host launch the node in candidate mode
+   pq_signature }` over `validator_set_transition_message(snapshot)`.
+
+4. **Combine and verify offline.** Collect the witness files on the
+   coordinator and assemble the certificate:
+
+   ```bash
+   creg validator transition combine \
+     --snapshot transition-unsigned.json \
+     --witness witness-validator-1.json \
+     --witness witness-validator-2.json \
+     --witness witness-validator-3.json \
+     --spec chain-spec.json \
+     --node-url https://api.testnet.cregnet.dev \
+     --out transition-certified.json
+   ```
+
+   `combine` rejects duplicate, unknown, under-quorum or wrong-scheme
+   witnesses, runs the node's prior-set verification, and prints
+   `validator_snapshot_certificate_hash` (log it for the change record) and
+   `validator_snapshot_witness_hash`. The same verification can be run
+   separately with no writes:
+
+   ```bash
+   creg validator transition verify \
+     --certificate transition-certified.json \
+     --spec chain-spec.json \
+     --node-url https://api.testnet.cregnet.dev
+   ```
+
+5. **Start the candidate.** On the new host launch the node in candidate mode
    (`CREG_ADMISSION_AUTO_ACTIVATE=true`, no `CREG_IS_VALIDATOR`) with its keys
    mounted, and let it sync to the anchored tip through the normal peer/history
    sync before submission.
-5. **Submit to an active validator.**
-   `POST /v1/validator/set-transitions` with the certificate as the JSON body.
+
+6. **Submit to an active validator.** Run on the validator host or through an
+   SSH tunnel to its private RPC; never expose port `8081` publicly:
+
+   ```bash
+   creg validator transition submit \
+     --certificate transition-certified.json \
+     --validator-url http://127.0.0.1:8081
+   ```
+
+   `submit` posts the certificate to `/v1/validator/set-transitions`.
    Success is `202 Accepted` with
    `{"accepted": true, "effective_from_height": N, "validator_set_hash": "…"}`.
    `409` means the tip moved, the anchor is wrong, or the certificate does not

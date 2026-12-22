@@ -697,7 +697,7 @@ mod tests {
             joined.contains("7 assigned · 1 approve · 4 quarantine_review · 0 reject · 2 abstain")
         );
         assert!(joined.contains("claude ×1 · gemini ×1 · qwen2.5-coder ×2"));
-        assert!(joined.contains("signers 7 hybrid / 0 classical"));
+        assert!(joined.contains("vote entries 7 hybrid / 0 classical"));
         assert!(joined.contains("credential_exfiltration · obfuscated_payload"));
         assert!(joined.contains(
             "status_root @ h=48211 (tip 3m old) · v4_quorum · certified · QC 5/7 verified locally"

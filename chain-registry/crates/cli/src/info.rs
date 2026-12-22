@@ -297,7 +297,7 @@ mod tests {
         );
         let joined = lines.join("\n");
         assert!(joined.contains("gemini ×2"));
-        assert!(joined.contains("signers 4 hybrid / 0 classical"));
+        assert!(joined.contains("vote entries 4 hybrid / 0 classical"));
         assert!(joined.contains("remote_code_fetch"));
     }
 }
