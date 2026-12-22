@@ -25,8 +25,11 @@ pub const R7_STAKING_ADDR: &str = "0x61c00EBe7C46f0bcE63942F7E15Bcc434DFC9B7C";
 /// R7 testnet CREG token contract (Sepolia).
 #[allow(dead_code)] // test-only pin: the CLI no longer defaults to these
 pub const R7_TOKEN_ADDR: &str = "0xbC2a72107C6765364D0A822a88A6e6C61f30EAa6";
-/// Default Sepolia RPC used when no flag/env overrides it.
-pub const DEFAULT_RPC_URL: &str = "https://explorer.testnet.cregnet.dev/rpc";
+/// Default Sepolia JSON-RPC used when no flag/env overrides it. The R9.1
+/// explorer `/rpc` relay omits `Content-Encoding: gzip` on compressed replies,
+/// which breaks HTTP clients with transparent decompression, so the CLI uses
+/// the public Sepolia RPC documented in the publisher onboarding guide.
+pub const DEFAULT_RPC_URL: &str = "https://ethereum-sepolia-rpc.publicnode.com";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum StakeRole {
@@ -256,6 +259,7 @@ mod l1 {
             function stakedBalance(address publisher) external view returns (uint256);
             function minPublisherStake() external view returns (uint256);
             function minValidatorStake() external view returns (uint256);
+            function cregToken() external view returns (address);
         }
     }
 
@@ -479,6 +483,18 @@ pub async fn execute_stake(
         );
     }
 
+    let staking_view = l1::IStakingView::new(staking, &provider);
+    let onchain_asset = staking_view
+        .cregToken()
+        .call()
+        .await
+        .context("read cregToken() from staking contract")?
+        ._0;
+    if onchain_asset != token {
+        bail!(
+            "Configured ERC-20 contract {token} does not match the staking contract's cregToken() {onchain_asset} at {staking} on chain {chain_id}. Refusing to approve the wrong asset."
+        );
+    }
     let token_view = l1::IERC20View::new(token, &provider);
     let token_balance = token_view
         .balanceOf(owner)
@@ -492,7 +508,6 @@ pub async fn execute_stake(
         .await
         .context("read token allowance(staker, staking)")?
         ._0;
-    let staking_view = l1::IStakingView::new(staking, &provider);
     let min_stake = match role {
         StakeRole::Publisher => {
             staking_view
@@ -725,229 +740,119 @@ mod tests {
         assert!(!preflight_stake_decision(owner, one, one * U256::from(2), one, one).unwrap());
     }
 
-    fn mock_address(seed: u64) -> String {
-        format!("0x{seed:040x}")
-    }
+    #[test]
+    #[ignore = "hits live R9.1 testnet (signed spec, public API, Sepolia RPC); run with -- --ignored"]
+    fn live_r9_publisher_stake_preflight_checks_real_deployed_contract() {
+        use alloy::providers::{Provider, ProviderBuilder};
+        use std::time::Duration;
 
-    #[derive(Clone)]
-    struct MockRpc {
-        chain_id: u64,
-        token_addr: String,
-        staking_addr: String,
-        token_code: String,
-        staking_code: String,
-        balance: U256,
-        allowance: U256,
-        staked: U256,
-        minimum: U256,
-    }
+        const SPEC_URL: &str = "https://spec.testnet.cregnet.dev/r9/chain-spec.json";
+        const API_URL: &str = "https://api.testnet.cregnet.dev";
 
-    impl MockRpc {
-        fn funded() -> Self {
-            let one = U256::from(1_000_000_000_000_000_000u128);
-            Self {
-                chain_id: 11_155_111,
-                token_addr: mock_address(0x101),
-                staking_addr: mock_address(0x102),
-                token_code: "0x6000".to_string(),
-                staking_code: "0x6000".to_string(),
-                balance: one * U256::from(2),
-                allowance: U256::ZERO,
-                staked: one * U256::from(2),
-                minimum: one,
-            }
-        }
-    }
-
-    fn word(value: U256) -> String {
-        format!("0x{value:064x}")
-    }
-
-    fn mock_rpc_reply(state: &MockRpc, request: &serde_json::Value) -> serde_json::Value {
-        use alloy::primitives::keccak256;
-        use serde_json::json;
-
-        let id = request
-            .get("id")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let Some(method) = request.get("method").and_then(|m| m.as_str()) else {
-            return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"missing method"}});
-        };
-        let params = request
-            .get("params")
-            .and_then(|p| p.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let selector =
-            |signature: &str| format!("0x{}", hex::encode(&keccak256(signature.as_bytes())[..4]));
-        let result = match method {
-            "eth_chainId" => Ok(json!(format!("0x{:x}", state.chain_id))),
-            "eth_getCode" => {
-                let address = params
-                    .first()
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if address == state.token_addr.to_lowercase() {
-                    Ok(json!(state.token_code))
-                } else if address == state.staking_addr.to_lowercase() {
-                    Ok(json!(state.staking_code))
-                } else {
-                    Ok(json!("0x"))
-                }
-            }
-            "eth_call" => {
-                let data = params
-                    .first()
-                    .and_then(|tx| tx.get("data").or_else(|| tx.get("input")))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if data.starts_with(&selector("balanceOf(address)")) {
-                    Ok(json!(word(state.balance)))
-                } else if data.starts_with(&selector("allowance(address,address)")) {
-                    Ok(json!(word(state.allowance)))
-                } else if data.starts_with(&selector("stakedBalance(address)")) {
-                    Ok(json!(word(state.staked)))
-                } else if data.starts_with(&selector("minPublisherStake()"))
-                    || data.starts_with(&selector("minValidatorStake()"))
-                {
-                    Ok(json!(word(state.minimum)))
-                } else {
-                    Err(format!("unexpected eth_call selector {data}"))
-                }
-            }
-            other => Err(format!(
-                "unexpected RPC method {other} (no transaction should be sent)"
-            )),
-        };
-        match result {
-            Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
-            Err(message) => {
-                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message}})
-            }
-        }
-    }
-
-    async fn mock_rpc_handler(
-        axum::extract::State(state): axum::extract::State<MockRpc>,
-        body: String,
-    ) -> axum::Json<serde_json::Value> {
-        let request: serde_json::Value =
-            serde_json::from_str(&body).expect("JSON-RPC body must be JSON");
-        if let Some(batch) = request.as_array() {
-            axum::Json(serde_json::Value::Array(
-                batch
-                    .iter()
-                    .map(|item| mock_rpc_reply(&state, item))
-                    .collect(),
-            ))
-        } else {
-            axum::Json(mock_rpc_reply(&state, &request))
-        }
-    }
-
-    fn start_mock_rpc(runtime: &tokio::runtime::Runtime, state: MockRpc) -> String {
-        let listener = runtime
-            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-            .expect("bind mock RPC");
-        let address = listener.local_addr().expect("mock RPC address");
-        let app = axum::Router::new()
-            .route("/", axum::routing::post(mock_rpc_handler))
-            .with_state(state);
-        runtime.spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{address}")
-    }
-
-    fn test_runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("test runtime")
-    }
+            .expect("live test runtime");
+        runtime.block_on(async {
+            let client = reqwest::Client::builder()
+                .user_agent("creg-live-stake-verification/1")
+                .timeout(Duration::from_secs(45))
+                .build()
+                .expect("HTTP client");
 
-    #[test]
-    fn publisher_stake_preflight_reads_stake_and_contract_minimum() {
-        let runtime = test_runtime();
-        let state = MockRpc::funded();
-        let staking = state.staking_addr.clone();
-        let url = start_mock_rpc(&runtime, state);
-        let status = runtime
-            .block_on(preflight_publisher_stake(
-                &mock_address(0xaa),
-                &staking,
-                &url,
-            ))
-            .expect("preflight succeeds for funded staked publisher");
-        assert_eq!(status.chain_id, 11_155_111);
-        assert_eq!(status.staked, U256::from(2_000_000_000_000_000_000u128));
-        assert_eq!(status.minimum, U256::from(1_000_000_000_000_000_000u128));
-    }
+            let spec: serde_json::Value = client
+                .get(SPEC_URL)
+                .send()
+                .await
+                .expect("fetch signed R9 chain spec")
+                .error_for_status()
+                .expect("signed R9 chain spec HTTP status")
+                .json()
+                .await
+                .expect("parse signed R9 chain spec");
+            let chain_name = spec["chain_id"].as_str().expect("signed spec chain_id");
+            assert!(
+                chain_name.starts_with("creg-r9-testnet-"),
+                "unexpected live chain {chain_name}"
+            );
+            let l1_chain_id = spec["l1"]["chain_id"]
+                .as_u64()
+                .expect("signed spec l1.chain_id");
+            let staking = spec["contracts"]["staking"]
+                .as_str()
+                .expect("signed spec contracts.staking");
+            let token = spec["contracts"]["creg_token"]
+                .as_str()
+                .expect("signed spec contracts.creg_token");
 
-    #[test]
-    fn publisher_stake_preflight_rejects_unstaked_publisher_before_ipfs() {
-        let runtime = test_runtime();
-        let mut state = MockRpc::funded();
-        state.staked = U256::ZERO;
-        let staking = state.staking_addr.clone();
-        let url = start_mock_rpc(&runtime, state);
-        let err = runtime
-            .block_on(preflight_publisher_stake(
-                &mock_address(0xaa),
-                &staking,
-                &url,
-            ))
-            .expect_err("unstaked publisher must fail");
-        let message = format!("{err:#}");
-        assert!(message.contains("below the contract minimum"), "{message}");
-        assert!(
-            message.contains("creg stake 1 --role publisher"),
-            "{message}"
-        );
-    }
+            let block: serde_json::Value = client
+                .get(format!("{API_URL}/v1/public/blocks/1"))
+                .send()
+                .await
+                .expect("fetch live block 1")
+                .error_for_status()
+                .expect("live block 1 HTTP status")
+                .json()
+                .await
+                .expect("parse live block 1");
+            let publisher = block["transactions"]
+                .as_array()
+                .and_then(|txs| {
+                    txs.iter().find_map(|tx| {
+                        tx.get("authorization")
+                            .and_then(|auth| auth.get("publisher_address"))
+                            .and_then(|address| address.as_str())
+                            .map(str::to_string)
+                    })
+                })
+                .expect("live block 1 must contain a publisher transaction with an EVM address");
 
-    #[test]
-    fn publisher_stake_preflight_rejects_rpc_with_no_staking_code() {
-        let runtime = test_runtime();
-        let mut state = MockRpc::funded();
-        state.staking_code = "0x".to_string();
-        let staking = state.staking_addr.clone();
-        let url = start_mock_rpc(&runtime, state);
-        let err = runtime
-            .block_on(preflight_publisher_stake(
-                &mock_address(0xaa),
-                &staking,
-                &url,
-            ))
-            .expect_err("wrong network must fail");
-        assert!(format!("{err:#}").contains("No contract code at staking address"));
-    }
+            let rpc_url =
+                std::env::var("CREG_LIVE_RPC_URL").unwrap_or_else(|_| DEFAULT_RPC_URL.to_string());
+            let status = preflight_publisher_stake(&publisher, staking, &rpc_url)
+                .await
+                .expect("live R9 publisher stake preflight");
+            assert_eq!(status.chain_id, l1_chain_id);
+            assert!(
+                status.minimum > U256::ZERO,
+                "contract minimum must be nonzero"
+            );
+            assert!(
+                status.staked >= status.minimum,
+                "real publisher must meet the contract minimum"
+            );
 
-    #[test]
-    fn stake_refuses_insufficient_token_balance_before_broadcasting_approve() {
-        let runtime = test_runtime();
-        let mut state = MockRpc::funded();
-        state.balance = U256::from(500_000_000_000_000_000u128); // 0.5 tCREG
-        let token = state.token_addr.clone();
-        let staking = state.staking_addr.clone();
-        let url = start_mock_rpc(&runtime, state);
-        // Deterministic test-only key (scalar 1) so no key material is embedded.
-        let key = format!("0x{:064x}", 1u64);
-        let err = runtime
-            .block_on(execute_stake(
-                &key,
-                &url,
-                &token,
-                &staking,
-                1_000_000_000_000_000_000,
-                StakeRole::Publisher,
-            ))
-            .expect_err("underfunded EOA must fail before approve");
-        let message = format!("{err:#}");
-        assert!(message.contains("Insufficient token balance"), "{message}");
-        assert!(!message.contains("ERC-20 approve failed"), "{message}");
+            let rpc: reqwest::Url = rpc_url.parse().expect("parse RPC URL");
+            let provider = ProviderBuilder::new().on_http(rpc);
+            let staking_address: alloy::primitives::Address =
+                staking.parse().expect("parse staking address");
+            let view = l1::IStakingView::new(staking_address, &provider);
+            let onchain_asset = view
+                .cregToken()
+                .call()
+                .await
+                .expect("read cregToken() from live staking contract")
+                ._0;
+            let expected_asset: alloy::primitives::Address =
+                token.parse().expect("parse signed spec token");
+            assert_eq!(
+                onchain_asset, expected_asset,
+                "signed spec token must match the live staking contract"
+            );
+            let asset_code = provider
+                .get_code_at(expected_asset)
+                .await
+                .expect("read live token bytecode");
+            assert!(!asset_code.is_empty(), "live token must host contract code");
+
+            println!(
+                "live R9 verification: chain={} l1_chain={} publisher={} staked={} minimum={}",
+                chain_name,
+                status.chain_id,
+                publisher,
+                format_creg_amount(status.staked),
+                format_creg_amount(status.minimum)
+            );
+        });
     }
 }

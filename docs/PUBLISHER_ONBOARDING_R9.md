@@ -235,7 +235,9 @@ Confirm the receipts (`status 1`) before publishing. Both steps matter:
 any transaction: it prints the EOA, RPC chain ID, tCREG balance, current
 allowance, current publisher stake and the staking contract's minimum, and
 verifies that both `--token-addr` and `--staking-addr` actually hold contract
-code on that RPC. It refuses an EOA whose token balance is below the requested
+code on that RPC. It also calls `cregToken()` on the staking contract and refuses
+to send `approve` unless `--token-addr` is exactly the ERC-20 the staking
+contract pulls. It refuses an EOA whose token balance is below the requested
 stake (before `approve` is sent), and it skips the `approve` transaction when an
 existing allowance already covers the amount. It then runs `approve` only if
 needed, waits for its receipt, runs `stakeAsPublisher`, and checks that receipt
@@ -257,6 +259,23 @@ check reads `stakedBalance` and `minPublisherStake` on-chain and fails closed
 when the address is invalid, under-staked, or the staking address has no
 contract code. When `CREG_PUBLISHER_ADDRESS` is unset that check is skipped as
 advisory so ordinary node/validator doctor reports stay unchanged.
+
+### Verify against the live R9.1 contracts
+
+The staking tests do not simulate chain responses. Run the opt-in live
+integration test to verify the real signed chain spec, public API and deployed
+Sepolia contracts:
+
+```bash
+cargo test --locked -p chain-registry-cli --bin creg -- --ignored \
+  live_r9_publisher_stake_preflight_checks_real_deployed_contract --nocapture
+```
+
+It fetches the signed R9 chain spec, reads a real publisher address from R9
+block 1, calls `stakedBalance`, `minPublisherStake` and `cregToken()` on the
+deployed staking contract, and checks that the spec's tCREG address has contract
+code. To verify your own EOA without publishing, run `creg doctor` with
+`CREG_PUBLISHER_ADDRESS` set as above; it uses the same live preflight path.
 
 ## 3. Serve the tarball from your own Kubo
 
