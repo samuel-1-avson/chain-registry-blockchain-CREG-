@@ -2,8 +2,9 @@
 
 Snapshot window: **2026-12-22 04:35–04:42 UTC**. Evidence collected directly from
 the five live validator APIs, the public edge API, the signed chain spec, and the
-IPFS gateway. Infrastructure addresses, GCP project/zone details and credentials
-are intentionally omitted.
+IPFS gateway. Follow-up remediation verified **2026-12-22 05:30–05:39 UTC** (see
+§11). Infrastructure addresses, GCP project/zone details and credentials are
+intentionally omitted.
 
 ## 1. Verdict
 
@@ -109,7 +110,7 @@ Pilot proof:
 | Faucet | `GET /api/stats` | 200, `status=available`, `ledger_reconciled=true`; drip 100 tCREG, cooldown 60 s, cap 500 tCREG/address; balance 9,999,100 tCREG + 1.05 Sepolia ETH; 9 drips / 6 unique addresses / 900 tCREG distributed; 0 unresolved |
 | Chain spec / signature | `chain-spec.json`, `.json.sig` | 200 / 200 (Ed25519 detached signature; nodes report `spec_signature_verified=true`) |
 | IPFS read gateway | `/ipfs/<pilot CID>` | 200, SHA-256 matches pilot `content_hash` |
-| Metrics | advertised `https://api.testnet.cregnet.dev/metrics` | **404**; validator-local `/metrics` returns **401** without private credentials |
+| Metrics | public `GET /v1/public/metrics/history?range=5m`; advertised `services.metrics` `/metrics`; validator-local `/metrics` | **200** `status=ready`, `queried_series=7`; `/metrics` **404** at edge (ADR-019 ECA-39, intentional); validator-local `/metrics` **401** without private credentials (remediated 05:35 UTC, §11) |
 
 ## 7. L1 / Sepolia posture
 
@@ -129,9 +130,14 @@ Pilot proof:
 ## 8. Log audit (last 2 hours per node)
 
 - Each node logged ~6,100–6,511 lines in 2 h; 0 restarts.
-- All ERROR/WARN lines were inspected in normalized form. Every node retries **one
-  unreachable libp2p peer**: ~1,860–2,014 `P2P Outgoing connection error` lines per
-  node per 2 h (about 16/min), mostly followed by `yamux` broken-pipe warnings.
+- All ERROR/WARN lines were inspected in normalized form. Every node logged
+  ~1,860–2,014 `P2P Outgoing connection error` lines per node per 2 h (about
+  16/min), mostly followed by `yamux` broken-pipe warnings. The initial snapshot
+  suspected one stale peer; remediation established the real cause (§11):
+  **not** a stale peer, but seed multiaddrs without `/p2p/<peer_id>` suffixes,
+  causing the 10 s seed re-dial loop to redial all four already-connected
+  validators. After adding peer IDs to the seeds and rolling restarts, sampled
+  windows show **0** `P2P Outgoing connection error` lines per node.
   There are **no consensus, block-production, storage or finalization errors**.
 - The other WARN class is startup-only sandbox host setup: absent `/etc/subuid`
   and `/etc/subgid` ranges (fallback to sandboxd UID) and cgroup scope creation
@@ -142,8 +148,8 @@ Pilot proof:
 | # | Severity | Finding | Recommendation |
 |---|---|---|---|
 | 1 | High (decentralization) | All 5 active validators and quorum keys are in one operator domain; independent admission is documented but not yet exercised with a third-party operator. | Onboard an independent validator via [VALIDATOR_ONBOARDING_R9.md](../VALIDATOR_ONBOARDING_R9.md); keep 4-of-5 liveness and rotate cohort regularly. |
-| 2 | Medium (observability) | Chain-spec `services.metrics` URL returns 404; local `/metrics` requires private credentials. | Expose an authenticated or edge-scoped metrics route and update the next signed spec, or document the gap until the next re-sign. |
-| 3 | Medium (operational noise) | Every node retries one stale unreachable libp2p peer ~16 times/min (~1.9k errors/2 h/node), drowning useful log signal. | Identify/remove the stale peer entry (peer store / operator roster) and rolling-restart nodes in a maintenance window; verify log rate returns near zero. |
+| 2 | Medium (observability) — public path resolved | Chain-spec `services.metrics` URL returns 404; local `/metrics` requires private credentials. | **Resolved operationally 05:35 UTC (§11):** edge collector + source-IP-gated query path; `/v1/public/metrics/history` returns 200 real 7-series history. `/metrics` remains 404 per ADR-019 ECA-39; update `services.metrics` in the next signed spec to point at the public history route. |
+| 3 | Medium (operational noise) — resolved | Every node logs ~1.9k–2.0k `P2P Outgoing connection error` lines per 2 h because seed multiaddrs lacked `/p2p/<peer_id>` and the 10 s seed loop redialled connected peers. | **Resolved operationally 05:39 UTC (§11):** seed multiaddrs now include each validator's peer ID; all five nodes rolled one at a time; sampled outgoing-error rate is 0. Next node image should also stop redialling once `peer_count >= expected_peers` and skip already-connected seeds even without `/p2p`. |
 | 4 | Low (onboarding) | Chain-spec `bootnodes` is empty (`[]`); external validators need operator-provided peer addresses. | Keep operator roster in the onboarding handshake; publish ≥2 independent bootnodes before open permissionless onboarding. |
 | 5 | Low (spec/clarity) | Chain-spec `services.ipfs_api` names the read-only gateway; publisher uploads to it are rejected (403). | Use local Kubo as documented in [PUBLISHER_ONBOARDING_R9.md](../PUBLISHER_ONBOARDING_R9.md); split gateway and upload semantics in the next spec version. |
 | 6 | Low (clarity) | `genesis_hash` means two different hashes in spec vs `/v1/chain/stats`. | Clients use signed spec value; document the distinction (this report + onboarding guides); rename in a later schema version. |
@@ -158,3 +164,40 @@ Pilot proof:
 - [VALIDATOR_ONBOARDING_R9.md](../VALIDATOR_ONBOARDING_R9.md)
 - [VALIDATOR_SET_TRANSITION_RUNBOOK.md](./VALIDATOR_SET_TRANSITION_RUNBOOK.md)
 - [PUBLIC_TESTNET_QUICKSTART.md](../PUBLIC_TESTNET_QUICKSTART.md)
+
+## 11. Remediation log (2026-12-22 05:30–05:39 UTC)
+
+1. **P2P seed redial noise — root cause and fix.** Every validator launcher
+   generated `CREG_P2P_SEEDS` as bare `/ip4/<peer>/tcp/9001` multiaddrs. The
+   node's 10 s seed re-dial loop (intended to restore a lost mesh) repeatedly
+   dialled all four configured peers even while connected, because
+   `P2PCommand::Dial` can only skip an already-connected peer when the multiaddr
+   carries `/p2p/<peer_id>`. Each node was recreated with peer-ID-qualified seed
+   multiaddrs. Rolling restart completed one node at a time (all five healthy,
+   `peers=4`, `lag=0`, `validator_set_sync=synced`; tip and finalized height 4).
+   Launch scripts backed up as `launch-r91-5node.sh.bak-r921` on each host.
+   Code hardening for the next image: do not redial seeds when
+   `peer_count >= expected_peers`, and track seed endpoint identity so connected
+   seeds are skipped even if the operator omits `/p2p/<peer_id>`.
+
+2. **Public metrics history — collector and query path.** Deployed an
+   edge-private Prometheus v2.55.1 collector (15 s scrape of the public API
+   node's authenticated `/metrics`, labels `chain_id`, signed-spec
+   `network_genesis_hash` without `0x`, `metrics_source=explorer-primary`;
+   15-day retention; no published host port). The edge API host exposes a
+   `/prom-internal/*` query path only to the public API node's source address
+   (all other clients get 404). The public API node (`r9-val-3`) now sets
+   `CREG_PROMETHEUS_URL` to that path, with the default persisted in its launcher.
+   `/v1/public/metrics/history?range=5m` returned **200**, `status=ready`,
+   `sample_count=20`, `queried_series=7` (range 1 h also 200, `sample_count=13`).
+   `/metrics` remains blocked 404 at the edge per ADR-019 ECA-39; the signed spec
+   still advertises that blocked path until the next spec version. Edge
+   Caddyfile backed up as `Caddyfile.bak-r921`.
+
+3. **Operational caveats found during rollout.** `rollout_one.sh` takes a node
+   ID (`r9-val-N`), not a container name. One host had only digest-untagged
+   `ipfs/kubo` image metadata; the existing digest-pinned image was locally
+   retagged as `ipfs/kubo:latest` before rollout (no image content changed).
+   Post-remediation check: all five nodes `health=ok`, validator, lag 0,
+   `peer_count=4`, `active_validators=5`, tip == finalized == 4, and **0**
+   `P2P Outgoing connection error` lines in 25 s sampled windows.
