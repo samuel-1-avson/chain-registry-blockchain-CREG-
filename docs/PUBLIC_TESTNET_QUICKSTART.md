@@ -70,7 +70,7 @@ creg stake 1 --role publisher \
   --token-addr "$CREG_TOKEN_ADDR"
 ```
 
-Acquire tCREG from the proof-of-work faucet at `https://faucet.testnet.cregnet.dev` (`creg testnet drip <address> --faucet-url https://faucet.testnet.cregnet.dev --node-url https://api.testnet.cregnet.dev`). Pass the R9.1 staking/token addresses explicitly: CLI 0.1.0 defaults still point at the retired R7 contracts. The `creg testnet stake-publisher` shortcut returned an opaque `publisher stake failed` error before broadcast in the 2026-12-22 pilot; `creg stake` (optionally with `--print-commands`) or the `cast` fallback in [PUBLISHER_ONBOARDING_R9.md](./PUBLISHER_ONBOARDING_R9.md) completed the stake.
+Acquire tCREG from the proof-of-work faucet at `https://faucet.testnet.cregnet.dev` (`creg testnet drip <address> --faucet-url https://faucet.testnet.cregnet.dev --node-url https://api.testnet.cregnet.dev`). Pass the R9.1 staking/token addresses explicitly: CLI 0.1.0 defaults still point at the retired R7 contracts. `creg stake` now runs a read-only preflight (RPC chain and contract code, token balance, allowance, current stake and contract minimum) before sending anything: an underfunded EOA fails before `approve`, and an existing allowance that already covers the stake skips `approve`; it prints the EOA, chain, balance, allowance and stake so you can confirm each value. The `creg testnet stake-publisher` shortcut delegates to the same flow (kept as a compatibility alias), but prefer `creg stake` (optionally with `--print-commands`) or the `cast` fallback in [PUBLISHER_ONBOARDING_R9.md](./PUBLISHER_ONBOARDING_R9.md) so every address is explicit.
 
 ### 4. Serve from your own Kubo and publish
 
@@ -218,7 +218,9 @@ Real (non-dev) sandbox + pinned scanner profile are required for your votes to c
 |---------|-----|
 | `Publisher has no on-chain stake` | Stake at least 1 tCREG on Sepolia: `creg stake 1 --role publisher --staking-addr 0x5F165997262589B80025A1D210Afcd9CFb404dAE --token-addr 0x28d9D64dC8D360Fb9f33D93E7986C5676A8750eb --rpc-url "$SEPOLIA_RPC_URL" --key-file ~/.creg/publisher-eoa.key` (or the `cast` fallback in [PUBLISHER_ONBOARDING_R9.md](./PUBLISHER_ONBOARDING_R9.md)). |
 | `Insufficient stake` / 403 on publish | Same; confirm the same EVM address is both `--publisher-address` and staked at the R9.1 staking contract. |
-| `publisher stake failed` from `creg testnet stake-publisher` | Known CLI 0.1.0 wrapper failure in the R9.1 pilot; use `creg stake` with explicit `--staking-addr` / `--token-addr` or the `cast` commands. |
+| `publisher stake failed` from `creg testnet stake-publisher` | Fixed: the shortcut now delegates to `creg stake --role publisher` with the same preflight and clear errors. Prefer explicit `creg stake 1 --role publisher --rpc-url "$SEPOLIA_RPC_URL" --staking-addr "$CREG_STAKING_ADDR" --token-addr "$CREG_TOKEN_ADDR"` (or the `cast` commands). |
+| `No contract code at staking address` / `No contract code at token address` | The RPC URL points at the wrong network or the address is wrong; re-check against the signed chain spec before transacting. |
+| `Insufficient token balance` from `creg stake` | Fund the EVM EOA with tCREG first; the command stops before sending `approve`. |
 | `chain tip is stale` | Pass `--max-tip-age-secs 86400` (or set `CREG_MAX_TIP_AGE_SECS=86400`). |
 | `expected value at line 1 column 1` on publish | UTF-8 BOM in `package.json` inside tarball |
 | CLI will not start on Ubuntu 22.04 | Release binary requires glibc 2.39; run in an `ubuntu:24.04` container (mount `/etc/ssl/certs`) or build from source |

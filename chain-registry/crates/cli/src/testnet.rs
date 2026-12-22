@@ -72,8 +72,14 @@ pub async fn drip(address: &str, faucet_url: Option<&str>) -> Result<()> {
         "\n{} You can now stake tokens and use the testnet.",
         "💡".yellow()
     );
-    println!("  Stake as publisher: creg testnet stake-publisher 1 --key-file ~/.creg/eth.key");
-    println!("  Stake as validator: creg testnet stake-validator 100 --key-ref env:CREG_ETH_KEY");
+    println!(
+        "  Stake as publisher: creg stake 1 --role publisher --key-file ~/.creg/eth.key \
+         --rpc-url <rpc> --staking-addr <contracts.staking> --token-addr <contracts.creg_token>"
+    );
+    println!(
+        "  Stake as validator: creg stake 100 --role validator --key-ref env:CREG_ETH_KEY \
+         --rpc-url <rpc> --staking-addr <contracts.staking> --token-addr <contracts.creg_token>"
+    );
 
     Ok(())
 }
@@ -216,82 +222,34 @@ pub async fn status(node_url: Option<&str>) -> Result<()> {
 }
 
 /// Stake as publisher on testnet. `amount_wei` is exact integer wei (ECA-19).
-/// Sends in-process via [`crate::stake::execute_stake`] — no `cast`
-/// subprocess and no private key on argv (F-08).
+/// Delegates to the canonical `creg stake --role publisher` flow so admin
+/// aliases get identical preflight, allowance, and error handling.
 pub async fn stake_publisher(amount_wei: u128, key: &str, rpc_url: Option<&str>) -> Result<()> {
-    let rpc = crate::stake::resolve_rpc_url(rpc_url);
-    let staking = crate::stake::resolve_staking_addr(None)?;
-    let token = crate::stake::resolve_token_addr(None)?;
-
-    if amount_wei < 10u128.pow(crate::secret_input::TOKEN_DECIMALS) {
-        bail!("Minimum publisher stake on testnet is 1 tCREG");
-    }
-
-    println!(
-        "{} Staking {} tCREG as publisher",
-        "💰".cyan(),
-        crate::secret_input::format_wei(amount_wei)
-    );
-    println!("  Contract: {}", staking.dimmed());
-    println!("  Network:  {} (Testnet)", rpc.dimmed());
-    println!("\n  Approving token spend and staking...");
-    let (approve_hash, stake_hash) = crate::stake::execute_stake(
-        key,
-        &rpc,
-        &token,
-        &staking,
+    crate::stake::run(
         amount_wei,
         crate::stake::StakeRole::Publisher,
+        Some(key.to_string()),
+        rpc_url,
+        None,
+        None,
+        false,
     )
     .await
-    .context("publisher stake failed")?;
-    println!("  Approve: {approve_hash}");
-    println!("  Stake:   {stake_hash}");
-    println!("\n{}", "✓ Stake successful!".green().bold());
-    println!("  You can now publish packages on the testnet.");
-    println!("\n{} Next steps:", "💡".yellow());
-    println!("  1. Generate publisher key: creg keygen publisher");
-    println!("  2. Publish a package: creg publish <tarball>");
-    Ok(())
 }
 
 /// Stake as validator on testnet. `amount_wei` is exact integer wei (ECA-19).
+/// Delegates to the canonical `creg stake --role validator` flow.
 pub async fn stake_validator(amount_wei: u128, key: &str, rpc_url: Option<&str>) -> Result<()> {
-    let rpc = crate::stake::resolve_rpc_url(rpc_url);
-    let staking = crate::stake::resolve_staking_addr(None)?;
-    let token = crate::stake::resolve_token_addr(None)?;
-
-    if amount_wei < 100 * 10u128.pow(crate::secret_input::TOKEN_DECIMALS) {
-        bail!("Minimum validator stake on testnet is 100 tCREG");
-    }
-
-    println!(
-        "{} Staking {} tCREG as validator",
-        "🔐".cyan(),
-        crate::secret_input::format_wei(amount_wei)
-    );
-    println!("  Contract: {}", staking.dimmed());
-    println!("  Network:  {} (Testnet)", rpc.dimmed());
-    println!("\n  Approving token spend and applying as validator...");
-    let (approve_hash, stake_hash) = crate::stake::execute_stake(
-        key,
-        &rpc,
-        &token,
-        &staking,
+    crate::stake::run(
         amount_wei,
         crate::stake::StakeRole::Validator,
+        Some(key.to_string()),
+        rpc_url,
+        None,
+        None,
+        false,
     )
     .await
-    .context("validator application failed")?;
-    println!("  Approve: {approve_hash}");
-    println!("  Apply:   {stake_hash}");
-    println!("\n{}", "✓ Validator application submitted!".green().bold());
-    println!("  Your stake is pending activation by the operator.");
-    println!("\n{} Next steps:", "💡".yellow());
-    println!("  1. Generate validator key: creg keygen validator");
-    println!("  2. Start validator node:");
-    println!("     CREG_IS_VALIDATOR=true CREG_VALIDATOR_KEY=<key> creg-node");
-    Ok(())
 }
 
 /// Reset the local testnet cluster (delete its data directory).
@@ -940,8 +898,8 @@ QUICK START
     creg testnet drip 0xYourAddress
 
 4. Stake and participate:
-    creg testnet stake-publisher 1 --key-file ~/.creg/eth.key
-    creg testnet stake-validator 100 --key-ref env:CREG_ETH_KEY
+    creg stake 1 --role publisher --key-file ~/.creg/eth.key --rpc-url <rpc> --staking-addr <contracts.staking> --token-addr <contracts.creg_token>
+    creg stake 100 --role validator --key-ref env:CREG_ETH_KEY --rpc-url <rpc> --staking-addr <contracts.staking> --token-addr <contracts.creg_token>
 
 5. Stop the cluster:
     creg testnet stop

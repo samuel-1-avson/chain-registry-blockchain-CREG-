@@ -37,6 +37,9 @@ cast wallet import publisher-eoa --interactive
 #   read -rsp "Publisher EVM private key (hex): " CREG_PUBLISHER_EVM_KEY; echo; export CREG_PUBLISHER_EVM_KEY
 
 # 2) Stake once (ERC-20 approve + stakeAsPublisher in one command; 1 tCREG minimum).
+#    The CLI checks the RPC chain, contract code, token balance/allowance and
+#    on-chain minimum first; underfunded EOAs fail before `approve`, and an
+#    existing allowance that already covers the stake skips `approve`.
 creg stake 1 --role publisher \
   --key-file ~/.creg/publisher-eoa.key \
   --rpc-url "$SEPOLIA_RPC_URL" \
@@ -50,6 +53,8 @@ docker run -d --name creg-publisher-ipfs --restart unless-stopped \
 curl -s -X POST http://127.0.0.1:5001/api/v0/swarm/peers | jq '.Peers | length'
 
 # 4) Publish — the repeatable command. Package root must contain package.json.
+#    The exported SEPOLIA_RPC_URL is used for the early on-chain stake preflight
+#    (override with --rpc-url); an under-staked EOA fails before any IPFS upload.
 tar -czf my-package-1.0.0.tgz -C ./my-package-dir .
 read -rsp "Publisher EVM private key (hex): " CREG_PUBLISHER_EVM_KEY; echo
 export CREG_PUBLISHER_EVM_KEY
@@ -78,9 +83,15 @@ creg status npm:my-package@1.0.0 \
    publisher-authorization config, Ed25519/hybrid signing keys and optional PGP
    material; and checks `CREG_PUBLISHER_EVM_KEY` / `CREG_PUBLISHER_EVM_SIGNATURE`.
    If the key is present, the CLI derives its EVM address and refuses to continue
-   when it differs from `--publisher-address`. A bad tarball, bad manifest, bad
-   key, or missing/mismatched EVM proof fails here, so nothing invalid is pinned
-   or announced to the network.
+   when it differs from `--publisher-address`. If publisher-authorization v4 is
+   active and an RPC is available (`--rpc-url`, `SEPOLIA_RPC_URL`, or
+   `CREG_ETH_RPC`), the CLI also reads `stakedBalance(publisher)` and
+   `minPublisherStake()` from the staking contract before any IPFS upload, and
+   stops when the contract has no code or the EOA is below the minimum stake.
+   Without an RPC configured it prints a warning and leaves the stake check to
+   node admission. A bad tarball, bad manifest, bad key, missing/mismatched EVM
+   proof, or under-staked publisher fails here, so nothing invalid is pinned or
+   announced to the network.
 2. **Save to IPFS early.** Adds the tarball with `pin=true`, requests an
    explicit `pin/add`, and calls `routing/provide` so validators can fetch the
    CID during admission. The CID is printed before signing. If the provider
@@ -220,18 +231,51 @@ Confirm the receipts (`status 1`) before publishing. Both steps matter:
   and records your EVM address as an active publisher. This is the balance
   admission reads when you publish.
 
-`creg stake 1 --role publisher ...` runs `approve` first, waits for its receipt,
-then runs `stakeAsPublisher` and checks that receipt too. If either reverts
-(for example, no tCREG balance, stale allowance, wrong token address, or wrong
-staking address), the command stops and prints the failed step, so you never
-reach a half-staked state silently. A publisher with no on-chain stake (or whose
-EVM proof recovers to a different address) is rejected with HTTP 403 at
-admission. The `--staking-addr` passed here must match `CREG_STAKING_ADDR` used
-by `creg publish`, because the v4 proof is bound to that contract address.
+`creg stake 1 --role publisher ...` runs a read-only preflight before sending
+any transaction: it prints the EOA, RPC chain ID, tCREG balance, current
+allowance, current publisher stake and the staking contract's minimum, and
+verifies that both `--token-addr` and `--staking-addr` actually hold contract
+code on that RPC. It also calls `cregToken()` on the staking contract and refuses
+to send `approve` unless `--token-addr` is exactly the ERC-20 the staking
+contract pulls. It refuses an EOA whose token balance is below the requested
+stake (before `approve` is sent), and it skips the `approve` transaction when an
+existing allowance already covers the amount. It then runs `approve` only if
+needed, waits for its receipt, runs `stakeAsPublisher`, and checks that receipt
+too. If a step reverts (wrong token/staking address, wrong network, or an
+on-chain minimum mismatch), the command stops with the failed step named, so you
+never reach a half-staked state silently. A publisher with no on-chain stake (or
+whose EVM proof recovers to a different address) is rejected with HTTP 403 at
+admission and by the early `creg publish` preflight when an RPC is configured.
+The `--staking-addr` passed here must match `CREG_STAKING_ADDR` used by
+`creg publish`, because the v4 proof is bound to that contract address.
 
-(The shortcut `creg testnet stake-publisher` is not recommended for R9.1: during
-the 2026-12-22 pilot it returned an opaque `publisher stake failed` error before
-broadcasting; use `creg stake` or `cast` as shown above.)
+`creg testnet stake-publisher` and `creg testnet stake-validator` now delegate
+to the same `creg stake --role ...` flow, so they use the identical preflight,
+allowance skipping and clear errors; `creg stake` remains the canonical command
+to document and script. To check readiness without publishing, run
+`CREG_PUBLISHER_ADDRESS=0x... CREG_STAKING_ADDR=... SEPOLIA_RPC_URL=... creg doctor`
+(or `creg doctor --testnet` with the same variables): the `Publisher stake`
+check reads `stakedBalance` and `minPublisherStake` on-chain and fails closed
+when the address is invalid, under-staked, or the staking address has no
+contract code. When `CREG_PUBLISHER_ADDRESS` is unset that check is skipped as
+advisory so ordinary node/validator doctor reports stay unchanged.
+
+### Verify against the live R9.1 contracts
+
+The staking tests do not simulate chain responses. Run the opt-in live
+integration test to verify the real signed chain spec, public API and deployed
+Sepolia contracts:
+
+```bash
+cargo test --locked -p chain-registry-cli --bin creg -- --ignored \
+  live_r9_publisher_stake_preflight_checks_real_deployed_contract --nocapture
+```
+
+It fetches the signed R9 chain spec, reads a real publisher address from R9
+block 1, calls `stakedBalance`, `minPublisherStake` and `cregToken()` on the
+deployed staking contract, and checks that the spec's tCREG address has contract
+code. To verify your own EOA without publishing, run `creg doctor` with
+`CREG_PUBLISHER_ADDRESS` set as above; it uses the same live preflight path.
 
 ## 3. Serve the tarball from your own Kubo
 
@@ -373,11 +417,13 @@ path an independent publisher takes.
 
 | Symptom | Cause / fix |
 | --- | --- |
-| `Publisher has no on-chain stake` or 403 on publish | Stake 1 tCREG at the R9.1 staking contract from the same EVM address you pass as `--publisher-address` / `CREG_PUBLISHER_ADDRESS`. Confirm both `approve` and `stakeAsPublisher` receipts succeeded. |
+| `Publisher has no on-chain stake` or 403 on publish | Stake 1 tCREG at the R9.1 staking contract from the same EVM address you pass as `--publisher-address` / `CREG_PUBLISHER_ADDRESS`. Confirm both `approve` and `stakeAsPublisher` receipts succeeded. When `SEPOLIA_RPC_URL` (or `--rpc-url`) is set, `creg publish` catches this before uploading to IPFS. |
+| `No contract code at staking address` / `No contract code at token address` | The RPC URL is on the wrong network or the address is wrong. Re-check `SEPOLIA_RPC_URL`, `CREG_STAKING_ADDR` and `CREG_TOKEN_ADDR` against the signed chain spec before transacting. |
+| `has ... staked ... below the contract minimum` from `creg publish` | The early stake preflight stopped before any IPFS upload. Run `creg stake 1 --role publisher ...` from the same EOA with the same RPC and staking contract, then retry the publish command. |
 | `Publisher authorization v4 requires an EVM proof-of-possession` | Set `CREG_PUBLISHER_EVM_KEY` (or `CREG_PUBLISHER_EVM_SIGNATURE`) before running `creg publish`; the local preflight stops before uploading otherwise. |
 | `CREG_PUBLISHER_EVM_KEY derives EVM address ... but the publisher address is ...` | The EVM key does not belong to `--publisher-address`. Use the key of the EOA whose tCREG is staked, or pass that EOA as `--publisher-address`. |
 | `chain tip is stale` | Pass `--max-tip-age-secs 86400` or set `CREG_MAX_TIP_AGE_SECS`. |
-| `publisher stake failed` from `creg testnet stake-publisher` | Use `creg stake 1 --role publisher ...` with explicit `--staking-addr` and `--token-addr`, or the `cast` commands above. |
+| `publisher stake failed` from `creg testnet stake-publisher` | Fixed: the shortcut now delegates to `creg stake --role publisher` with the same preflight and clear errors. Prefer the explicit `creg stake 1 --role publisher ... --rpc-url ... --staking-addr ... --token-addr ...` command (or the `cast` commands above) so each argument is visible. |
 | `expected value at line 1 column 1` on publish | `package.json` has a UTF-8 BOM or invalid JSON; rewrite it without BOM. |
 | Publish 502 / admission timeout | The validator could not fetch the CID. Confirm local Kubo has peers, that `routing/provide` was sent, and that the public gateway returns the tarball hash. Do not set `CREG_IPFS_URL` to the edge gateway from an external host. |
 | `failed to fetch` / certificate errors on a minimal container | Install or mount CA certificates (for example `-v /etc/ssl/certs:/etc/ssl/certs:ro`) and use `--network host` when running the CLI in an `ubuntu:24.04` container. |
