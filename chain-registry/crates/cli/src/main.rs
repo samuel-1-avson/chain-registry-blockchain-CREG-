@@ -361,10 +361,10 @@ enum Commands {
         /// Role to stake as.
         #[arg(short, long, value_enum, default_value_t = stake::StakeRole::Publisher)]
         role: stake::StakeRole,
-        /// Staking contract address (0x…). Defaults to the R7 testnet contract.
+        /// Staking contract address (0x…). Required via this flag or CREG_STAKING_ADDR; use contracts.staking from the signed chain spec (no built-in default).
         #[arg(long, env = "CREG_STAKING_ADDR")]
         staking_addr: Option<String>,
-        /// CREG token (ERC-20) address for the approve step (0x…).
+        /// tCREG (ERC-20) address for the approve step (0x…). Required via this flag or CREG_TOKEN_ADDR; must match the staking contract's cregToken().
         #[arg(long, env = "CREG_TOKEN_ADDR")]
         token_addr: Option<String>,
         /// EVM RPC URL.
