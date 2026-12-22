@@ -193,13 +193,13 @@ The high-level steps for an independent operator are:
    with roster stake 100 and activated through the certified transition.
 4. **Quorum-certified activation.** Provide your identity tuple to the
    operators; a quorum of the **prior** set signs a `ValidatorSetTransition`
-   at `boundary_height = current_finalized + margin` (the validated runbook used
-   +20) and submits it to `POST /v1/validator/set-transitions`. Do not edit or
-   re-sign `chain-spec.json`.
+   for `effective_from_height = tip_height + 1` and `previous_block_hash =
+   tip_hash` using `creg validator transition build/sign/combine/submit` (see
+   the transition runbook). Do not edit or re-sign `chain-spec.json`.
 5. **Verify and operate.** Confirm `GET /v1/validator/set-transitions` shows
    `Committed`, `GET /v1/validators` includes your node, and your candidate
-   auto-activates at the boundary. Monitor height/finalisation, missed signing
-   windows, peers, disk and sandbox health.
+   auto-activates at `effective_from_height`. Monitor height/finalisation,
+   missed signing windows, peers, disk and sandbox health.
 
 At public-testnet scale CREG uses a **hybrid mandatory + voluntary analysis committee** model (see `CREG_SYSTEM_WORKFLOW.md` §9.11 for details):
 
