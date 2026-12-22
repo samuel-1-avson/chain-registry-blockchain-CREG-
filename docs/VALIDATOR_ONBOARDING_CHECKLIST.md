@@ -1,21 +1,32 @@
 # Validator Onboarding Checklist
 
-> Tracks: VAL-001 (admission policy), VAL-002 (operator checklist), MAL-001 (sandbox requirement)  
-> Network: `creg-phase-c-testnet-2026-09-26-r7` (Sepolia-anchored public alpha)
+> Tracks: VAL-001 (admission policy), VAL-002 (operator checklist), MAL-001 (sandbox requirement)
+>
+> Network: `creg-r9-testnet-2026-12-21` (R9.1 Sepolia-anchored public alpha)
+>
 > Audience: external validator operators joining the CREG testnet
 >
-> **Current status (2026-11-14):** the live network is the R7 testnet
-> (`creg-phase-c-testnet-2026-09-26-r7`) with four validators, all run by one
-> operator. The onboarding path below is documented but **has not yet been
-> rehearsed with an independent operator**, and admission needs a two-thirds
-> attestation quorum from the existing validators. Validator-set sync from
-> Sepolia is currently degraded (pruned RPC history), so use an RPC with full
-> log history. See [CREG-COMPLETE-DOCUMENTATION.md](./CREG-COMPLETE-DOCUMENTATION.md)
-> §10 and §17.
+> **Current status (2026-12-22):** the live network is the **R9.1** testnet
+> (`creg-r9-testnet-2026-12-21`) with **five validators**, all run by one
+> operator. The fifth validator (`r9-val-5`) was admitted through a live
+> quorum-certified validator-set transition. **For joining R9.1, follow
+> [VALIDATOR_ONBOARDING_R9.md](./VALIDATOR_ONBOARDING_R9.md) and
+> [operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md).**
+> Hybrid Ed25519 + ML-DSA-44 signatures are mandatory on R9.1 (activation height
+> 1), and running a node or staking on Sepolia alone does not activate a
+> validator. The R7 enrollment sections below are retained as history and for
+> the L1-admission background; the R7 contract addresses and `creg validator
+> onboard` flow in them do **not** apply to R9.1.
 
-This is the single runbook a new validator operator follows to register, stake, configure, and pass health checks. Completing every item in this document is a requirement for participating in public verification quorum.
+For R9.1, start with [VALIDATOR_ONBOARDING_R9.md](./VALIDATOR_ONBOARDING_R9.md). This document is the legacy R7 prerequisite checklist retained for background and historical hardware/sizing guidance; the R7 L1-registration sections are not the R9.1 admission path.
 
-## Guided R7 enrollment
+## Guided R7 enrollment (legacy — not used for R9.1 admission)
+
+> **Deprecated for R9.1.** The console/`creg validator onboard` flow below
+> enrolled validators on the retired R7 chain through L1 registration. It does
+> not add a validator to R9.1. Use
+> [VALIDATOR_ONBOARDING_R9.md](./VALIDATOR_ONBOARDING_R9.md) and the
+> quorum-certified transition runbook instead.
 
 - Windows Validator Console users can select **Open validator onboarding**. The console uses a `creg` binary with `validator onboard` support.
 - In `creg console`, press `:` and select **Join R7 as a validator**. From the CLI, run `creg validator onboard`.
@@ -56,7 +67,7 @@ Votes from nodes that do not meet the sandbox and scanner-profile requirements a
 - [ ] Linux host (bare metal, VM, or Docker) or Windows host with Docker Desktop.
 - [ ] Docker installed, or ability to run a release `creg-node` binary.
 - [ ] Staking CLI tool (`creg stake` or `.\testnet\stake-validator.cmd`).
-- [ ] A Sepolia RPC that can return staking logs from the R7 deployment onward. The reviewed observer profile uses `https://sepolia.gateway.tenderly.co`.
+- [ ] A Sepolia RPC that can return staking logs from the R9.1 deployment onward. The reviewed observer profile uses `https://sepolia.gateway.tenderly.co`.
 - [ ] Sepolia ETH for gas and tCREG for stake (faucet: `creg testnet drip --address 0x...` or web faucet).
 - [ ] Read [PUBLIC_TESTNET_QUICKSTART.md](./PUBLIC_TESTNET_QUICKSTART.md).
 
@@ -91,8 +102,8 @@ export SEPOLIA_RPC_URL=https://sepolia.infura.io/v3/YOUR_KEY
 creg stake 100 --role validator \
   --key-file ~/.creg/validator-eoa.key \
   --rpc-url "$SEPOLIA_RPC_URL" \
-  --staking-addr 0x61c00EBe7C46f0bcE63942F7E15Bcc434DFC9B7C \
-  --token-addr 0xbC2a72107C6765364D0A822a88A6e6C61f30EAa6
+  --staking-addr 0x5F165997262589B80025A1D210Afcd9CFb404dAE \
+  --token-addr 0x28d9D64dC8D360Fb9f33D93E7986C5676A8750eb
 ```
 
 - [ ] Register identity (binds EVM address, node ID, Ed25519 pubkey with both signatures):
@@ -103,7 +114,7 @@ creg stake 100 --role validator \
 export CREG_NODE_URL=http://127.0.0.1:8080
 ```
 
-- [ ] Coordinate with the maintainer to collect the signatures for `approveByConsensus` on R7.
+- [ ] Coordinate with the maintainer to collect the signatures for `approveByConsensus` on the R9.1 staking contract (only if your cohort requires L1-economic admission; activation on R9.1 still needs a prior-set-certified validator-set transition).
 - [ ] Confirm membership: your address appears in the explorer validator list and `validator_set_sync_state` is healthy.
 
 ### Prepare a consensus approval with existing validator wallets

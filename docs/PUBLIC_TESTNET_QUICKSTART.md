@@ -1,12 +1,12 @@
 # Public Testnet Quickstart
 
-> **Status (2026-11-14):** The public API (`api.testnet.cregnet.dev`) serves the maintainer-run R7 chain (`creg-phase-c-testnet-2026-09-26-r7`, four validators, all run by one operator). It is idle at height 20, every package published so far is revoked, the faucet's token claims are paused, and validator-set sync from Sepolia is degraded. Treat this guide as the intended flow; see [CREG-COMPLETE-DOCUMENTATION.md](./CREG-COMPLETE-DOCUMENTATION.md) §17 for the current state and Appendix B for command syntax. Local nodes and operator-run endpoints still work.
+> **Status (2026-12-22):** The public API (`api.testnet.cregnet.dev`) serves the live **R9.1** chain `creg-r9-testnet-2026-12-21` (genesis `0xc17ee2114b73bfa74f66a92383cd9227df6e1b68b9c377a9f7a2b9bae14925ad`, five validators, web faucet and public publishing active). The self-service publisher flow has been verified end to end on R9.1; see [PUBLISHER_ONBOARDING_R9.md](./PUBLISHER_ONBOARDING_R9.md) for the verified commands and pilot evidence, and [VALIDATOR_ONBOARDING_R9.md](./VALIDATOR_ONBOARDING_R9.md) for the current validator-joining process.
 
-One-page guide for **publishers**, **developers**, and **validators** joining the Chain Registry Sepolia testnet (`creg-testnet-1`).
+One-page guide for **publishers**, **developers**, and **validators** on the Chain Registry R9.1 public testnet (`creg-r9-testnet-2026-12-21`).
 
-**Read first:** [TESTNET_PHASE_SCOPE.md](./archive/TESTNET_PHASE_SCOPE.md) (archived 2026-09-19) — defines what “verified” means today and known limits.
+**Signed chain spec:** `https://spec.testnet.cregnet.dev/r9/chain-spec.json` — verify the chain ID, genesis hash and contract addresses before transacting.
 
-**Public API (empty chain — prefer a local node for live behavior):** `https://api.testnet.cregnet.dev` — set `CREG_NODE_URL` to this (or pass `--node-url`).
+**Public API:** `https://api.testnet.cregnet.dev` — set `CREG_NODE_URL` to this (or pass `--node-url`).
 
 ---
 
@@ -17,8 +17,9 @@ One-page guide for **publishers**, **developers**, and **validators** joining th
 | **Node URL** | Set `CREG_NODE_URL=https://api.testnet.cregnet.dev` for the public fleet. Default `http://localhost:8080` is for local dev only. |
 | **Sepolia RPC** | For staking: `SEPOLIA_RPC_URL` or `CREG_ETH_RPC` |
 | **Staking Tooling** | Required for contract interactions |
-| **IPFS** | For **public testnet** publishes, set `CREG_IPFS_URL=https://ipfs.testnet.cregnet.dev` so fleet validators can fetch your tarball during admission. Local Kubo (`ipfs daemon` on `127.0.0.1:5001`) is fine for local dev only. |
-| **Two key types** | **Ed25519** (`creg keygen`) signs packages; **secp256k1 EOA** stakes tCREG on L1. |
+| **IPFS** | Run **your own Kubo** daemon (`ipfs/kubo`, API at `http://127.0.0.1:5001`) and set `CREG_IPFS_URL` to it. On the public network validators fetch your CID over the DHT from your Kubo; the shared `https://ipfs.testnet.cregnet.dev` hostname is a **read-only gateway** whose upload API is restricted to the operator fleet (external uploads get 403). See [PUBLISHER_ONBOARDING_R9.md](./PUBLISHER_ONBOARDING_R9.md). |
+| **Two key types** | **Ed25519** (`creg keygen`) signs packages; a separate **secp256k1 EOA** stakes tCREG on Sepolia and signs the publisher-authorization proof (`CREG_PUBLISHER_EVM_KEY`). Never reuse one key for both roles. |
+| **CLI runtime** | The R9.1 release CLI is linked against **glibc 2.39** (Ubuntu 24.04+). On older hosts run it in an `ubuntu:24.04` container (mount `/etc/ssl/certs` for HTTPS) or build from source. |
 | **Validator UTC clock** | Validator/block-producer hosts must run monitored NTP/chrony. Live PBFT proposals outside the 60-second clock-skew window fail closed. |
 
 **Contract addresses (Sepolia, R9 network — from the signed `r9/chain-spec.json`):**
@@ -57,46 +58,69 @@ creg keygen publisher --key-path ~/.creg/publisher.key
 Use a **separate Ethereum wallet** (not the Ed25519 key file):
 
 ```bash
-export SEPOLIA_RPC_URL=https://sepolia.infura.io/v3/YOUR_KEY
-export CREG_STAKING_ADDR=0x61c00EBe7C46f0bcE63942F7E15Bcc434DFC9B7C
-export CREG_TOKEN_ADDR=0xbC2a72107C6765364D0A822a88A6e6C61f30EAa6
+export SEPOLIA_RPC_URL=https://ethereum-sepolia-rpc.publicnode.com   # or your own Sepolia RPC
+export CREG_STAKING_ADDR=0x5F165997262589B80025A1D210Afcd9CFb404dAE
+export CREG_TOKEN_ADDR=0x28d9D64dC8D360Fb9f33D93E7986C5676A8750eb
 
-# Stake command (approve + stakeAsPublisher). The amount is positional.
+# Stake the minimum 1 tCREG (approve + stakeAsPublisher). The amount is positional.
 creg stake 1 --role publisher \
   --key-file ~/.creg/publisher-eoa.key \
-  --rpc-url "$SEPOLIA_RPC_URL"
+  --rpc-url "$SEPOLIA_RPC_URL" \
+  --staking-addr "$CREG_STAKING_ADDR" \
+  --token-addr "$CREG_TOKEN_ADDR"
 ```
 
-Acquire tCREG via the public faucet operator.
+Acquire tCREG from the proof-of-work faucet at `https://faucet.testnet.cregnet.dev` (`creg testnet drip <address> --faucet-url https://faucet.testnet.cregnet.dev --node-url https://api.testnet.cregnet.dev`). Pass the R9.1 staking/token addresses explicitly: CLI 0.1.0 defaults still point at the retired R7 contracts. The `creg testnet stake-publisher` shortcut returned an opaque `publisher stake failed` error before broadcast in the 2026-12-22 pilot; `creg stake` (optionally with `--print-commands`) or the `cast` fallback in [PUBLISHER_ONBOARDING_R9.md](./PUBLISHER_ONBOARDING_R9.md) completed the stake.
 
-### 4. Pin to fleet IPFS and publish
+### 4. Serve from your own Kubo and publish
 
-For the **public testnet**, point the CLI at the fleet IPFS gateway so admission can fetch your tarball (localhost-only CIDs cause 502/timeouts on `api.testnet.cregnet.dev`):
+Run **your own Kubo** daemon with its API on loopback (`127.0.0.1:5001`). The fleet validators fetch your tarball over the IPFS DHT from your daemon; `https://ipfs.testnet.cregnet.dev` is a **read-only gateway**, and its upload endpoint rejects external hosts with 403.
 
 ```bash
 export CREG_NODE_URL=https://api.testnet.cregnet.dev
-export CREG_IPFS_URL=https://ipfs.testnet.cregnet.dev
+export CREG_IPFS_URL=http://127.0.0.1:5001
 
-# Local dev only: run `ipfs daemon` and omit CREG_IPFS_URL (defaults to http://127.0.0.1:5001)
+# Wait until your Kubo has DHT peers (swarm/peers returns a non-empty list).
+curl -s -X POST "$CREG_IPFS_URL/api/v0/swarm/peers"
+
+# Tarball with UTF-8 package.json at the root; add, pin, and announce the CID.
+tar -czf my-package-1.0.0.tgz -C ./my-package-dir .
+CID=$(curl -s -X POST -F "file=@my-package-1.0.0.tgz" \
+  "$CREG_IPFS_URL/api/v0/add?pin=true" | tail -1 | jq -r .Hash)
+curl -s -X POST "$CREG_IPFS_URL/api/v0/routing/provide?arg=$CID"
+# Wait 10-30s, then confirm the public read gateway serves the same bytes.
+curl -fsS "https://ipfs.testnet.cregnet.dev/ipfs/$CID" | sha256sum
+
+export CREG_CHAIN_ID=creg-r9-testnet-2026-12-21
+export CREG_GENESIS_HASH=0xc17ee2114b73bfa74f66a92383cd9227df6e1b68b9c377a9f7a2b9bae14925ad
+export CREG_PUBLISHER_ADDRESS=0xYourPublisherAddress
+export CREG_MAX_TIP_AGE_SECS=86400
+read -rsp "Publisher EVM private key (hex): " CREG_PUBLISHER_EVM_KEY; echo
+export CREG_PUBLISHER_EVM_KEY
 
 creg publish ./my-package-1.0.0.tgz \
   --key-file ~/.creg/publisher.key \
-  --publisher-address 0xYourPublisherAddress
+  --publisher-address "$CREG_PUBLISHER_ADDRESS" \
+  --ipfs-url "$CREG_IPFS_URL" \
+  --node-url "$CREG_NODE_URL" \
+  --max-tip-age-secs 86400 \
+  --output json
+
+unset CREG_PUBLISHER_EVM_KEY
 ```
 
-`creg publish --help` lists every option (manifest, offline signing, IPFS URL).
-
-You can override IPFS per command: `creg publish ... --ipfs-url https://ipfs.testnet.cregnet.dev`
-
-Run `creg doctor` before publishing — it warns when `CREG_NODE_URL` is remote but `CREG_IPFS_URL` is still localhost.
+`CREG_PUBLISHER_EVM_KEY` is the EVM key that owns the on-chain stake; the CLI uses it to sign the publisher-authorization v4 proof-of-possession. The full verified walkthrough, pilot evidence and troubleshooting are in [PUBLISHER_ONBOARDING_R9.md](./PUBLISHER_ONBOARDING_R9.md).
 
 ### 5. Track status
 
 ```bash
-creg status npm:my-package@1.0.0 --node-url "$CREG_NODE_URL"
+creg status npm:my-package@1.0.0 \
+  --node-url "$CREG_NODE_URL" \
+  --max-tip-age-secs 86400 \
+  --output json
 ```
 
-**Expected today:** `pending` on observer nodes; `verified` only after validator finalization.
+**Expected:** `pending` while admission is in flight; `verified` only after validator finalization. Querying a different node before finalization can return `UNKNOWN`.
 
 ---
 
@@ -143,6 +167,40 @@ https://explorer.testnet.cregnet.dev
 
 ## Validator — join the network
 
+> **R9.1 reality (2026-12-22):** the live chain has **five validators**, all
+> currently operated by the founding operator. The fifth (`r9-val-5`) joined the
+> genesis four-validator set through a **quorum-certified validator-set
+> transition** carrying an `AuthenticatedValidatorSetSnapshot`. There is no
+> permissionless self-activation on R9.1: running a node with
+> `CREG_IS_VALIDATOR=true` or staking on Sepolia alone does not add you to the
+> active set. See [VALIDATOR_ONBOARDING_R9.md](./VALIDATOR_ONBOARDING_R9.md)
+> and [operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md).
+
+The high-level steps for an independent operator are:
+
+1. **Prepare a fresh hybrid identity** — generate new Ed25519 **and** ML-DSA-44
+   seed files with `validator_pq_keytool` (hybrid signatures are mandatory from
+   height 1), run `bind --node-id <id> --chain-id creg-r9-testnet-2026-12-21`
+   and verify `ok`; derive a fresh EVM `eth_address`. Never reuse R7 keys or a
+   publisher key.
+2. **Sync a candidate** with the R9.1 image pinned by digest
+   (`ghcr.io/samuel-1-avson/creg-node@sha256:18b3f59b9c852cbc56bbf38cc24877a541e7f1a0036ee63d10b29fc9b54f5d6d`),
+   real nsjail/gVisor sandbox, loopback-local Kubo, operator-provided P2P
+   seeds, and `CREG_P2P_MAX_PEERS_PER_SUBNET` above the fleet size.
+3. **Agree cohort terms with the existing operators.** Fee/stake policy,
+   monitoring contacts and whether an L1 tCREG stake is required for your cohort
+   are coordinated out of band. The live `val-5` admission used a fresh identity
+   with roster stake 100 and activated through the certified transition.
+4. **Quorum-certified activation.** Provide your identity tuple to the
+   operators; a quorum of the **prior** set signs a `ValidatorSetTransition`
+   at `boundary_height = current_finalized + margin` (the validated runbook used
+   +20) and submits it to `POST /v1/validator/set-transitions`. Do not edit or
+   re-sign `chain-spec.json`.
+5. **Verify and operate.** Confirm `GET /v1/validator/set-transitions` shows
+   `Committed`, `GET /v1/validators` includes your node, and your candidate
+   auto-activates at the boundary. Monitor height/finalisation, missed signing
+   windows, peers, disk and sandbox health.
+
 At public-testnet scale CREG uses a **hybrid mandatory + voluntary analysis committee** model (see `CREG_SYSTEM_WORKFLOW.md` §9.11 for details):
 
 - A small mandatory core (target 100 for large sets) is selected at admission time (VRF-seeded + stake-weighted + per-`eth_address` cap).
@@ -150,21 +208,7 @@ At public-testnet scale CREG uses a **hybrid mandatory + voluntary analysis comm
 - Any validator can voluntarily run the pipeline; their votes are recorded and improve liveness/reputation.
 - Committee membership for any package is queryable at `/v1/packages/:canonical/committee`.
 
-**External validators (high level):**
-
-1. Stake **≥ 100 tCREG** and apply on L1:
-
-```bash
-creg stake 100 --role validator \
-  --key-file ~/.creg/validator-eoa.key \
-  --rpc-url "$SEPOLIA_RPC_URL"
-```
-
-2. Generate Ed25519 validator key; register identity on the node API (`POST /v1/validators/register`).
-3. Wait for consensus admission (`approveByConsensus` from an active validator).
-4. Run `creg-node` with `CREG_IS_VALIDATOR=true`, `CREG_VALIDATOR_KEY`, signed chain spec URL.
-
-Real (non-dev) sandbox + pinned scanner profile are required for your votes to count toward public quorum. Voluntary analysis is always allowed and encouraged.
+Real (non-dev) sandbox + pinned scanner profile are required for your votes to count toward public quorum.
 
 ---
 
@@ -172,14 +216,16 @@ Real (non-dev) sandbox + pinned scanner profile are required for your votes to c
 
 | Symptom | Fix |
 |---------|-----|
-| `Publisher has no on-chain stake` | Run `creg stake --amount 1 --role publisher` with tCREG + EOA key |
-| `Insufficient stake` / 403 on publish | Same; confirm `stakedBalance > 0` on Staking contract |
+| `Publisher has no on-chain stake` | Stake at least 1 tCREG on Sepolia: `creg stake 1 --role publisher --staking-addr 0x5F165997262589B80025A1D210Afcd9CFb404dAE --token-addr 0x28d9D64dC8D360Fb9f33D93E7986C5676A8750eb --rpc-url "$SEPOLIA_RPC_URL" --key-file ~/.creg/publisher-eoa.key` (or the `cast` fallback in [PUBLISHER_ONBOARDING_R9.md](./PUBLISHER_ONBOARDING_R9.md)). |
+| `Insufficient stake` / 403 on publish | Same; confirm the same EVM address is both `--publisher-address` and staked at the R9.1 staking contract. |
+| `publisher stake failed` from `creg testnet stake-publisher` | Known CLI 0.1.0 wrapper failure in the R9.1 pilot; use `creg stake` with explicit `--staking-addr` / `--token-addr` or the `cast` commands. |
+| `chain tip is stale` | Pass `--max-tip-age-secs 86400` (or set `CREG_MAX_TIP_AGE_SECS=86400`). |
 | `expected value at line 1 column 1` on publish | UTF-8 BOM in `package.json` inside tarball |
-| `validator_set_sync=degraded` | Use archive-capable Sepolia RPC; set `epoch_block_height` in chain spec |
-| `UnknownValidator` on node | Complete L1 registration requirements |
+| CLI will not start on Ubuntu 22.04 | Release binary requires glibc 2.39; run in an `ubuntu:24.04` container (mount `/etc/ssl/certs`) or build from source |
+| `UnknownValidator` / not signing after activation | R9.1 does not use permissionless L1 self-registration. Confirm your identity is in a prior-set-signed `ValidatorSetTransition` that is `Committed` at its boundary; see [VALIDATOR_ONBOARDING_R9.md](./VALIDATOR_ONBOARDING_R9.md). |
 | `Consensus timeout` | Align scanner environment profiles across validators |
 | Wrong node / UNKNOWN status | Set `CREG_NODE_URL`; pending state is durable on its admitting node but is not a global record until finalization, so querying another node or replacing its data directory can return `UNKNOWN` |
-| Publish 502 / admission timeout | Set `CREG_IPFS_URL=https://ipfs.testnet.cregnet.dev` when using public API; confirm CID with `curl -I "https://ipfs.testnet.cregnet.dev/ipfs/<cid>"` |
+| Publish 502 / admission timeout | Use your own Kubo at `CREG_IPFS_URL=http://127.0.0.1:5001`, confirm it has DHT peers, announce with `routing/provide`, and verify `curl -fsS "https://ipfs.testnet.cregnet.dev/ipfs/<cid>"` returns the tarball. Do **not** point `CREG_IPFS_URL` at the shared edge gateway from an external host: its upload API is restricted to the operator fleet. |
 
 ---
 

@@ -1,0 +1,249 @@
+# Validator Operator Onboarding — R9.1 Public Testnet
+
+> **Status:** R9.1 is a live, five-validator testnet
+> (`creg-r9-testnet-2026-12-21`). All five validators are currently operated by
+> the founding operator; there is **no independent third-party validator yet**.
+> The fifth validator (`r9-val-5`) was added to the genesis four-validator set
+> through a live quorum-certified set transition, proving the admission mechanism
+> described below. Joining R9.1 is currently a **coordinated, prior-set-approved
+> process**, not a permissionless `curl | bash` admission.
+
+This guide is for an independent operator who wants to run a validator on R9.1.
+Read it together with the two canonical references:
+
+- [`operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md`](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md) — exact mechanism and commands for adding or rotating a validator with a quorum-certified `AuthenticatedValidatorSetSnapshot` **without re-signing `chain-spec.json`**.
+- [`VALIDATOR_ONBOARDING_CHECKLIST.md`](./VALIDATOR_ONBOARDING_CHECKLIST.md) — legacy detailed host/key checklist (written for R7/certified-committee mode; use its host-hygiene and key-handling sections, and apply the R9.1 overrides in this document).
+
+## Live network facts
+
+| Item | R9.1 value |
+| --- | --- |
+| Chain ID | `creg-r9-testnet-2026-12-21` |
+| Genesis hash | `0xc17ee2114b73bfa74f66a92383cd9227df6e1b68b9c377a9f7a2b9bae14925ad` |
+| Signed chain spec | `https://spec.testnet.cregnet.dev/r9/chain-spec.json` |
+| Public API / explorer | `https://api.testnet.cregnet.dev` / `https://explorer.testnet.cregnet.dev` |
+| Node image (pinned digest) | `ghcr.io/samuel-1-avson/creg-node@sha256:18b3f59b9c852cbc56bbf38cc24877a541e7f1a0036ee63d10b29fc9b54f5d6d` (R9.1 build, tag `r9.1-8ff7851`) |
+| Current validator set | 5 validators (4 in the signed genesis spec + `r9-val-5` admitted by certified transition) |
+| Signature scheme | Hybrid **Ed25519 + ML-DSA-44**; the signed spec sets `hybrid_signature_activation_height = 1`, so hybrid signatures are mandatory at every height |
+| Spec trust anchor | Pinned in the node build; the genesis hash must match the value above. Do not edit or re-sign the published chain spec. |
+
+R9.1 does **not** admit a new validator by simply running a node with
+`CREG_IS_VALIDATOR=true`. The active validator set changes only when a
+`ValidatorSetTransition` carrying an `AuthenticatedValidatorSetSnapshot` signed
+by a quorum of the **prior** set is committed at its boundary height. The
+chain spec remains the immutable genesis trust anchor.
+
+## Current admission policy (confirm with operators before spending)
+
+The transition runbook is the authority for the mechanics. The current cohort
+is still operator-coordinated, so agree the following with the existing
+operators **before** you buy infrastructure or stake:
+
+1. **Fresh identity required.** Generate new Ed25519 and ML-DSA-44 keys and a
+   new EVM identity. Never reuse R7 keys, never reuse a faucet/publisher key,
+   and never start the same validator key on two hosts.
+2. **Identity fields to provide.** `node_id`, Ed25519 public key, ML-DSA-44
+   public key, `pq_binding_signature`, a fresh `eth_address` for the roster,
+   roster `stake` (the `val-5` pilot used `100`), and your public P2P endpoint.
+3. **L1-economic admission vs. roster admission.** The legacy checklist
+   describes staking 100 tCREG on the Sepolia staking contract and registering
+   that stake on L1. The live `val-5` admission used a **fresh identity with
+   roster stake 100** and was activated by the certified transition itself.
+   Ask the operators whether your cohort must also complete L1 staking as an
+   economic requirement; do not assume an L1 stake transaction alone activates
+   you on R9.1.
+4. **Quorum approval.** The prior validator set must hold quorum on the new
+   roster (2/3+ of the prior set, as enforced by consensus). You cannot
+   self-activate.
+
+For the current five-validator set, quorum is 4-of-5 (initially 3-of-4 for the
+genesis four). The transition must use `boundary_height = current_finalized + margin`
+(the validated runbook used a 20-block margin, measured from the finalised head,
+not just the tip) so all honest nodes observe the certificate before activation.
+
+## Host and key prerequisites
+
+| Requirement | Guidance |
+| --- | --- |
+| OS / runtime | Linux x86_64; Docker Engine; persistent data directory. Pin the node image by digest, not a mutable tag (Kubo `ipfs/kubo:latest` in the pilot should be pinned by digest too). |
+| CPU / RAM / disk | The live GCP fleet uses `e2-standard-2` instances (2 vCPU, 8 GB RAM). The legacy checklist recommends 4 vCPU / 8 GB for headroom. Use a 50 GB+ SSD and leave space for snapshots and scanner databases. |
+| Network | Stable public IP; inbound **TCP 9001** for libp2p (the R9.1 P2P listen is `/ip4/0.0.0.0/tcp/9001`). Keep node RPC/gRPC/operator ports private: bind `CREG_LISTEN` to loopback or private interface, use a firewall, and never expose the operator API or port **8081** to the public internet. The public edge TLS proxy is operator-managed. |
+| Time sync | NTP/chrony active and healthy; consensus deadlines and certificate timestamps depend on it. |
+| Sandbox | Real nsjail/gVisor scanner isolation must pass the node's sandbox self-check. **Never** set `CREG_DEV_SANDBOX=true` in production, and do not fake scanner outputs. The node executes untrusted package code during verification. |
+| Kubo | Run `ipfs/kubo` on the validator host with gateway/API bound to loopback (`127.0.0.1:8080`, `127.0.0.1:5001`). Validators use it to fetch publisher CIDs. Do not expose the Kubo API publicly. |
+| Filesystem ownership | The node runs as **uid/gid 10002**. Own the data directory and mounted key files with `10002:10002`; key files mode `0600`, read-only mount. Seed files and mnemonic backups must never be world-readable or committed to git. |
+
+> **Hard-won failure modes from the live rollout**
+> - `finalized` lags `tip` in normal operation; a boundary height computed from
+>   the tip can be skipped. Always derive the boundary from the finalised head.
+> - With more validators than the libp2p default per-subnet cap, meshes
+>   partition and the chain stalls. Set `CREG_P2P_MAX_PEERS_PER_SUBNET` (and
+>   the sub-cap env `CREG_SUB_CAP_V4`) above the fleet size (for example 8).
+> - Missing a single seed file makes the pod exit at boot with
+>   `validator_signing_key missing`; check both Ed25519 and ML-DSA seeds are
+>   mounted before activation.
+> - Restarting nodes one at a time is safe; never wipe or redeploy multiple
+>   validators together.
+> - Do not rely on `CREG_STAKING_ADDR` defaults in CLI 0.1.0 (they are R7
+>   addresses). Pass the R9.1 contract addresses explicitly.
+
+## Phase 1 — Generate the hybrid validator identity
+
+Use the `validator_pq_keytool` helper (source:
+`chain-registry/crates/cli/examples/validator_pq_keytool.rs`; build it from the
+matching R9.1 source or obtain it from the operator release bundle). It
+generates the two seed files used by the node's hybrid signer:
+
+```bash
+# Paths are examples; keep them in a root-only/uid-10002 directory on the host.
+validator_pq_keytool keygen \
+  --ed-out ~/.creg/validator-ed25519.key \
+  --pq-out ~/.creg/validator-mldsa44.key
+
+# Bind the ML-DSA-44 key to the Ed25519 identity under this chain ID.
+# Note the node_id printed by keygen and pass it here.
+validator_pq_keytool bind \
+  --node-id r9-val-N \
+  --chain-id creg-r9-testnet-2026-12-21
+```
+
+The `bind` command must print `ok` and emit the `pq_binding_signature` that
+goes into the validator identity. Check that `--ed-out` and `--pq-out` come from
+the same `keygen` run; a mismatched pair fails node boot with
+`hybrid key mismatch` (or `validator_signing_key missing` if a file is absent).
+
+Then:
+
+```bash
+chmod 600 ~/.creg/validator-ed25519.key ~/.creg/validator-mldsa44.key
+sudo chown 10002:10002 ~/.creg/validator-ed25519.key ~/.creg/validator-mldsa44.key
+```
+
+Create the fresh EVM `eth_address` for the roster (a new key, never R7 and
+never your publisher EOA). Back up both seed files and the EVM key offline;
+losing the Ed25519 or ML-DSA seed permanently loses the validator identity.
+
+## Phase 2 — Start a synced candidate (not yet a validator)
+
+Get the current operator-provided P2P seed/peer list out of band. R9.1's signed
+chain spec's `bootnodes` array is empty on R9.1, so peers come from the operator roster.
+
+Run the pinned R9.1 image with persistent `/data` storage, the two seed files
+mounted read-only, and a local Kubo. The observed R9.1 container environment
+uses these variable names (never put secret values in git or image builds):
+
+```dotenv
+CREG_TESTNET=true
+CREG_NODE_ROLE=validator                    # keep admission gated by the transition; operators may use candidate mode pre-activation
+CREG_ADMISSION_AUTO_ACTIVATE=true           # auto-activate only after a committed valid transition covers this identity
+CREG_CHAIN_SPEC_URL=https://spec.testnet.cregnet.dev/r9/chain-spec.json
+CREG_DATA_DIR=/data
+CREG_LISTEN=127.0.0.1:8081                  # private only; do not expose 8081 publicly
+CREG_GRPC_ADDR=127.0.0.1:50051              # private only
+CREG_P2P_LISTEN=/ip4/0.0.0.0/tcp/9001
+CREG_P2P_SEEDS=<operator-provided bootstrap peers>
+CREG_PEERS=<operator-provided HTTP peer endpoints>
+CREG_P2P_MAX_PEERS_PER_SUBNET=8             # above the fleet size; avoids mesh partitioning
+CREG_ETH_RPC=<Sepolia JSON-RPC URL>
+CREG_ETH_RPC_FALLBACKS=<comma-separated Sepolia fallback URLs>
+CREG_IPFS_URL=http://127.0.0.1:5001         # local Kubo, loopback
+CREG_VALIDATOR_KEY_FILE=/run/creg/validator-ed25519.key
+CREG_VALIDATOR_PQ_KEY_FILE=/run/creg/validator-mldsa44.key
+CREG_SCANNER_PROFILE_DIGEST=<operator-provided fleet profile digest>
+CREG_THREAT_DB_PATH=/usr/local/share/creg/threat-db.json
+CREG_OSV_SNAPSHOT_PATH=/var/lib/creg/osv-snapshot.json
+CREG_OSV_SNAPSHOT_EPOCH=<operator-provided epoch>
+CREG_OSV_LIVE_FALLBACK=false
+CREG_OSV_CONSENSUS=true
+CREG_OSV_BLOCK_CRITICAL=true
+CREG_EXPOSE_PUBLIC_METRICS_DOCS=false
+```
+
+Also set the operator API key variable (`CREG_OPERATOR_API_KEY`) to a
+high-entropy secret generated for this host; do not reuse the fleet's key.
+Confirm the exact env contract against the R9.1 release compose/notes; the
+values above are the observed names, with placeholders for everything that must
+come from the current operators.
+
+Start the node in candidate mode and let it **sync and finalise** before asking
+for admission:
+
+- Query your private RPC (`http://127.0.0.1:8081/v1/status` or the status
+  command supported by the image) until the node reports a recent verified tip
+  and finalised head matching the public network.
+- Check logs for a healthy peer mesh, hybrid signature verification, and no
+  sandbox/scanner-degraded warnings. Public metrics docs are disabled in the
+  fleet.
+- Do not expose the candidate's RPC or gRPC endpoints to the internet.
+- Do not run the validator seed on any other host, even for testing. A second
+  signer with the same key violates the operator safety rules.
+
+## Phase 3 — Submit the certified roster transition
+
+Once the candidate is synced, give the operators the exact tuple from Phase 1:
+
+- `node_id`, Ed25519 public key, ML-DSA-44 public key, `pq_binding_signature`;
+- fresh `eth_address`;
+- roster `stake` (the live example used `100`);
+- P2P listen address and reachable public endpoint.
+
+The operators then execute the **prior-set** signing and submission described
+in [`operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md`](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md):
+
+1. Build the new `ValidatorSetSnapshot` including your entry (five existing
+   validators plus your fresh identity for a six-validator set, or replacing a
+   rotated member).
+2. Choose `boundary_height = current_finalized + 20` (or a larger margin), not
+   from the unfinalised tip.
+3. Collect `ValidatorSetTransition` signatures from a quorum of the **prior**
+   set and post the transition with `POST /v1/validator/set-transitions`; never
+   re-sign or mutate the published `chain-spec.json`.
+4. Wait for finalisation of the boundary height, then verify
+   `GET /v1/validator/set-transitions` shows `Committed` and the new validator
+   appears in the active set (`GET /v1/validators`), with the sixth validator
+   contributing to quorum once activated.
+
+Your candidate with `CREG_ADMISSION_AUTO_ACTIVATE=true` activates at the
+boundary height. It does not sign before that height. Watch its logs for the
+foreground progress messages (`Activated`, `Signed`, `Finalized`) and the
+chain for increasing height with your signer in the quorum.
+
+## Phase 4 — Post-activation verification
+
+Run these checks from your own host before announcing readiness:
+
+| Check | Expected |
+| --- | --- |
+| Local status | Verified recent block, finalised head advancing on activity; hybrid `ml_dsa` evidence present. |
+| Peer mesh | Connected to the operator seeds/peers; no isolated partition; per-subnet cap exceeds fleet size. |
+| Validator set | `GET /v1/validators` (or the public API through the edge) lists your node ID, Ed25519/PQ keys, and the expected stake. |
+| Transition record | `GET /v1/validator/set-transitions` shows your transition `Committed` at the intended boundary. |
+| Package smoke test | A cooperative publisher package reaches the normal evidence/quorum path with your validator participating. Do not publish a test package to the public network without agreeing it with the operators first. |
+| Restart safety | Rolling restart of **your** node (never all validators at once) returns to the same finalised head without double-signing. |
+| Monitoring | Alert on height stall, finalised lag, peer count drop, missed signing windows, disk pressure, and sandbox degradation. |
+
+## Key handling and incident rules
+
+- Maintain one active signer per validator identity. If hardware is
+  compromised, stop the node, rotate to a new identity through a new certified
+  transition, and never reuse the old key.
+- Back up `/data` (including `validator-set-history.json`) and the seed files
+  separately. A fresh data directory without keys boots an unactivated
+  candidate, not the validator.
+- Keep `chain-spec.json` untouched and verify its genesis hash matches the
+  pinned value. Never regenerate genesis for a live-network operation.
+- Follow [`INCIDENT_RESPONSE_RUNBOOK.md`](./INCIDENT_RESPONSE_RUNBOOK.md) for
+  chain halts, fork symptoms, split views, or compromised keys, and
+  [`SECURITY_OPS_RUNBOOK.md`](./SECURITY_OPS_RUNBOOK.md) for key management and
+  network hardening.
+
+## Practical reality check
+
+At the time of writing, R9.1's five validators are one operator's fleet, so an
+external validator is a **decentralisation milestone that still needs an
+operator handshake**. The mechanism is live and proven (`r9-val-5`), but the
+social and economic admission policy (cohort terms, L1 stake requirements,
+monitoring expectations, legal/ops contacts) is not yet a permissionless
+contract. Start the technical preparation in Phases 1–2 now; do not spend on
+infrastructure or L1 stake until the existing operators confirm the current
+cohort policy in writing.
