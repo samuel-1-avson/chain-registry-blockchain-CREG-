@@ -846,3 +846,57 @@ async fn grouped_validator_register_alias_requires_ownership_proofs() -> anyhow:
 
     Ok(())
 }
+
+#[tokio::test]
+async fn public_validator_profile_reports_unavailable_membership_authority() -> anyhow::Result<()> {
+    let (state, tempdir, p2p_handle, tx_sender, _tx_receiver) = make_test_state(0).await?;
+    let (_, evm_address) = make_evm_keypair();
+    {
+        let mut s = state.write().await;
+        let validator = common::Validator {
+            id: "node-profile".into(),
+            alias: "profile".into(),
+            pubkey: "aa".repeat(32),
+            eth_address: evm_address.clone(),
+            stake: 100,
+            reputation: 7,
+            status: "active".into(),
+            ..Default::default()
+        };
+        s.validator_set.validators.push(validator.clone());
+        s.validator_set_bootstrap.validators.push(validator);
+    }
+    let app = router(
+        state.clone(),
+        new_event_bus(),
+        RateLimiter::new(RateLimitConfig::default()),
+        AttestationStore::new(),
+        crate::config::CorsConfig::default(),
+        tx_sender,
+        p2p_handle,
+    );
+    let available = app
+        .clone()
+        .oneshot(Request::get(format!("/v1/public/validators/{evm_address}")).body(Body::empty())?)
+        .await?;
+    assert_eq!(available.status(), StatusCode::OK);
+    let available_body = axum::body::to_bytes(available.into_body(), usize::MAX).await?;
+    let available_json: serde_json::Value = serde_json::from_slice(&available_body)?;
+    assert_eq!(available_json["membership_authority"], "available");
+    assert!(available_json["certified_membership"].is_object());
+
+    std::fs::write(
+        tempdir.path().join("validator-set-history.json"),
+        b"{malformed-history",
+    )?;
+    let unavailable = app
+        .oneshot(Request::get(format!("/v1/public/validators/{evm_address}")).body(Body::empty())?)
+        .await?;
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(unavailable.into_body(), usize::MAX).await?;
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(json["membership_authority"], "unavailable");
+    assert_eq!(json["code"], "membership_authority_unavailable");
+    assert_eq!(json["error"], "validator membership authority unavailable");
+    Ok(())
+}
