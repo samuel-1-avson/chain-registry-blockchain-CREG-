@@ -47,7 +47,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const ROOTFS_DIGEST_MANIFEST_FILENAME: &str = "rootfs-digests.json";
@@ -118,66 +118,137 @@ pub struct VerifiedRootfs {
     pub file_count: usize,
 }
 
-/// Rootfs verification is expensive (14k+ files): the startup self-test fills
-/// this cache, package runs reuse it for an hour, and the mount identity plus
-/// manifest digest invalidate it early when the tree is swapped. The plan's
-/// hourly verification is lazy: the next run after the TTL re-hashes the tree.
+/// Rootfs verification hashes 14k+ files, so package runs reuse a verified
+/// result for up to an hour. Reuse also requires an unchanged manifest digest
+/// and an unchanged [`RootfsFingerprint`], so an edit inside the tree forces a
+/// full hash before the next run. The hourly check is lazy: the next run after
+/// the TTL re-hashes the tree.
 pub const ROOTFS_VERIFY_TTL: Duration = Duration::from_secs(60 * 60);
 
+/// A tree that changed more recently than this is hashed on every run and not
+/// cached. File timestamps advance in ticks (milliseconds on ext4 and NTFS, up
+/// to two seconds elsewhere), so an edit in the same tick as the fingerprint
+/// could leave the timestamps equal.
+const ROOTFS_SETTLE_TIME: Duration = Duration::from_secs(5);
+
+/// SHA-256 over the metadata of a rootfs directory and everything in it.
+///
+/// On Unix this includes ctime, which the kernel sets on every content or
+/// attribute change and which no system call can set to a chosen value. It does
+/// not see changes made below the filesystem (raw block device, the backing
+/// store of a mount), a ctime forged by root moving the system clock, or writes
+/// through an existing shared mapping until the kernel updates the timestamps.
+/// [`ROOTFS_VERIFY_TTL`] bounds those.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RootfsIdentity {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(not(unix))]
-    modified_nanos: u128,
+struct RootfsFingerprint {
+    digest: [u8; 32],
+    newest_change: SystemTime,
 }
 
 #[derive(Debug, Clone)]
 struct RootfsVerificationCacheEntry {
     verified: VerifiedRootfs,
     verified_at: Instant,
-    identity: RootfsIdentity,
+    fingerprint: RootfsFingerprint,
     manifest_sha256: String,
 }
 
-static ROOTFS_VERIFICATION_CACHE: OnceLock<
-    Mutex<HashMap<(PathBuf, String), RootfsVerificationCacheEntry>>,
-> = OnceLock::new();
+type RootfsVerificationCache = Mutex<HashMap<(PathBuf, String), RootfsVerificationCacheEntry>>;
 
-fn rootfs_verification_cache(
-) -> &'static Mutex<HashMap<(PathBuf, String), RootfsVerificationCacheEntry>> {
-    ROOTFS_VERIFICATION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+static ROOTFS_VERIFICATION_CACHE: OnceLock<RootfsVerificationCache> = OnceLock::new();
+
+/// The time of one verification: `wall` is compared with file timestamps,
+/// `monotonic` with the age of a cache entry.
+#[derive(Debug, Clone, Copy)]
+struct RootfsCheckTime {
+    wall: SystemTime,
+    monotonic: Instant,
 }
 
-#[cfg(test)]
-pub fn clear_rootfs_verification_cache() {
-    if let Ok(mut cache) = rootfs_verification_cache().lock() {
-        cache.clear();
+impl RootfsCheckTime {
+    fn now() -> Self {
+        Self {
+            wall: SystemTime::now(),
+            monotonic: Instant::now(),
+        }
     }
 }
 
-fn rootfs_identity(path: &Path) -> Option<RootfsIdentity> {
-    let metadata = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(RootfsIdentity {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        })
+/// How [`resolve_rootfs_with_cache`] established that the tree matches its pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootfsCheck {
+    Hashed,
+    Cached,
+}
+
+/// Feed one entry's metadata to `hasher` and return when the entry last changed.
+#[cfg(unix)]
+fn hash_entry_metadata(hasher: &mut Sha256, meta: &std::fs::Metadata) -> Result<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    for value in [
+        meta.dev(),
+        meta.ino(),
+        u64::from(meta.mode()),
+        u64::from(meta.uid()),
+        u64::from(meta.gid()),
+        meta.rdev(),
+        meta.size(),
+    ] {
+        hasher.update(value.to_le_bytes());
     }
-    #[cfg(not(unix))]
-    {
-        let modified = metadata.modified().ok()?;
-        Some(RootfsIdentity {
-            modified_nanos: modified
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_nanos(),
-        })
+    for value in [
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ] {
+        hasher.update(value.to_le_bytes());
     }
+    let since_epoch = Duration::new(
+        u64::try_from(meta.ctime()).unwrap_or(0),
+        u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+    );
+    Ok(SystemTime::UNIX_EPOCH + since_epoch)
+}
+
+/// Feed one entry's metadata to `hasher` and return when the entry last changed.
+/// The production rootfs is Linux; std exposes no ctime here, so an edit that
+/// restores the size and mtime is only caught by the TTL.
+#[cfg(not(unix))]
+fn hash_entry_metadata(hasher: &mut Sha256, meta: &std::fs::Metadata) -> Result<SystemTime> {
+    let modified = meta.modified()?;
+    let kind = if meta.is_dir() {
+        b'd'
+    } else if meta.is_symlink() {
+        b'l'
+    } else {
+        b'f'
+    };
+    hasher.update([kind, u8::from(meta.permissions().readonly())]);
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(
+        modified
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos()
+            .to_le_bytes(),
+    );
+    Ok(modified)
+}
+
+/// Fingerprint `dir` from metadata alone, without reading file contents.
+fn rootfs_fingerprint(dir: &Path) -> Result<RootfsFingerprint> {
+    let mut hasher = Sha256::new();
+    let mut newest_change = hash_entry_metadata(&mut hasher, &std::fs::metadata(dir)?)?;
+    for (rel, path, _) in list_rootfs_tree(dir)? {
+        hasher.update((rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        let changed = hash_entry_metadata(&mut hasher, &std::fs::symlink_metadata(&path)?)?;
+        newest_change = newest_change.max(changed);
+    }
+    Ok(RootfsFingerprint {
+        digest: hasher.finalize().into(),
+        newest_change,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -361,7 +432,9 @@ fn rootfs_matches_pin(
     Ok((false, exact_sha, exact_count))
 }
 
-fn rootfs_tree_entries(dir: &Path) -> Result<Vec<RootfsTreeEntry>> {
+/// Every entry below `dir` with its relative path, sorted, without following
+/// symlinks.
+fn list_rootfs_tree(dir: &Path) -> Result<Vec<(String, PathBuf, std::fs::FileType)>> {
     if !dir.is_dir() {
         anyhow::bail!("rootfs path '{}' is not a directory", dir.display());
     }
@@ -392,7 +465,11 @@ fn rootfs_tree_entries(dir: &Path) -> Result<Vec<RootfsTreeEntry>> {
     }
 
     rel_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(rel_entries)
+}
 
+fn rootfs_tree_entries(dir: &Path) -> Result<Vec<RootfsTreeEntry>> {
+    let rel_entries = list_rootfs_tree(dir)?;
     let mut entries = Vec::with_capacity(rel_entries.len());
     for (rel, full_path, ft) in rel_entries {
         let meta = std::fs::symlink_metadata(&full_path)?;
@@ -482,6 +559,21 @@ fn verify_embedded_rootfs_manifest(on_disk: &RootfsDigestManifest) -> Result<()>
 /// Strictly resolve and verify an ecosystem rootfs directory against
 /// `<rootfs_base>/rootfs-digests.json`. NEVER falls back to `/`.
 pub fn resolve_rootfs_strict(rootfs_base: &Path, ecosystem: &str) -> Result<VerifiedRootfs> {
+    let cache = ROOTFS_VERIFICATION_CACHE.get_or_init(Default::default);
+    let (verified, _) =
+        resolve_rootfs_with_cache(rootfs_base, ecosystem, cache, RootfsCheckTime::now())?;
+    Ok(verified)
+}
+
+/// [`resolve_rootfs_strict`] with an explicit cache and check time. Sample `now`
+/// before the call: a later time could treat an edit made during the check as
+/// settled.
+fn resolve_rootfs_with_cache(
+    rootfs_base: &Path,
+    ecosystem: &str,
+    cache: &RootfsVerificationCache,
+    now: RootfsCheckTime,
+) -> Result<(VerifiedRootfs, RootfsCheck)> {
     let eco = normalize_sandbox_ecosystem(ecosystem)?;
     if !rootfs_base.is_dir() {
         anyhow::bail!(
@@ -522,16 +614,16 @@ pub fn resolve_rootfs_strict(rootfs_base: &Path, ecosystem: &str) -> Result<Veri
     let key_path = std::fs::canonicalize(rootfs_base).unwrap_or_else(|_| rootfs_base.to_path_buf());
     let key = (key_path, eco.to_string());
     let manifest_sha256 = hex::encode(Sha256::digest(raw_manifest.as_bytes()));
-    let identity = rootfs_identity(&eco_dir);
-    if let Some(identity) = identity {
-        if let Ok(cache) = rootfs_verification_cache().lock() {
-            if let Some(entry) = cache.get(&key) {
-                if entry.identity == identity
-                    && entry.manifest_sha256 == manifest_sha256
-                    && entry.verified_at.elapsed() < ROOTFS_VERIFY_TTL
-                {
-                    return Ok(entry.verified.clone());
-                }
+    // Taken before hashing, so an edit during the hash changes the next
+    // fingerprint. Without a fingerprint the tree is hashed and not cached.
+    let fingerprint = rootfs_fingerprint(&eco_dir).ok();
+    if let (Some(fingerprint), Ok(entries)) = (fingerprint, cache.lock()) {
+        if let Some(entry) = entries.get(&key) {
+            if entry.fingerprint == fingerprint
+                && entry.manifest_sha256 == manifest_sha256
+                && now.monotonic.saturating_duration_since(entry.verified_at) < ROOTFS_VERIFY_TTL
+            {
+                return Ok((entry.verified.clone(), RootfsCheck::Cached));
             }
         }
     }
@@ -561,20 +653,23 @@ pub fn resolve_rootfs_strict(rootfs_base: &Path, ecosystem: &str) -> Result<Veri
         sha256: pinned.sha256.clone(),
         file_count: pinned.file_count,
     };
-    if let Some(identity) = identity {
-        if let Ok(mut cache) = rootfs_verification_cache().lock() {
-            cache.insert(
-                key,
-                RootfsVerificationCacheEntry {
-                    verified: verified.clone(),
-                    verified_at: Instant::now(),
-                    identity,
-                    manifest_sha256,
-                },
-            );
-        }
+    let settled = fingerprint.filter(|f| {
+        now.wall
+            .duration_since(f.newest_change)
+            .is_ok_and(|age| age >= ROOTFS_SETTLE_TIME)
+    });
+    if let (Some(fingerprint), Ok(mut entries)) = (settled, cache.lock()) {
+        entries.insert(
+            key,
+            RootfsVerificationCacheEntry {
+                verified: verified.clone(),
+                verified_at: now.monotonic,
+                fingerprint,
+                manifest_sha256,
+            },
+        );
     }
-    Ok(verified)
+    Ok((verified, RootfsCheck::Hashed))
 }
 
 /// Write a `rootfs-digests.json` manifest for testing or rootfs build scripts.
@@ -2729,7 +2824,6 @@ mod tests {
         assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
         std::fs::write(eco.join("dev/null"), b"").unwrap();
         resolve_rootfs_strict(base, "npm").unwrap();
-        clear_rootfs_verification_cache();
 
         // An empty `/work` directory is nsjail's tmpfs mount artifact; content
         // inside it is still tampering.
@@ -2738,7 +2832,6 @@ mod tests {
         assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
         std::fs::remove_file(eco.join("work/payload")).unwrap();
         resolve_rootfs_strict(base, "npm").unwrap();
-        clear_rootfs_verification_cache();
 
         // An empty file anywhere else is still an unexpected change.
         std::fs::write(eco.join("pkg/other.tar.gz"), b"").unwrap();
@@ -2752,21 +2845,191 @@ mod tests {
         assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{err}");
     }
 
+    /// A verified rootfs with its own cache, so parallel tests cannot disturb
+    /// it. `now` is far enough ahead that the fresh tree counts as settled.
+    struct CachedRootfs {
+        dir: tempfile::TempDir,
+        cache: RootfsVerificationCache,
+        now: RootfsCheckTime,
+        verified: VerifiedRootfs,
+    }
+
+    impl CachedRootfs {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            pristine_rootfs(dir.path());
+            write_rootfs_digest_manifest(dir.path(), &["npm"]).unwrap();
+            let cache = RootfsVerificationCache::default();
+            let now = RootfsCheckTime {
+                wall: SystemTime::now() + Duration::from_secs(60),
+                monotonic: Instant::now(),
+            };
+            let (verified, check) =
+                resolve_rootfs_with_cache(dir.path(), "npm", &cache, now).expect("first verify");
+            assert_eq!(check, RootfsCheck::Hashed);
+            let rootfs = Self {
+                dir,
+                cache,
+                now,
+                verified,
+            };
+            assert_eq!(rootfs.check().expect("cached verify"), RootfsCheck::Cached);
+            rootfs
+        }
+
+        fn eco(&self) -> PathBuf {
+            self.dir.path().join("npm")
+        }
+
+        fn check_at(&self, now: RootfsCheckTime) -> Result<RootfsCheck> {
+            let (verified, check) =
+                resolve_rootfs_with_cache(self.dir.path(), "npm", &self.cache, now)?;
+            assert_eq!(verified.sha256, self.verified.sha256);
+            assert_eq!(verified.file_count, self.verified.file_count);
+            Ok(check)
+        }
+
+        fn check(&self) -> Result<RootfsCheck> {
+            self.check_at(self.now)
+        }
+
+        fn assert_mismatch(&self, edit: &str) {
+            let err = match self.check() {
+                Ok(check) => panic!("{edit}: accepted as {check:?}"),
+                Err(err) => err.to_string(),
+            };
+            assert!(err.contains("KB-ROOTFS-DIGEST-MISMATCH"), "{edit}: {err}");
+        }
+    }
+
+    /// Longer than one timestamp tick, so the next edit gets a new timestamp.
+    /// Production relies on `ROOTFS_SETTLE_TIME` instead.
+    fn wait_for_timestamp_tick() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     #[test]
     fn rootfs_verification_cache_reuses_the_verified_tree() {
+        let rootfs = CachedRootfs::new();
+        assert_eq!(rootfs.check().unwrap(), RootfsCheck::Cached);
+
+        // An edit in place is tampering, also inside the TTL.
+        std::fs::write(rootfs.eco().join("bin/sh"), b"#!/bin/evil").unwrap();
+        rootfs.assert_mismatch("changed content");
+    }
+
+    #[test]
+    fn rootfs_cache_notices_every_kind_of_edit() {
+        type Edit = fn(&Path);
+        let edits: &[(&str, Edit)] = &[
+            ("same-size content", |eco| {
+                std::fs::write(eco.join("bin/sh"), b"#!/bin/evilbox").unwrap()
+            }),
+            ("added file", |eco| {
+                std::fs::write(eco.join("bin/extra"), b"x").unwrap()
+            }),
+            ("added empty directory", |eco| {
+                std::fs::create_dir(eco.join("bin/extra")).unwrap()
+            }),
+            ("removed file", |eco| {
+                std::fs::remove_file(eco.join("etc/group")).unwrap()
+            }),
+            ("renamed file", |eco| {
+                std::fs::rename(eco.join("etc/group"), eco.join("etc/gruop")).unwrap()
+            }),
+            ("replaced by rename", |eco| {
+                std::fs::write(eco.join("bin/new"), b"#!/bin/evilbox").unwrap();
+                std::fs::rename(eco.join("bin/new"), eco.join("bin/sh")).unwrap();
+            }),
+        ];
+        for (name, edit) in edits {
+            let rootfs = CachedRootfs::new();
+            wait_for_timestamp_tick();
+            edit(&rootfs.eco());
+            rootfs.assert_mismatch(name);
+        }
+    }
+
+    /// Size and mtime can be put back after an edit; ctime cannot.
+    #[cfg(unix)]
+    #[test]
+    fn rootfs_cache_notices_an_edit_that_restores_size_and_mtime() {
+        let rootfs = CachedRootfs::new();
+        let sh = rootfs.eco().join("bin/sh");
+        let before = std::fs::metadata(&sh).unwrap();
+        wait_for_timestamp_tick();
+        std::fs::write(&sh, b"#!/bin/evilbox").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&sh)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&sh).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        rootfs.assert_mismatch("restored size and mtime");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rootfs_cache_notices_a_mode_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let rootfs = CachedRootfs::new();
+        wait_for_timestamp_tick();
+        let sh = rootfs.eco().join("bin/sh");
+        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        rootfs.assert_mismatch("setuid bit");
+    }
+
+    /// nsjail's own mount targets change the fingerprint but still match the
+    /// pin: one more hash, then the cache works again.
+    #[test]
+    fn rootfs_cache_recovers_after_a_jail_run_leaves_mount_targets() {
+        let rootfs = CachedRootfs::new();
+        wait_for_timestamp_tick();
+        leave_mount_targets(rootfs.dir.path());
+        assert_eq!(rootfs.check().unwrap(), RootfsCheck::Hashed);
+        assert_eq!(rootfs.check().unwrap(), RootfsCheck::Cached);
+    }
+
+    /// An edit in the same timestamp tick as the fingerprint could go unseen,
+    /// so a tree is only cached once it has been left alone for a while.
+    #[test]
+    fn recently_changed_rootfs_is_not_cached() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path();
-        pristine_rootfs(base);
-        write_rootfs_digest_manifest(base, &["npm"]).unwrap();
-        clear_rootfs_verification_cache();
+        pristine_rootfs(dir.path());
+        write_rootfs_digest_manifest(dir.path(), &["npm"]).unwrap();
+        let changed = rootfs_fingerprint(&dir.path().join("npm"))
+            .unwrap()
+            .newest_change;
+        let cache = RootfsVerificationCache::default();
+        let check_after = |age: Duration| {
+            let now = RootfsCheckTime {
+                wall: changed + age,
+                monotonic: Instant::now(),
+            };
+            let (_, check) = resolve_rootfs_with_cache(dir.path(), "npm", &cache, now).unwrap();
+            check
+        };
+        let too_fresh = ROOTFS_SETTLE_TIME - Duration::from_millis(1);
+        assert_eq!(check_after(too_fresh), RootfsCheck::Hashed);
+        assert_eq!(check_after(too_fresh), RootfsCheck::Hashed);
+        assert_eq!(check_after(ROOTFS_SETTLE_TIME), RootfsCheck::Hashed);
+        assert_eq!(check_after(ROOTFS_SETTLE_TIME), RootfsCheck::Cached);
+    }
 
-        let first = resolve_rootfs_strict(base, "npm").expect("first verify");
-        std::fs::write(base.join("npm/bin/sh"), b"#!/bin/evil").unwrap();
-        let cached = resolve_rootfs_strict(base, "npm").expect("cached verify");
-        assert_eq!(cached.sha256, first.sha256);
-
-        clear_rootfs_verification_cache();
-        assert!(resolve_rootfs_strict(base, "npm").is_err());
+    #[test]
+    fn rootfs_cache_entry_expires_after_the_ttl() {
+        let rootfs = CachedRootfs::new();
+        let after = |age: Duration| RootfsCheckTime {
+            monotonic: rootfs.now.monotonic + age,
+            ..rootfs.now
+        };
+        let last_second = after(ROOTFS_VERIFY_TTL - Duration::from_secs(1));
+        assert_eq!(rootfs.check_at(last_second).unwrap(), RootfsCheck::Cached);
+        let expired = after(ROOTFS_VERIFY_TTL);
+        assert_eq!(rootfs.check_at(expired).unwrap(), RootfsCheck::Hashed);
     }
 
     #[test]
@@ -2776,19 +3039,17 @@ mod tests {
 
     #[test]
     fn rootfs_cache_is_invalidated_by_a_manifest_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path();
-        pristine_rootfs(base);
-        let mut manifest = write_rootfs_digest_manifest(base, &["npm"]).unwrap();
-        clear_rootfs_verification_cache();
-        resolve_rootfs_strict(base, "npm").expect("first verify");
+        let rootfs = CachedRootfs::new();
+        let manifest_path = rootfs.dir.path().join(ROOTFS_DIGEST_MANIFEST_FILENAME);
+        let mut manifest: RootfsDigestManifest =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
         manifest.ecosystems.get_mut("npm").unwrap().sha256 = "00".repeat(32);
         std::fs::write(
-            base.join(ROOTFS_DIGEST_MANIFEST_FILENAME),
+            &manifest_path,
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
-        assert!(resolve_rootfs_strict(base, "npm").is_err());
+        rootfs.assert_mismatch("changed manifest");
     }
 
     /// A rootfs built with some mount targets already present (pinned as empty
@@ -2806,7 +3067,6 @@ mod tests {
         leave_mount_targets(base);
         let verified = resolve_rootfs_strict(base, "npm").unwrap();
         assert_eq!(verified.sha256, pinned.sha256);
-        clear_rootfs_verification_cache();
         // A pinned target that disappears is a real change.
         std::fs::remove_file(base.join("npm/dev/null")).unwrap();
         assert!(resolve_rootfs_strict(base, "npm").is_err());
