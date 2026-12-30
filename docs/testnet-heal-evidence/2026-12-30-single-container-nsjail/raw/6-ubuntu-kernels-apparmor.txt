@@ -1,0 +1,134 @@
+################ /boot-k/vmlinuz-6.8.0-163-generic
+[?7lSeaBIOS (version 1.16.3-debian-1.16.3-2)
+Booting from ROM...
+[?7l
+GUEST kernel=6.8.0-163-generic lsm=lockdown,capability,landlock,yama,apparmor
+loaded creg-zone3-sandbox
+loaded docker-default
+
+=================== G v2 sandboxd options: no masks, creg-zone3-sandbox | restrict_userns=1
+label=creg-zone3-sandbox (enforce)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=0
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=0
+--- nsjail log (warnings, errors, fatal)
+VERDICT: jail started, /bin/true ran
+
+=================== H creg-zone3-sandbox but Docker masks kept | restrict_userns=1
+label=creg-zone3-sandbox (enforce)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=11
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T16:21:43+0000][1] mountRWIfPossible():135 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src: 'none' dstpath: '/tmp/nsjail.10002.root//proc' could not mount read-write, falling back to mounting read-only directly
+[W][2026-12-30T16:21:43+0000][1] mountPt():221 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src:'none' dstpath:'/tmp/nsjail.10002.root//proc' failed: Operation not permitted
+[W][2026-12-30T16:21:43+0000][1] mountPt():224 procfs can only be mounted if the original /proc doesn't have any other file-systems mounted on top of it (e.g. /dev/null on top of /proc/kcore): Operation not permitted
+[E][2026-12-30T16:21:43+0000][1] initCloneNs():411 Couldn't mount '/proc'
+[F][2026-12-30T16:21:43+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T16:21:43+0000][159] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T16:21:43+0000][159] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== I start script without the profile loaded: docker-default, masks | restrict_userns=1
+label=docker-default (enforce)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=11
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[E][2026-12-30T16:21:48+0000][1] initCloneNs():391 mount('/', '/', NULL, MS_REC|MS_PRIVATE, NULL): Permission denied
+[F][2026-12-30T16:21:48+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T16:21:48+0000][198] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T16:21:48+0000][198] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== J docker-default, no masks | restrict_userns=0
+label=docker-default (enforce)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=0
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[E][2026-12-30T16:21:50+0000][1] initCloneNs():391 mount('/', '/', NULL, MS_REC|MS_PRIVATE, NULL): Permission denied
+[F][2026-12-30T16:21:50+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T16:21:50+0000][220] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T16:21:50+0000][220] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== K validator.yml + systempaths only: unconfined, no masks | restrict_userns=1
+label=unconfined
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=0
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T16:21:53+0000][242] runChild():491 clone(flags=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) failed: Permission denied
+[E][2026-12-30T16:21:53+0000][242] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+GUEST DONE
+[   27.879720] sysrq: Power Off
+[   27.886526] reboot: Power down
+################ /boot-k/vmlinuz-7.0.0-56-generic
+[?7lSeaBIOS (version 1.16.3-debian-1.16.3-2)
+Booting from ROM...
+[?7l
+GUEST kernel=7.0.0-56-generic lsm=lockdown,capability,landlock,yama,apparmor,bpf,ima,evm
+loaded creg-zone3-sandbox
+loaded docker-default
+
+=================== G v2 sandboxd options: no masks, creg-zone3-sandbox | restrict_userns=1
+label=creg-zone3-sandbox (enforce)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=0
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=0
+--- nsjail log (warnings, errors, fatal)
+VERDICT: jail started, /bin/true ran
+
+=================== H creg-zone3-sandbox but Docker masks kept | restrict_userns=1
+label=creg-zone3-sandbox (enforce)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=11
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T16:22:14+0000][1] mountRWIfPossible():135 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src: 'none' dstpath: '/tmp/nsjail.10002.root//proc' could not mount read-write, falling back to mounting read-only directly
+[W][2026-12-30T16:22:14+0000][1] mountPt():221 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src:'none' dstpath:'/tmp/nsjail.10002.root//proc' failed: Operation not permitted
+[W][2026-12-30T16:22:14+0000][1] mountPt():224 procfs can only be mounted if the original /proc doesn't have any other file-systems mounted on top of it (e.g. /dev/null on top of /proc/kcore): Operation not permitted
+[E][2026-12-30T16:22:14+0000][1] initCloneNs():411 Couldn't mount '/proc'
+[F][2026-12-30T16:22:14+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T16:22:14+0000][154] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T16:22:14+0000][154] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== I start script without the profile loaded: docker-default, masks | restrict_userns=1
+label=docker-default (enforce)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=11
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[E][2026-12-30T16:22:19+0000][1] initCloneNs():391 mount('/', '/', NULL, MS_REC|MS_PRIVATE, NULL): Permission denied
+[F][2026-12-30T16:22:19+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T16:22:19+0000][192] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T16:22:19+0000][192] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== J docker-default, no masks | restrict_userns=0
+label=docker-default (enforce)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=0
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[E][2026-12-30T16:22:22+0000][1] initCloneNs():391 mount('/', '/', NULL, MS_REC|MS_PRIVATE, NULL): Permission denied
+[F][2026-12-30T16:22:22+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T16:22:22+0000][214] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T16:22:22+0000][214] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== K validator.yml + systempaths only: unconfined, no masks | restrict_userns=1
+label=unconfined
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=0
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T16:22:24+0000][236] runChild():491 clone(flags=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) failed: Permission denied
+[E][2026-12-30T16:22:24+0000][236] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+GUEST DONE
+[   27.354790] sysrq: Power Off
+[   27.381086] reboot: Power down

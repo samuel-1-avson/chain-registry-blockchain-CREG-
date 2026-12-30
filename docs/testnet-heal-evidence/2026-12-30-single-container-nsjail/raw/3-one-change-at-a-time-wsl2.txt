@@ -1,0 +1,84 @@
+######## docker-compose.yml, one change at a time
+=================== yml-0-as-shipped
+id=10002:10002 seccomp=2 nnp=0 capeff=0000000000000000 proc_overmounts=11
+SCRATCH-FAIL: mktemp: failed to create directory via template '/var/lib/creg-sandbox-scratch/creg-decoy-XXXXXX': Permission denied
+=================== yml-1-scratch-owner
+  tmpfs: /var/lib/creg-sandbox-scratch size=1g,mode=0700,exec,uid=10002,gid=10002
+id=10002:10002 seccomp=2 nnp=0 capeff=0000000000000000 proc_overmounts=11
+nsjail_exit=255
+[W][2026-12-30T13:56:20+0000][21] runChild():491 clone(flags=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) failed: Operation not permitted
+[E][2026-12-30T13:56:20+0000][21] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+######## docker-compose.prod.yml, one change at a time
+=================== prod-0-as-shipped
+id=10002:10002 seccomp=2 nnp=0 capeff=0000000000000000 proc_overmounts=11
+nsjail_exit=255
+[W][2026-12-30T13:56:27+0000][20] runChild():491 clone(flags=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) failed: Operation not permitted
+[E][2026-12-30T13:56:27+0000][20] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+=================== prod-1-systempaths-only
+id=10002:10002 seccomp=2 nnp=0 capeff=0000000000000000 proc_overmounts=0
+nsjail_exit=255
+[W][2026-12-30T13:56:43+0000][20] runChild():491 clone(flags=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) failed: Operation not permitted
+[E][2026-12-30T13:56:43+0000][20] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+=================== prod-2-zone3-seccomp-only
+  security_opt: seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":
+id=10002:10002 seccomp=2 nnp=0 capeff=0000000000000000 proc_overmounts=11
+nsjail_exit=0
+VERDICT: jail started, /bin/true ran
+
+######## docker-compose.validator.yml, one change at a time
+=================== val-0-as-shipped
+  security_opt: no-new-privileges:true
+  security_opt: apparmor=unconfined
+  security_opt: seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":
+  tmpfs: /var/lib/creg-sandbox-scratch size=1g,mode=0700,exec,uid=10002,gid=10002
+id=10002:10002 seccomp=2 nnp=1 capeff=0000000000000000 proc_overmounts=11
+nsjail_exit=0
+VERDICT: jail started, /bin/true ran
+=================== val-1-default-seccomp
+  security_opt: no-new-privileges:true
+  security_opt: apparmor=unconfined
+  tmpfs: /var/lib/creg-sandbox-scratch size=1g,mode=0700,exec,uid=10002,gid=10002
+id=10002:10002 seccomp=2 nnp=1 capeff=0000000000000000 proc_overmounts=11
+nsjail_exit=255
+[W][2026-12-30T13:57:11+0000][20] runChild():491 clone(flags=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) failed: Operation not permitted
+[E][2026-12-30T13:57:11+0000][20] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+=================== val-2-plus-systempaths
+  security_opt: no-new-privileges:true
+  security_opt: apparmor=unconfined
+  security_opt: seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":
+  tmpfs: /var/lib/creg-sandbox-scratch size=1g,mode=0700,exec,uid=10002,gid=10002
+id=10002:10002 seccomp=2 nnp=1 capeff=0000000000000000 proc_overmounts=0
+nsjail_exit=0
+VERDICT: jail started, /bin/true ran
+
+######## are Docker's masks locked inside a new user namespace on this kernel?
+umount: /proc/kcore: not mounted.
+umount-mask: REFUSED
+mount: /tmp: permission denied.
+       dmesg(1) may have more information after failed mount system call.
+sysfs: REFUSED
+/proc/config.gz
+
+######## docker-compose.yml, remaining cases
+=================== yml-2-scratch-owner-and-zone3-seccomp
+  security_opt: seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":
+  tmpfs: /var/lib/creg-sandbox-scratch size=1g,mode=0700,exec,uid=10002,gid=10002
+id=10002:10002 seccomp=2 nnp=0 capeff=0000000000000000 proc_overmounts=11
+nsjail_exit=0
+VERDICT: jail started, /bin/true ran
+=================== yml-3-scratch-owner-and-systempaths
+  tmpfs: /var/lib/creg-sandbox-scratch size=1g,mode=0700,exec,uid=10002,gid=10002
+id=10002:10002 seccomp=2 nnp=0 capeff=0000000000000000 proc_overmounts=0
+nsjail_exit=255
+[W][2026-12-30T13:58:07+0000][20] runChild():491 clone(flags=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) failed: Operation not permitted
+[E][2026-12-30T13:58:07+0000][20] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+=================== yml-4-zone3-seccomp-only
+  security_opt: seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":
+id=10002:10002 seccomp=2 nnp=0 capeff=0000000000000000 proc_overmounts=11
+SCRATCH-FAIL: mktemp: failed to create directory via template '/var/lib/creg-sandbox-scratch/creg-decoy-XXXXXX': Permission denied

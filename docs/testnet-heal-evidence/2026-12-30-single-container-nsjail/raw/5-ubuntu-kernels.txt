@@ -1,0 +1,149 @@
+################ /boot-k/vmlinuz-6.8.0-163-generic
+[?7lSeaBIOS (version 1.16.3-debian-1.16.3-2)
+Booting from ROM...
+[?7l
+GUEST kernel=6.8.0-163-generic lsm=lockdown,capability,landlock,yama,apparmor
+
+=================== A no masks (systempaths=unconfined) (apparmor_restrict_unprivileged_userns=0)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=0
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=0
+--- nsjail log (warnings, errors, fatal)
+VERDICT: jail started, /bin/true ran
+
+=================== B Docker masks + read-only paths (as shipped) (apparmor_restrict_unprivileged_userns=0)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=11
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T14:05:44+0000][1] mountRWIfPossible():135 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src: 'none' dstpath: '/tmp/nsjail.10002.root//proc' could not mount read-write, falling back to mounting read-only directly
+[W][2026-12-30T14:05:44+0000][1] mountPt():221 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src:'none' dstpath:'/tmp/nsjail.10002.root//proc' failed: Operation not permitted
+[W][2026-12-30T14:05:44+0000][1] mountPt():224 procfs can only be mounted if the original /proc doesn't have any other file-systems mounted on top of it (e.g. /dev/null on top of /proc/kcore): Operation not permitted
+[E][2026-12-30T14:05:44+0000][1] initCloneNs():411 Couldn't mount '/proc'
+[F][2026-12-30T14:05:44+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T14:05:44+0000][153] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T14:05:44+0000][153] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== C masks only (apparmor_restrict_unprivileged_userns=0)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=6
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T14:05:48+0000][1] mountRWIfPossible():135 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src: 'none' dstpath: '/tmp/nsjail.10002.root//proc' could not mount read-write, falling back to mounting read-only directly
+[W][2026-12-30T14:05:48+0000][1] mountPt():221 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src:'none' dstpath:'/tmp/nsjail.10002.root//proc' failed: Operation not permitted
+[W][2026-12-30T14:05:48+0000][1] mountPt():224 procfs can only be mounted if the original /proc doesn't have any other file-systems mounted on top of it (e.g. /dev/null on top of /proc/kcore): Operation not permitted
+[E][2026-12-30T14:05:48+0000][1] initCloneNs():411 Couldn't mount '/proc'
+[F][2026-12-30T14:05:48+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T14:05:48+0000][182] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T14:05:48+0000][182] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== D read-only paths only (apparmor_restrict_unprivileged_userns=0)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=5
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T14:05:52+0000][1] mountRWIfPossible():135 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src: 'none' dstpath: '/tmp/nsjail.10002.root//proc' could not mount read-write, falling back to mounting read-only directly
+[W][2026-12-30T14:05:52+0000][1] mountPt():221 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src:'none' dstpath:'/tmp/nsjail.10002.root//proc' failed: Operation not permitted
+[W][2026-12-30T14:05:52+0000][1] mountPt():224 procfs can only be mounted if the original /proc doesn't have any other file-systems mounted on top of it (e.g. /dev/null on top of /proc/kcore): Operation not permitted
+[E][2026-12-30T14:05:52+0000][1] initCloneNs():411 Couldn't mount '/proc'
+[F][2026-12-30T14:05:52+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T14:05:52+0000][214] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T14:05:52+0000][214] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== E no masks, Ubuntu default userns restriction (apparmor_restrict_unprivileged_userns=1)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=0
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T14:05:55+0000][236] runChild():491 clone(flags=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) failed: Permission denied
+[E][2026-12-30T14:05:55+0000][236] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== F as shipped, Ubuntu default userns restriction (apparmor_restrict_unprivileged_userns=1)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=11
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T14:06:00+0000][273] runChild():491 clone(flags=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) failed: Permission denied
+[E][2026-12-30T14:06:00+0000][273] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+GUEST DONE
+[   28.466738] sysrq: Power Off
+[   28.484734] reboot: Power down
+################ /boot-k/vmlinuz-7.0.0-56-generic
+[?7lSeaBIOS (version 1.16.3-debian-1.16.3-2)
+Booting from ROM..[?7l.
+GUEST kernel=7.0.0-56-generic lsm=lockdown,capability,landlock,yama,apparmor,bpf,ima,evm
+
+=================== A no masks (systempaths=unconfined) (apparmor_restrict_unprivileged_userns=0)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=0
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=0
+--- nsjail log (warnings, errors, fatal)
+VERDICT: jail started, /bin/true ran
+
+=================== B Docker masks + read-only paths (as shipped) (apparmor_restrict_unprivileged_userns=0)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=11
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T14:06:23+0000][1] mountRWIfPossible():135 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src: 'none' dstpath: '/tmp/nsjail.10002.root//proc' could not mount read-write, falling back to mounting read-only directly
+[W][2026-12-30T14:06:23+0000][1] mountPt():221 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src:'none' dstpath:'/tmp/nsjail.10002.root//proc' failed: Operation not permitted
+[W][2026-12-30T14:06:23+0000][1] mountPt():224 procfs can only be mounted if the original /proc doesn't have any other file-systems mounted on top of it (e.g. /dev/null on top of /proc/kcore): Operation not permitted
+[E][2026-12-30T14:06:23+0000][1] initCloneNs():411 Couldn't mount '/proc'
+[F][2026-12-30T14:06:23+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T14:06:23+0000][149] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T14:06:23+0000][149] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== C masks only (apparmor_restrict_unprivileged_userns=0)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=6
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T14:06:26+0000][1] mountRWIfPossible():135 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src: 'none' dstpath: '/tmp/nsjail.10002.root//proc' could not mount read-write, falling back to mounting read-only directly
+[W][2026-12-30T14:06:26+0000][1] mountPt():221 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src:'none' dstpath:'/tmp/nsjail.10002.root//proc' failed: Operation not permitted
+[W][2026-12-30T14:06:26+0000][1] mountPt():224 procfs can only be mounted if the original /proc doesn't have any other file-systems mounted on top of it (e.g. /dev/null on top of /proc/kcore): Operation not permitted
+[E][2026-12-30T14:06:26+0000][1] initCloneNs():411 Couldn't mount '/proc'
+[F][2026-12-30T14:06:26+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T14:06:26+0000][177] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T14:06:26+0000][177] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== D read-only paths only (apparmor_restrict_unprivileged_userns=0)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=5
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T14:06:30+0000][1] mountRWIfPossible():135 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src: 'none' dstpath: '/tmp/nsjail.10002.root//proc' could not mount read-write, falling back to mounting read-only directly
+[W][2026-12-30T14:06:30+0000][1] mountPt():221 mount(''/proc' flags:MS_RDONLY type:'proc' options:'' dir:true') src:'none' dstpath:'/tmp/nsjail.10002.root//proc' failed: Operation not permitted
+[W][2026-12-30T14:06:30+0000][1] mountPt():224 procfs can only be mounted if the original /proc doesn't have any other file-systems mounted on top of it (e.g. /dev/null on top of /proc/kcore): Operation not permitted
+[E][2026-12-30T14:06:30+0000][1] initCloneNs():411 Couldn't mount '/proc'
+[F][2026-12-30T14:06:30+0000][1] runChild():486 Launching child process failed
+[W][2026-12-30T14:06:30+0000][209] runChild():506 Received error message from the child process before it has been executed
+[E][2026-12-30T14:06:30+0000][209] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== E no masks, Ubuntu default userns restriction (apparmor_restrict_unprivileged_userns=1)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=0
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T14:06:32+0000][231] runChild():491 clone(flags=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) failed: Permission denied
+[E][2026-12-30T14:06:32+0000][231] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+
+=================== F as shipped, Ubuntu default userns restriction (apparmor_restrict_unprivileged_userns=1)
+id=10002:10002 seccomp=0 nnp=1 capeff=0000000000000000 proc_overmounts=11
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=255
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T14:06:36+0000][268] runChild():491 clone(flags=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) failed: Permission denied
+[E][2026-12-30T14:06:36+0000][268] standaloneMode():275 Couldn't launch the child process
+VERDICT: jail did not run
+GUEST DONE
+[   29.604636] sysrq: Power Off
+[   29.624728] reboot: Power down

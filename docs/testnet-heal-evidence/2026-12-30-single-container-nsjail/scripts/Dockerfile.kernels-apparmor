@@ -1,0 +1,6 @@
+FROM creg-nsjail-test:probe AS guest
+USER 0:0
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends apparmor && rm -rf /var/lib/apt/lists/*
+COPY guest-init.sh probe.sh docker-default /
+FROM creg-nsjail-test:kernels
+RUN --mount=type=bind,from=guest,target=/guest rm -f /disk.img && mke2fs -q -t ext4 -d /guest /disk.img 900M
