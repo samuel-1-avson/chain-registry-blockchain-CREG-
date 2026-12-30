@@ -525,7 +525,7 @@ The signed chain spec contains the bootstrap validator set. After genesis, the v
 
 ### 9.7 Equivocation Evidence (ADR-016)
 
-A validator that signs two conflicting messages for the same slot equivocates. CREG's detector produces self-contained evidence that anyone can verify, for Ed25519 and hybrid votes, with `creg evidence verify-equivocation`. Detection is permissionless and can run on any node, including observers; on R7 it has run opt-in on one observer since 2026-11-15 **[LIVE]**.
+A validator that signs two conflicting messages for the same slot equivocates. CREG's detector produces self-contained evidence that anyone can verify, for Ed25519 and hybrid votes, with `creg evidence verify-equivocation`. Detection is permissionless and can run on any node, including observers; on R7 it has run opt-in on one observer since 2026-11-15 **[LIVE]**. In current fleet builds every validator runs it and cannot switch it off, while observers opt in **[BUILT]**.
 
 Penalties follow ADR-016's three phases. Phase 1 — governance-mediated penalties — is **[BUILT]**: the decisions are resolved (Critical, 30% per proven offense), `creg evidence slash-proposal` builds the Governance proposal offline from verified evidence, contract tests drill execution end to end, and an operator runbook covers verification, deduplication and confirmation. It has not been exercised on R7: no evidence has been recorded against the live set and no slash proposal has been submitted, so equivocation on R7 is still detectable and provable but has cost no validator anything. Contract-enforced penalties wait for the next contract migration **[PROPOSED]**, and trustless on-chain proof would be added only if mainnet requires it.
 

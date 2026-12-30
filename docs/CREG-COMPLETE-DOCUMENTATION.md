@@ -833,7 +833,7 @@ A governance **emergency** approve/reject path exists and can be disabled perman
 
 Slashed tokens go to a **slash pool** (they are not burned) and can be redistributed to honest active validators. Validators stay slashable while unbonding, so they cannot misbehave and instantly exit.
 
-> **Detection only, on one observer.** Nothing triggers a slash today, so a validator that double-signs suffers no penalty. Detection itself now exists: a node started with `CREG_EQUIVOCATION_DETECTION=true` records self-contained, independently verifiable evidence, serves it at `/v1/public/evidence/equivocation`, exports metrics and raises a critical alert. It never slashes. Since 2026-11-15 it runs on **observer-3 only** (the r34 image). Because the chain is idle, it has not yet seen a PBFT round. The design, the penalty paths and the observer-3 canary procedure are in [ADR-016](./adr/ADR-016-EQUIVOCATION-SLASHING.md) (§18).
+> **Detection only, on one observer.** Nothing triggers a slash today, so a validator that double-signs suffers no penalty. Detection itself now exists: a node started with `CREG_EQUIVOCATION_DETECTION=true` records self-contained, independently verifiable evidence, serves it at `/v1/public/evidence/equivocation`, exports metrics and raises a critical alert. It never slashes. Since 2026-11-15 it runs on **observer-3 only** (the r34 image). Because the chain is idle, it has not yet seen a PBFT round. Fleet builds made after 2026-12-30 run it on every validator, with no switch to turn it off; observers still opt in. The design, the penalty paths and the observer-3 canary procedure are in [ADR-016](./adr/ADR-016-EQUIVOCATION-SLASHING.md) (§18).
 
 ### 6.9 Requirements and configuration
 

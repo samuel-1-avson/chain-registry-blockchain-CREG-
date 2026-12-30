@@ -1203,6 +1203,7 @@ async fn main() -> Result<()> {
         equivocation: crate::equivocation_monitor::EquivocationMonitor::from_env(
             &config.data_dir,
             config.vote_v4_activation_height,
+            config.is_validator,
         ),
     }));
 
