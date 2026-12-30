@@ -1163,49 +1163,70 @@ pub(crate) async fn get_address_transactions(
     .into_response()
 }
 
+fn membership_authority_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "error": "validator membership authority unavailable",
+            "code": "membership_authority_unavailable",
+            "membership_authority": "unavailable",
+        })),
+    )
+        .into_response()
+}
+
 pub(crate) async fn get_validator_profile(
     State(state): State<SharedState>,
     Path(address): Path<String>,
 ) -> Response {
     let normalized = address.to_ascii_lowercase();
-    let s = state.read().await;
-
-    // Support either EVM address or node id for lookup
-    let active = s
-        .validator_set
-        .validators
-        .iter()
-        .find(|v| {
-            v.eth_address.eq_ignore_ascii_case(&normalized)
-                || v.id.eq_ignore_ascii_case(&normalized)
-        })
-        .cloned();
-    let certified = s
-        .chain
-        .tip_height()
-        .ok()
-        .and_then(|tip| {
-            crate::validator_set_history::verification_set_at(
-                &s.config.data_dir,
-                tip.saturating_add(1),
-                &s.validator_set_bootstrap,
-            )
-            .ok()
-        })
-        .and_then(|authority| {
-            authority.validators.into_iter().find(|validator| {
-                common::validator_status_is_active(&validator.status)
-                    && (validator.eth_address.eq_ignore_ascii_case(&normalized)
-                        || validator.id.eq_ignore_ascii_case(&normalized))
+    let (runtime_active, registrations, data_dir, bootstrap, tip_height) = {
+        let s = state.read().await;
+        // Support either EVM address or node id for lookup.
+        let active = s
+            .validator_set
+            .validators
+            .iter()
+            .find(|v| {
+                v.eth_address.eq_ignore_ascii_case(&normalized)
+                    || v.id.eq_ignore_ascii_case(&normalized)
             })
-        });
-    let registration = s
-        .validator_registrations
+            .cloned();
+        (
+            active,
+            s.validator_registrations.clone(),
+            s.config.data_dir.clone(),
+            s.validator_set_bootstrap.clone(),
+            s.chain.tip_height(),
+        )
+    };
+    let tip_height = match tip_height {
+        Ok(tip) => tip,
+        Err(error) => {
+            tracing::warn!(%error, "validator profile cannot read chain tip");
+            return membership_authority_unavailable();
+        }
+    };
+    let certified = match crate::validator_set_history::verification_set_at(
+        &data_dir,
+        tip_height.saturating_add(1),
+        &bootstrap,
+    ) {
+        Ok(authority) => authority.validators.into_iter().find(|validator| {
+            common::validator_status_is_active(&validator.status)
+                && (validator.eth_address.eq_ignore_ascii_case(&normalized)
+                    || validator.id.eq_ignore_ascii_case(&normalized))
+        }),
+        Err(error) => {
+            tracing::warn!(%error, "validator profile cannot load membership authority");
+            return membership_authority_unavailable();
+        }
+    };
+    let registration = registrations
         .get(&normalized)
         .or_else(|| {
             certified.as_ref().and_then(|validator| {
-                s.validator_registrations
-                    .get(&validator.eth_address.to_ascii_lowercase())
+                registrations.get(&validator.eth_address.to_ascii_lowercase())
             })
         })
         .cloned();
@@ -1223,7 +1244,7 @@ pub(crate) async fn get_validator_profile(
                         .evm_address
                         .eq_ignore_ascii_case(&validator.eth_address)
             });
-    let active = certified.clone().or(active);
+    let active = certified.clone().or(runtime_active);
 
     if registration.is_none() && active.is_none() {
         return not_found(format!("Validator not found: {}", address));
@@ -1255,7 +1276,26 @@ pub(crate) async fn get_validator_profile(
             ),
         };
 
-    let blocks = s.chain.list_blocks(0, 500).unwrap_or_default();
+    let (
+        blocks,
+        validator_rewards_contract,
+        treasury_addr,
+        treasury_balance,
+        total_rewards_distributed,
+        rewards_pool_balance,
+        last_incentives_refresh,
+    ) = {
+        let s = state.read().await;
+        (
+            s.chain.list_blocks(0, 500).unwrap_or_default(),
+            s.config.validator_rewards_addr.clone(),
+            s.config.treasury_addr.clone(),
+            s.treasury_balance,
+            s.total_rewards_distributed,
+            s.rewards_pool_balance,
+            s.last_incentives_refresh,
+        )
+    };
     let proposer_id = active
         .as_ref()
         .map(|v| v.id.as_str())
@@ -1270,6 +1310,7 @@ pub(crate) async fn get_validator_profile(
     Json(serde_json::json!({
         "address": normalized,
         "registration": registration,
+        "membership_authority": "available",
         "certified_membership": certified.as_ref().map(|validator| serde_json::json!({
             "node_id": validator.id,
             "evm_address": validator.eth_address,
@@ -1293,12 +1334,12 @@ pub(crate) async fn get_validator_profile(
         "eth_address": active.as_ref().map(|v| v.eth_address.clone()),
         "pubkey": active.as_ref().map(|v| v.pubkey.clone()),
         "incentives": {
-            "validator_rewards_contract": s.config.validator_rewards_addr.clone(),
-            "treasury_addr": s.config.treasury_addr.clone(),
-            "treasury_balance": s.treasury_balance,
-            "total_rewards_distributed": s.total_rewards_distributed,
-            "rewards_pool_balance": s.rewards_pool_balance,
-            "last_refresh": s.last_incentives_refresh,
+            "validator_rewards_contract": validator_rewards_contract,
+            "treasury_addr": treasury_addr,
+            "treasury_balance": treasury_balance,
+            "total_rewards_distributed": total_rewards_distributed,
+            "rewards_pool_balance": rewards_pool_balance,
+            "last_refresh": last_incentives_refresh,
             "performance_score": performance_score,
             "contribution_count": contribution_count,
             "note": "See §9.12 in CREG_SYSTEM_WORKFLOW.md: rewards emitted via L1 distributeWorkRewards on Verified (base 0.00001 CREG + bonuses). performance_score feeds future mandatory committee selection. Treasury is the funding source (governance mints)."

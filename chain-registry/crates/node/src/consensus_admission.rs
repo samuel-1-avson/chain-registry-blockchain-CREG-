@@ -346,6 +346,10 @@ pub struct NetworkAdmissionSummary {
     pub required_transition_approvals: u64,
     pub validator_set_epoch: Option<u64>,
     pub rpc_error: Option<String>,
+    /// Present when the certified validator-set authority could not be read;
+    /// certified membership and quorum fields are then unavailable, not false.
+    #[serde(default)]
+    pub authority_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1128,6 +1132,10 @@ pub async fn run_tick(
     store: &Arc<AttestationStore>,
     p2p: &crate::p2p::P2PHandle,
 ) -> anyhow::Result<()> {
+    // Keep the first-finalized-vote cache warm outside the public GET path:
+    // read requests must stay side-effect free even on a cold cache.
+    index_finalized_votes(state, store).await;
+
     let legacy_plan = AdmissionSettings::load_plan_only().await?;
     if legacy_plan.is_some() {
         let settings = match AdmissionSettings::load().await {
@@ -1734,32 +1742,6 @@ async fn auto_tick(
         // and ensure L1 snapshot is up-to-date.
         match candidate_in_authority(&authority, &identity) {
             Ok(true) => {
-                if let Ok(Some(activation_height)) =
-                    crate::validator_set_history::certified_activation_height_for(
-                        &data_dir,
-                        &identity.node_id,
-                        &identity.ed25519_pubkey,
-                        &applicant_key,
-                    )
-                {
-                    let existing_vote = {
-                        let g = store.inner.lock().await;
-                        g.first_finalized_votes.get(&applicant_key).copied()
-                    };
-                    if existing_vote.is_none() {
-                        if let Some(vote_h) = find_first_finalized_vote_height(
-                            state,
-                            &identity.node_id,
-                            &identity.ed25519_pubkey,
-                            activation_height,
-                            tip_height,
-                        )
-                        .await
-                        {
-                            store.record_first_vote(&applicant_key, vote_h).await;
-                        }
-                    }
-                }
                 if let Ok(v) = contract.validators(applicant).call().await {
                     cached_l1.applicants.insert(
                         key.clone(),
@@ -2437,27 +2419,122 @@ async fn auto_tick(
     Ok(())
 }
 
-async fn find_first_finalized_vote_height(
-    state: &SharedState,
-    node_id: &str,
-    ed25519_pubkey: &str,
+struct FinalizedVoteIndexTarget {
+    applicant: String,
+    node_id: String,
+    ed25519_pubkey: String,
     from_height: u64,
-    tip_height: u64,
-) -> Option<u64> {
-    if from_height > tip_height {
-        return None;
+}
+
+/// Background-only first-vote indexer. Scans canonical blocks for currently
+/// certified validators and records the earliest finalized PBFT vote in the
+/// attestation store so admission-status GETs only read the cache.
+pub(crate) async fn index_finalized_votes(state: &SharedState, store: &AttestationStore) {
+    let (data_dir, bootstrap, tip_height) = {
+        let s = state.read().await;
+        let Ok(tip_height) = s.chain.tip_height() else {
+            return;
+        };
+        (
+            s.config.data_dir.clone(),
+            s.validator_set_bootstrap.clone(),
+            tip_height,
+        )
+    };
+    if tip_height == 0 {
+        return;
     }
-    let s = state.read().await;
-    for height in from_height..=tip_height {
-        if let Ok(Some(block)) = s.chain.get_block_by_height(height) {
-            if block.pbft_signatures.iter().any(|sig| {
-                sig.validator_id == node_id && sig.pubkey.eq_ignore_ascii_case(ed25519_pubkey)
+    let authority = match crate::validator_set_history::verification_set_at(
+        &data_dir,
+        tip_height.saturating_add(1),
+        &bootstrap,
+    ) {
+        Ok(authority) => authority,
+        Err(error) => {
+            tracing::debug!(%error, "first-vote index skipped: membership authority unavailable");
+            return;
+        }
+    };
+    let cached_votes = {
+        let g = store.inner.lock().await;
+        g.first_finalized_votes.clone()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut targets: Vec<FinalizedVoteIndexTarget> = Vec::new();
+    for validator in authority
+        .validators
+        .iter()
+        .filter(|v| common::validator_status_is_active(&v.status))
+    {
+        let identity = common::ValidatorIdentity {
+            evm_address: validator.eth_address.clone(),
+            node_id: validator.id.clone(),
+            ed25519_pubkey: validator.pubkey.clone(),
+        }
+        .normalized();
+        if !identity.is_complete()
+            || identity.evm_address.parse::<Address>().is_err()
+            || cached_votes.contains_key(&identity.evm_address)
+            || !seen.insert(identity.evm_address.clone())
+        {
+            continue;
+        }
+        let from_height = crate::validator_set_history::certified_activation_height_for(
+            &data_dir,
+            &identity.node_id,
+            &identity.ed25519_pubkey,
+            &identity.evm_address,
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+        targets.push(FinalizedVoteIndexTarget {
+            applicant: identity.evm_address,
+            node_id: identity.node_id,
+            ed25519_pubkey: identity.ed25519_pubkey,
+            from_height,
+        });
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let min_height = targets
+        .iter()
+        .map(|target| target.from_height)
+        .min()
+        .unwrap_or(1)
+        .max(1);
+    if min_height > tip_height {
+        return;
+    }
+
+    let mut discovered: HashMap<String, u64> = HashMap::new();
+    for height in min_height..=tip_height {
+        let signatures = {
+            let s = state.read().await;
+            match s.chain.get_block_by_height(height) {
+                Ok(Some(block)) => block.pbft_signatures,
+                _ => continue,
+            }
+        };
+        for target in &targets {
+            if height < target.from_height || discovered.contains_key(&target.applicant) {
+                continue;
+            }
+            if signatures.iter().any(|sig| {
+                sig.validator_id == target.node_id
+                    && sig.pubkey.eq_ignore_ascii_case(&target.ed25519_pubkey)
             }) {
-                return Some(height);
+                discovered.insert(target.applicant.clone(), height);
             }
         }
+        if discovered.len() == targets.len() {
+            break;
+        }
     }
-    None
+    for (applicant, height) in discovered {
+        store.record_first_vote(&applicant, height).await;
+    }
 }
 
 async fn broadcast_tx_notice(
@@ -3174,12 +3251,18 @@ pub async fn build_admission_status_report(
         )
     };
 
-    let certified_authority = crate::validator_set_history::verification_set_at(
-        &data_dir,
-        tip_height.saturating_add(1),
-        &bootstrap,
-    )
-    .ok();
+    let (certified_authority, authority_error) =
+        match crate::validator_set_history::verification_set_at(
+            &data_dir,
+            tip_height.saturating_add(1),
+            &bootstrap,
+        ) {
+            Ok(authority) => (Some(authority), None),
+            Err(error) => {
+                tracing::warn!(%error, "admission status cannot load certified membership authority");
+                (None, Some(error))
+            }
+        };
     let authority = certified_authority.as_ref().unwrap_or(&validator_set);
     let active_in_authority = authority
         .validators
@@ -3372,28 +3455,13 @@ pub async fn build_admission_status_report(
         };
 
         let in_certified_set = certified.is_some();
-        let mut first_finalized_vote_height =
+        let first_finalized_vote_height =
             cached_votes.get(&applicant_addr).copied().filter(|height| {
                 in_certified_set
                     && *height <= tip_height
                     && voting_activation_height
                         .map_or(!registration_conflict, |activation| *height >= activation)
             });
-        if first_finalized_vote_height.is_none() {
-            if let Some(act_h) = voting_activation_height {
-                first_finalized_vote_height = find_first_finalized_vote_height(
-                    state,
-                    &identity.node_id,
-                    &identity.ed25519_pubkey,
-                    act_h,
-                    tip_height,
-                )
-                .await;
-                if let Some(vote_h) = first_finalized_vote_height {
-                    store.record_first_vote(&applicant_addr, vote_h).await;
-                }
-            }
-        }
 
         let mut missing_signer_setup = Vec::new();
         if local_signer.checked {
@@ -3597,6 +3665,7 @@ pub async fn build_admission_status_report(
             required_transition_approvals: required_transition,
             validator_set_epoch: cached_l1.validator_set_epoch,
             rpc_error: cached_l1.rpc_error,
+            authority_error,
         },
         applicants,
     }
@@ -3768,6 +3837,139 @@ mod tests {
             equivocation: crate::equivocation_monitor::EquivocationMonitor::disabled(),
         }));
         Ok((state, tempdir))
+    }
+
+    async fn append_pbft_signed_block(
+        state: &crate::state::SharedState,
+        signer_id: &str,
+        signer_pubkey: &str,
+    ) -> anyhow::Result<u64> {
+        let s = state.read().await;
+        let tip_height = s.chain.tip_height()?;
+        let parent = s
+            .chain
+            .get_block_by_height(tip_height)?
+            .ok_or_else(|| anyhow::anyhow!("canonical parent block unavailable"))?;
+        let height = tip_height.saturating_add(1);
+        let block = common::Block {
+            header: common::BlockHeader {
+                height,
+                prev_hash: parent.hash(),
+                merkle_root: common::merkle_root(&[]),
+                proposer_id: signer_id.into(),
+                timestamp: crate::block_time::next_live_timestamp(
+                    parent.header.timestamp,
+                    chrono::Utc::now(),
+                )?,
+                validator_set_hash: common::canonical_validator_set_hash(&s.validator_set),
+                vrf_output: None,
+                vrf_proof: None,
+                view_number: 0,
+                view_change_certificate: vec![],
+                status_root: None,
+            },
+            transactions: Vec::new(),
+            pbft_signatures: vec![common::BlockSignature {
+                validator_id: signer_id.into(),
+                pubkey: signer_pubkey.into(),
+                signature: "ab".repeat(64),
+                pq_signature: None,
+            }],
+        };
+        s.chain.insert_block(&block)?;
+        Ok(height)
+    }
+
+    #[tokio::test]
+    async fn admission_status_get_reads_cold_vote_cache_without_scanning_or_mutating() {
+        let previous_key = admission_test_key(1);
+        let previous =
+            common::ValidatorSet::new(vec![member("v0", &previous_key, admission_test_address(1))]);
+        let certified_key = admission_test_key(2);
+        let certified = member("node-n", &certified_key, admission_test_address(2));
+        let next = common::ValidatorSet::new(vec![certified.clone()]);
+        let (state, tempdir) = admission_report_state(vec![], previous, next, &[previous_key])
+            .await
+            .expect("fixture");
+        let certified_addr = certified.eth_address.to_ascii_lowercase();
+        let vote_height = append_pbft_signed_block(&state, &certified.id, &certified.pubkey)
+            .await
+            .expect("insert signed block");
+        assert_eq!(vote_height, 1);
+
+        let persisted = tempdir.path().join(ADMISSION_STATE_FILE);
+        let store =
+            AttestationStore::for_chain_in_dir(Some(31337), Some(tempdir.path().to_path_buf()));
+        assert!(!persisted.exists());
+
+        let cold_report = build_admission_status_report(&state, &store, None, None).await;
+        let cold_record = cold_report
+            .applicants
+            .iter()
+            .find(|view| view.applicant == certified_addr)
+            .expect("certified applicant view");
+        assert_eq!(
+            cold_record.first_finalized_vote_height, None,
+            "a cold GET must report only cached votes, not scan the chain"
+        );
+        assert_eq!(cold_record.stage, "activated_awaiting_first_vote");
+        assert!(store.inner.lock().await.first_finalized_votes.is_empty());
+        assert!(
+            !persisted.exists(),
+            "a cold GET must not persist vote or timing state"
+        );
+
+        index_finalized_votes(&state, &store).await;
+        let warm_report = build_admission_status_report(&state, &store, None, None).await;
+        let warm_record = warm_report
+            .applicants
+            .iter()
+            .find(|view| view.applicant == certified_addr)
+            .expect("certified applicant view");
+        assert_eq!(warm_record.first_finalized_vote_height, Some(vote_height));
+        assert_eq!(warm_record.stage, "active_voting");
+        assert_eq!(
+            store
+                .inner
+                .lock()
+                .await
+                .first_finalized_votes
+                .get(&certified_addr)
+                .copied(),
+            Some(vote_height)
+        );
+        assert!(
+            persisted.exists(),
+            "the background indexer must persist the discovered vote"
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_status_reports_unavailable_membership_authority() {
+        let previous_key = admission_test_key(1);
+        let previous =
+            common::ValidatorSet::new(vec![member("v0", &previous_key, admission_test_address(1))]);
+        let certified_key = admission_test_key(2);
+        let next = common::ValidatorSet::new(vec![member(
+            "node-n",
+            &certified_key,
+            admission_test_address(2),
+        )]);
+        let (state, tempdir) = admission_report_state(vec![], previous, next, &[previous_key])
+            .await
+            .expect("fixture");
+        std::fs::write(
+            tempdir.path().join("validator-set-history.json"),
+            b"{malformed-history",
+        )
+        .expect("corrupt history");
+        let store = AttestationStore::new();
+        let report = build_admission_status_report(&state, &store, None, None).await;
+        let error = report
+            .network
+            .authority_error
+            .expect("authority failure must be explicit");
+        assert!(error.contains("validator-set-history.json"), "{error}");
     }
 
     #[tokio::test]

@@ -677,15 +677,53 @@ pub struct AddressTxList {
 }
 
 #[derive(serde::Serialize, ToSchema)]
+pub struct CertifiedMembership {
+    pub node_id: String,
+    pub evm_address: String,
+    pub ed25519_pubkey: String,
+    pub stake_creg: u64,
+    /// ADR-017 certified ML-DSA-44 key, once enrolled.
+    pub pq_pubkey: Option<String>,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+pub struct ValidatorIncentives {
+    pub validator_rewards_contract: String,
+    pub treasury_addr: String,
+    pub treasury_balance: u128,
+    pub total_rewards_distributed: u128,
+    pub rewards_pool_balance: u128,
+    pub last_refresh: Option<u64>,
+    pub performance_score: u32,
+    pub contribution_count: u32,
+    pub note: String,
+}
+
+#[derive(serde::Serialize, ToSchema)]
 pub struct ValidatorProfile {
     pub address: String,
     pub registration: Option<ValidatorRegistration>,
+    /// `available` on a 200 response; authority failures return 503 with
+    /// `unavailable` so callers can distinguish unknown from not-a-member.
+    pub membership_authority: String,
+    pub certified_membership: Option<CertifiedMembership>,
+    pub registration_conflict: bool,
     pub in_active_set: bool,
     pub stake: String,
+    pub stake_unit: String,
     pub reputation: u32,
     pub status: String,
+    pub performance_score: u32,
+    pub contribution_count: u32,
     /// Blocks proposed by this validator within the recent window (newest first).
     pub recent_proposals: Vec<BlockSummary>,
+    pub scanned_blocks: usize,
+    pub proposal_limit: usize,
+    pub node_id: Option<String>,
+    pub eth_address: Option<String>,
+    pub pubkey: Option<String>,
+    pub incentives: ValidatorIncentives,
+    pub note: String,
 }
 
 // ─── Path stubs ───────────────────────────────────────────────────────────────
@@ -896,6 +934,7 @@ pub mod paths {
         responses(
             (status = 200, body = ValidatorProfile),
             (status = 404, body = ApiError),
+            (status = 503, body = ApiError, description = "Validator membership authority unavailable; membership is unknown"),
         ),
     )]
     pub async fn get_validator_profile() {}
@@ -1617,6 +1656,8 @@ impl Modify for SecurityAddon {
         AddressTxRef,
         AddressTxList,
         ValidatorProfile,
+        CertifiedMembership,
+        ValidatorIncentives,
         registry_view::PackageViewV4,
         registry_view::PackageStatusViewV1,
         registry_view::QuorumLabelV1,
@@ -1696,5 +1737,41 @@ mod tests {
             .expect("enum values")
             .len();
         assert_eq!(kinds, 8);
+    }
+
+    #[test]
+    fn validator_profile_schema_publishes_membership_and_profile_fields() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).expect("serialize spec");
+        let schemas = &spec["components"]["schemas"];
+        let profile = schemas["ValidatorProfile"]["properties"]
+            .as_object()
+            .expect("ValidatorProfile properties");
+        for field in [
+            "membership_authority",
+            "certified_membership",
+            "registration_conflict",
+            "stake_unit",
+            "performance_score",
+            "contribution_count",
+            "scanned_blocks",
+            "proposal_limit",
+            "node_id",
+            "eth_address",
+            "pubkey",
+            "incentives",
+            "note",
+        ] {
+            assert!(
+                profile.contains_key(field),
+                "ValidatorProfile OpenAPI schema missing {field}"
+            );
+        }
+        assert!(schemas["CertifiedMembership"].is_object());
+        assert!(schemas["ValidatorIncentives"].is_object());
+        let responses = &spec["paths"]["/v1/validators/{address}"]["get"]["responses"];
+        assert!(
+            responses["503"].is_object(),
+            "validator profile must document 503 when membership authority is unavailable"
+        );
     }
 }
