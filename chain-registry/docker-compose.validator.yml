@@ -124,7 +124,8 @@ services:
       - ./circuits:/app/circuits:ro
       - ./validators:/app/validators:ro
       - ./models:/app/models:ro
-      - ./config/sandbox:/app/config/sandbox:ro
+      # config/sandbox comes from the image. A mount on it or on a parent
+      # directory hides the digest-pinned rootfs, and the sandbox self-test fails.
       - ./rules:/app/rules:ro
       - ./testnet/certs:/app/certs:ro
       # SBX-01: no host Docker socket in validators - creg-node refuses to start with one.

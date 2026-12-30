@@ -539,5 +539,97 @@ class ZoneIpcWiringTests(unittest.TestCase):
         self.assertTrue(any("has drifted" in error for error in errors), errors)
 
 
+class RootfsMountTests(unittest.TestCase):
+    """A volume over the image's rootfs leaves the validator without a sandbox."""
+
+    def _errors(self, text: str) -> dict[str, list[str]]:
+        """Findings per parse path; the YAML path is skipped without PyYAML."""
+        found = {
+            "fallback": verify.rootfs_mount_errors("t.yml", verify._mount_views_from_text(text))
+        }
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            return found
+        found["yaml"] = verify.rootfs_mount_errors(
+            "t.yml", verify._mount_views_from_yaml(yaml.safe_load(text))
+        )
+        return found
+
+    def _compose(self, volumes: str, entrypoint: str = "") -> str:
+        return (
+            "name: t\n\nservices:\n  node:\n    image: chain-registry-app:latest\n"
+            f"{entrypoint}    volumes:\n      - node-data:/data\n{volumes}"
+            "    restart: unless-stopped\n\nvolumes:\n  node-data:\n"
+        )
+
+    def _assert_rejected(self, text: str, target: str) -> None:
+        for path, errors in self._errors(text).items():
+            with self.subTest(path=path):
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"node mounts over {target}, which hides", errors[0])
+
+    def _assert_accepted(self, text: str) -> None:
+        for path, errors in self._errors(text).items():
+            with self.subTest(path=path):
+                self.assertEqual(errors, [])
+
+    def test_removed_mounts_are_rejected_in_the_shipped_files(self):
+        for name, service, mount in (
+            ("docker-compose.yml", "node", "./config/sandbox:/app/config/sandbox:ro"),
+            ("docker-compose.validator.yml", "validator", "./config/sandbox:/app/config/sandbox:ro"),
+            ("docker-compose.prod.yml", "node", "./config:/app/config:ro"),
+        ):
+            with self.subTest(file=name):
+                shipped = verify.read(verify.BASE / name)
+                head, marker, tail = shipped.partition(f"\n  {service}:\n")
+                self.assertTrue(marker)
+                regressed = head + marker + tail.replace(
+                    "    volumes:\n", f"    volumes:\n      - {mount}\n", 1
+                )
+                for path, errors in self._errors(regressed).items():
+                    with self.subTest(path=path):
+                        self.assertEqual(len(errors), 1, errors)
+                        self.assertIn(f"{service} mounts over", errors[0])
+                for path, errors in self._errors(shipped).items():
+                    with self.subTest(path=path, tree="shipped"):
+                        self.assertEqual(errors, [])
+
+    def test_every_parent_and_the_rootfs_itself_are_rejected(self):
+        for target in ("/app", "/app/config", "/app/config/", "/app/config/sandbox", verify.IMAGE_ROOTFS):
+            with self.subTest(target=target):
+                self._assert_rejected(self._compose(f"      - ./x:{target}:ro\n"), target)
+
+    def test_mount_after_a_comment_and_with_a_default_is_rejected(self):
+        self._assert_rejected(
+            self._compose("      # a note\n      - ${DIR:-./config}:/app/config:ro  # why\n"),
+            "/app/config",
+        )
+
+    def test_long_form_mount_is_rejected(self):
+        self._assert_rejected(
+            self._compose(
+                "      - type: bind\n        source: ./config\n        target: /app/config\n"
+            ),
+            "/app/config",
+        )
+
+    def test_single_files_and_siblings_are_accepted(self):
+        self._assert_accepted(
+            self._compose(
+                "      - ./config/sandbox/nsjail-seccomp.cfg:/app/config/sandbox/nsjail-seccomp.cfg:ro\n"
+                "      - ./rules:/app/rules:ro\n"
+                "      - ./x:/app/config/sandbox-notes:ro\n"
+            )
+        )
+
+    def test_only_services_that_run_the_node_are_checked(self):
+        mount = "      - ./config:/app/config:ro\n"
+        self._assert_accepted(self._compose(mount, '    entrypoint: ["/app/creg-relayer"]\n'))
+        self._assert_rejected(
+            self._compose(mount, '    entrypoint: ["/app/creg-node-supervisor"]\n'), "/app/config"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

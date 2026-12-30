@@ -402,12 +402,12 @@ def check_apparmor() -> list[str]:
     return errors
 
 
-def _load_compose():
+def _load_compose(path: Path = COMPOSE_V2):
     try:
         import yaml  # type: ignore
     except ImportError:
         return None
-    return yaml.safe_load(read(COMPOSE_V2))
+    return yaml.safe_load(read(path))
 
 
 SYSTEMPATHS_ITEM = re.compile(r"^\s*-\s*systempaths=unconfined\s*$", re.MULTILINE)
@@ -657,6 +657,92 @@ def check_rootfs_digest_build() -> list[str]:
         errors.append(f"{ROOTFS_DIGESTS.name} must hash {header}")
     if header not in read(NSJAIL_RS):
         errors.append(f"{NSJAIL_RS.name} no longer verifies {header}")
+    return errors
+
+
+# Where the node image keeps its digest-pinned rootfs (Dockerfile, node-runtime).
+IMAGE_ROOTFS = "/app/config/sandbox/rootfs"
+
+
+def _mount_target(volume: object) -> str:
+    """Container path of one compose volume entry (short or long form)."""
+    if isinstance(volume, dict):
+        return str(volume.get("target") or "")
+    # Drop a trailing `:ro`-style mode, then take the part after the last colon,
+    # so `${DIR:-./data}:/data:ro` still resolves to /data.
+    return re.sub(r":[A-Za-z,]+$", "", str(volume)).rsplit(":", 1)[-1]
+
+
+def _mount_views_from_yaml(data: dict) -> dict[str, dict]:
+    return {
+        name: {
+            "entrypoint": str(service.get("entrypoint") or ""),
+            "targets": [_mount_target(v) for v in (service.get("volumes") or [])],
+        }
+        for name, service in (data.get("services") or {}).items()
+        if isinstance(service, dict)
+    }
+
+
+def _mount_views_from_text(text: str) -> dict[str, dict]:
+    """Dependency-free equivalent of _mount_views_from_yaml (no PyYAML).
+
+    It does not resolve anchors, so volumes merged from an `x-` block are only
+    seen on the YAML path.
+    """
+    # Comments between list items would otherwise end the list early.
+    text = re.sub(r"^\s*#.*\n", "", text, flags=re.MULTILINE)
+    text = re.sub(r"[ \t]+#.*$", "", text, flags=re.MULTILINE)
+    _, _, services = text.partition("\nservices:\n")
+    views: dict[str, dict] = {}
+    for name in re.findall(r"^  ([A-Za-z0-9_.-]+):$", services, re.MULTILINE):
+        block = _service_block(services, name) or ""
+        targets = [_mount_target(v) for v in _block_list(block, "volumes")]
+        targets += re.findall(r"^\s+target:\s*[\"']?(/[^\s\"']*)", block, re.MULTILINE)
+        views[name] = {"entrypoint": _block_scalar(block, "entrypoint"), "targets": targets}
+    return views
+
+
+def rootfs_mount_errors(label: str, views: dict[str, dict]) -> list[str]:
+    """No node service may mount a volume over the image's rootfs.
+
+    A mount on the rootfs or on any parent directory hides it. The host has no
+    copy, so the sandbox self-test fails with KB-ROOTFS-DIGEST-MISMATCH and the
+    validator executes no packages.
+    """
+    errors: list[str] = []
+    for name, view in views.items():
+        # Other binaries in the same image (relayer, faucet, ...) run no sandbox.
+        if view["entrypoint"] and not re.search(r"creg-(node|sandboxd)", view["entrypoint"]):
+            continue
+        for target in view["targets"]:
+            if target and f"{IMAGE_ROOTFS}/".startswith(target.rstrip("/") + "/"):
+                errors.append(
+                    f"{label}: {name} mounts over {target}, which hides the image's "
+                    f"sandbox rootfs at {IMAGE_ROOTFS}"
+                )
+    return errors
+
+
+def check_rootfs_mounts() -> list[str]:
+    errors: list[str] = []
+    if f"/rootfs-out {IMAGE_ROOTFS}" not in read(DOCKERFILE):
+        errors.append(f"Dockerfile no longer ships the sandbox rootfs at {IMAGE_ROOTFS}")
+    paths = [
+        path
+        for folder in (BASE, BASE / "testnet", BASE / "testnet" / "bootstrap")
+        for path in sorted(folder.glob("docker-compose*.yml"))
+    ]
+    if not paths:
+        errors.append("found no compose files to check")
+    for path in paths:
+        data = _load_compose(path)
+        views = (
+            _mount_views_from_yaml(data)
+            if data is not None
+            else _mount_views_from_text(read(path))
+        )
+        errors.extend(rootfs_mount_errors(path.relative_to(BASE).as_posix(), views))
     return errors
 
 
@@ -1066,6 +1152,7 @@ CHECKS = (
     ("validator-v1 compose", check_v1_compose),
     ("sandboxd Dockerfile", check_dockerfile),
     ("rootfs digest build", check_rootfs_digest_build),
+    ("rootfs not hidden by mounts", check_rootfs_mounts),
     ("launch scripts", check_launch_scripts),
 )
 

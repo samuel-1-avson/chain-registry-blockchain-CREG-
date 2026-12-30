@@ -42,7 +42,7 @@
     },
     {
       "path": "docker-compose.prod.yml",
-      "sha256": "f9ae90e7ef227bddbbac8cb4fa83139d6c3af182373e239ac33ed67d528f0559"
+      "sha256": "31cce8bddfc28b46480fd60b1453acc57d58fe36c7c350f17a62b65f5edc03bf"
     },
     {
       "path": "docker-compose.testnet.yml",
@@ -50,11 +50,11 @@
     },
     {
       "path": "docker-compose.validator.yml",
-      "sha256": "252438348d58a8e2e18e10f4e5ab2a88237f77ff7367f313bba5ae27875403e9"
+      "sha256": "4f38bd1db8a80691972967bd4f5496cf558de6e893adfa608d1c08e24b351e60"
     },
     {
       "path": "docker-compose.yml",
-      "sha256": "c44585877c83adb649407eeb6811f71105a8f00aefe71280a78ad6ad3ed86a2c"
+      "sha256": "47fd804be81161e4c3f6c31518a8859fe6de1eae2ff51f1c235d7bd668720e43"
     },
     {
       "path": "k8s/01-configmap.yaml",
