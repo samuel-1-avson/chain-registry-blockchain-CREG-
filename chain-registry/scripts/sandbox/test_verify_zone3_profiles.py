@@ -539,6 +539,46 @@ class ZoneIpcWiringTests(unittest.TestCase):
         self.assertTrue(any("has drifted" in error for error in errors), errors)
 
 
+class TwoContainerTests(unittest.TestCase):
+    """The keys and the package code must stay in separate containers."""
+
+    def _errors(self, service: str = "", old: str = "", new: str = "") -> list[str]:
+        text = verify.read(verify.COMPOSE_TWO_CONTAINER)
+        if service:
+            head, marker, tail = text.partition(f"\n  {service}:\n")
+            self.assertIn(old, tail, "the mutation did not apply")
+            text = head + marker + tail.replace(old, new, 1)
+        return verify.two_container_errors(text, verify.read(verify.COMPOSE_V2))
+
+    def test_shipped_file_is_accepted(self):
+        self.assertEqual(self._errors(), [])
+
+    def test_drift_is_rejected(self):
+        env = "    environment:\n"
+        link = "${CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX:?set it to the output of openssl rand -hex 32}"
+        for service, old, new, needle in (
+            ("creg-sandboxd", "    network_mode: none\n", "", "network_mode must match"),
+            ("creg-sandboxd", "      - systempaths=unconfined\n", "", "security_opt must match"),
+            ("creg-sandboxd", "    read_only: true\n", "    read_only: false\n", "read_only must match"),
+            ("creg-sandboxd", "    read_only: true\n", "    read_only: true\n    privileged: true\n", "must not set privileged"),
+            ("creg-sandboxd", env, env + "      CREG_VALIDATOR_KEY: ${CREG_VALIDATOR_KEY}\n", "may hold only"),
+            ("creg-sandboxd", env, env + "      CREG_ZONE_IPC_TOKEN: ${CREG_ZONE_IPC_TOKEN}\n", "may hold only"),
+            ("creg-sandboxd", '"consensus=10002"', '"consensus=10002,operator=10005"', "UID 10002 only"),
+            ("creg-sandboxd", "    volumes:\n", "    volumes:\n      - validator-data:/data\n", "must mount only"),
+            ("creg-sandboxd", link, "00" * 32, "required variable"),
+            ("validator", link, "${CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX:-}", "required variable"),
+            ("validator", 'user: "10002:10002"', 'user: "0:0"', "fixed UID 10002"),
+            ("validator", '      - "200000"\n', "", "inbox group 200000"),
+            ("validator", "      - no-new-privileges:true\n", "      - no-new-privileges:true\n      - systempaths=unconfined\n", "/proc masks"),
+            ("validator", "CREG_SANDBOX_BACKEND: zone3", "CREG_SANDBOX_BACKEND: in-process", "CREG_SANDBOX_BACKEND must be"),
+            ("validator", 'CREG_PUBLIC_VALIDATOR: "true"', 'CREG_PUBLIC_VALIDATOR: "false"', "CREG_PUBLIC_VALIDATOR must be"),
+            ("validator", "      - creg_sandbox_inbox:/var/lib/creg-sandbox/inbox:rw\n", "", "inbox volumes"),
+        ):
+            with self.subTest(service=service, needle=needle, new=new):
+                errors = self._errors(service, old, new)
+                self.assertTrue(any(needle in error for error in errors), errors)
+
+
 class RootfsMountTests(unittest.TestCase):
     """A volume over the image's rootfs leaves the validator without a sandbox."""
 

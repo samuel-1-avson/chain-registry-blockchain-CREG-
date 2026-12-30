@@ -27,6 +27,7 @@ NSJAIL_CFG = BASE / "config" / "sandbox" / "nsjail-seccomp.cfg"
 APPARMOR = BASE / "config" / "sandbox" / "zone3-apparmor.profile"
 COMPOSE_V2 = BASE / "docker-compose.validator-v2.yml"
 COMPOSE_V1 = BASE / "docker-compose.validator.yml"
+COMPOSE_TWO_CONTAINER = BASE / "docker-compose.validator-two-container.yml"
 FIRECRACKER_OVERRIDE = BASE / "docker-compose.validator-v2.firecracker.yml"
 DOCKERFILE = BASE / "Dockerfile"
 ROOTFS_DIGESTS = BASE / "config" / "sandbox" / "rootfs-digests.py"
@@ -1141,6 +1142,94 @@ def check_zone_ipc() -> list[str]:
     return errors
 
 
+# Isolation settings the two-container sandbox must share with v2, where they
+# were tested on Ubuntu kernels.
+SANDBOX_ISOLATION_SCALARS = ("user", "read_only", "network_mode", "pids_limit", "mem_limit", "cpus")
+SANDBOX_ISOLATION_LISTS = ("group_add", "cap_drop", "security_opt", "tmpfs")
+SANDBOX_LINK_KEY = "CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX"
+SANDBOX_SHARED_VOLUMES = {
+    "creg_zone_ipc:/run/creg-ipc:rw",
+    "creg_sandbox_inbox:/var/lib/creg-sandbox/inbox:rw",
+}
+
+
+def _without_comments(text: str) -> str:
+    text = re.sub(r"^\s*#.*\n", "", text, flags=re.MULTILINE)
+    return re.sub(r"[ \t]+#.*$", "", text, flags=re.MULTILINE)
+
+
+def two_container_errors(text: str, v2_text: str) -> list[str]:
+    """`creg-node` with its keys in one container, package code in the other."""
+    text, v2_text = _without_comments(text), _without_comments(v2_text)
+    node = _service_block(text, "validator")
+    sandbox = _service_block(text, "creg-sandboxd")
+    v2_sandbox = _service_block(v2_text, "creg-sandboxd")
+    if node is None or sandbox is None or v2_sandbox is None:
+        return ["cannot locate the validator and creg-sandboxd services"]
+
+    errors: list[str] = []
+    for key in SANDBOX_ISOLATION_SCALARS:
+        if _block_scalar(sandbox, key) != _block_scalar(v2_sandbox, key):
+            errors.append(f"creg-sandboxd {key} must match docker-compose.validator-v2.yml")
+    for key in SANDBOX_ISOLATION_LISTS:
+        if _block_list(sandbox, key) != _block_list(v2_sandbox, key):
+            errors.append(f"creg-sandboxd {key} must match docker-compose.validator-v2.yml")
+    for name, block in (("validator", node), ("creg-sandboxd", sandbox)):
+        for key in ("privileged", "cap_add", "devices", "env_file", "pid", "ipc", "extends"):
+            if re.search(rf"^    {key}:", block, re.MULTILINE):
+                errors.append(f"{name} must not set {key}")
+
+    # The sandbox container runs hostile code: one link key, nothing else.
+    sandbox_env = _block_environment(sandbox)
+    secrets = {
+        key
+        for key in sandbox_env
+        if re.search(r"KEY|TOKEN|SECRET|PASSWORD|PG_URL|ETH_RPC", key)
+    }
+    if secrets != {SANDBOX_LINK_KEY}:
+        errors.append(f"creg-sandboxd may hold only {SANDBOX_LINK_KEY}, got {sorted(secrets)}")
+    if sandbox_env.get("CREG_ZONE_IPC_PEER_UIDS") != "consensus=10002":
+        errors.append("creg-sandboxd must accept requests from the validator UID 10002 only")
+    if set(_block_list(sandbox, "volumes")) != SANDBOX_SHARED_VOLUMES:
+        errors.append(f"creg-sandboxd must mount only {sorted(SANDBOX_SHARED_VOLUMES)}")
+
+    if _block_scalar(node, "user") != "10002:10002":
+        errors.append("validator must run as the fixed UID 10002 that creg-sandboxd accepts")
+    if set(_block_list(node, "group_add")) != {"200000", "10010"}:
+        errors.append("validator must join the inbox group 200000 and the IPC group 10010")
+    if _block_scalar(node, "read_only") != "true" or _block_list(node, "cap_drop") != ["ALL"]:
+        errors.append("validator must be read-only and drop all capabilities")
+    if _block_list(node, "security_opt") != ["no-new-privileges:true"]:
+        errors.append("validator must keep Docker's default seccomp, AppArmor and /proc masks")
+    if not SANDBOX_SHARED_VOLUMES <= set(_block_list(node, "volumes")):
+        errors.append("validator must mount the zone IPC and sandbox inbox volumes")
+
+    node_env = _block_environment(node)
+    for key, value in {
+        "CREG_SANDBOX_BACKEND": "zone3",
+        "CREG_PUBLIC_VALIDATOR": "true",
+        "CREG_SANDBOX_IPC_ADDR": "unix:///run/creg-ipc/sandbox.sock",
+        "CREG_SANDBOX_INBOX_DIR": "/var/lib/creg-sandbox/inbox",
+        "CREG_ZONE_IPC_SERVER_UIDS": "sandbox=${CREG_SANDBOX_UID:-200000}",
+    }.items():
+        if node_env.get(key) != value:
+            errors.append(f"validator {key} must be {value}, got {node_env.get(key)!r}")
+    for key in ("CREG_SANDBOX_IPC_ADDR", "CREG_SANDBOX_INBOX_DIR"):
+        if sandbox_env.get(key) != node_env.get(key):
+            errors.append(f"{key} must be the same in both containers")
+    for name, value in (
+        ("validator CREG_SANDBOX_LINK_KEY", node_env.get("CREG_SANDBOX_LINK_KEY", "")),
+        (f"creg-sandboxd {SANDBOX_LINK_KEY}", sandbox_env.get(SANDBOX_LINK_KEY, "")),
+    ):
+        if not value.startswith(f"${{{SANDBOX_LINK_KEY}:?"):
+            errors.append(f"{name} must be a required variable, not a literal or a default")
+    return errors
+
+
+def check_two_container() -> list[str]:
+    return two_container_errors(read(COMPOSE_TWO_CONTAINER), read(COMPOSE_V2))
+
+
 CHECKS = (
     ("zone3 seccomp profile", check_seccomp),
     ("nsjail /proc mounts", check_nsjail_proc),
@@ -1149,6 +1238,7 @@ CHECKS = (
     ("validator-v2 compose", check_compose_v2),
     ("validator-v2 zone IPC", check_zone_ipc),
     ("validator-v2 zone link keys", check_zone_ipc_link_keys),
+    ("two-container validator compose", check_two_container),
     ("validator-v1 compose", check_v1_compose),
     ("sandboxd Dockerfile", check_dockerfile),
     ("rootfs digest build", check_rootfs_digest_build),
