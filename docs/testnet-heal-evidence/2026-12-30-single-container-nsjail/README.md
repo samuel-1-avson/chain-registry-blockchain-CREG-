@@ -110,6 +110,14 @@ With `CREG_PUBLIC_VALIDATOR=true`, neither backend works on a stock Ubuntu host:
 | in-process (default) | every package validation is refused (`backend_from_env`) |
 | `zone3` | the startup gate still self-tests nsjail inside the node's own container, so the node refuses to start |
 
+**Follow-up, same day.** The next commits on this branch address the `zone3` row:
+the startup gate now asks the sandbox container for its self-test result, and
+`docker-compose.validator-two-container.yml` wires `creg-node` to `creg-sandboxd`.
+Reading the code also showed that every package after the first would have been
+refused as a replay, because each new client restarted its request IDs at 1. That
+is fixed too. All of this has unit tests and static checks only. It has not run on
+a Linux host.
+
 ## Limits
 
 - **`creg-node` itself was not run.** The image build did not finish: the test
