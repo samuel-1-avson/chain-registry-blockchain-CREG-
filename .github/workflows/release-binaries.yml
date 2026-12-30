@@ -181,9 +181,66 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  admission-rehearsal:
+    name: Required production-feature admission rehearsal
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev build-essential clang llvm libclang-dev \
+            cmake libopenblas-dev protobuf-compiler libprotobuf-dev
+
+      - name: Install pinned Foundry for admission rehearsal
+        # foundry-rs/foundry-toolchain v1.9.1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf
+        with:
+          version: v1.7.1
+
+      - name: Install pinned Solidity dependencies
+        run: bash scripts/bootstrap-foundry-dependencies.sh
+
+      - name: Compile contracts for admission rehearsal
+        run: forge build --force --sizes
+
+      - name: Verify Anvil for required admission rehearsal
+        run: anvil --version
+
+      - name: Build production-feature node binaries
+        run: cargo build --locked --package chain-registry-node --bins --features phase-c-real-fleet
+
+      - name: Verify checkpoint recovery signing authority (production feature set)
+        run: |
+          set -euo pipefail
+          cargo test --locked --package chain-registry-node \
+            --features phase-c-real-fleet --lib validator_set_history::tests \
+            | tee checkpoint-recovery.log
+          grep -q "checkpoint_descendant_admission_accepts_pruned_pre_checkpoint_prefix ... ok" checkpoint-recovery.log
+
+      - name: Run required admission rehearsal (production feature set)
+        env:
+          # Unreachable on purpose -> tests use their offline fallback path.
+          CREG_NODE_URL: "http://127.0.0.1:19999"
+          CREG_REQUIRE_ADMISSION_REHEARSAL: "1"
+        run: |
+          set -euo pipefail
+          cargo test --locked --package chain-registry-node \
+            --features phase-c-real-fleet --test admission_rehearsal \
+            -- --nocapture | tee admission-rehearsal.log
+          grep -q "First finalized vote height:" admission-rehearsal.log
+
   publish:
     name: Publish signed release
-    needs: [reproducibility, build]
+    needs: [reproducibility, build, admission-rehearsal]
     runs-on: ubuntu-latest
     permissions:
       contents: write

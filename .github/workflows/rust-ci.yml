@@ -23,7 +23,9 @@ on:
       - "chain-registry/crates/**"
       - "chain-registry/Cargo.toml"
       - "chain-registry/Cargo.lock"
-      - "chain-registry/contracts/Registry.sol"
+      - "chain-registry/contracts/**"
+      - "chain-registry/foundry.toml"
+      - "chain-registry/scripts/bootstrap-foundry-dependencies.sh"
       - "chain-registry/scripts/check-security-freeze.sh"
       - "chain-registry/testnet/chain-spec*.json"
       - "chain-registry/testnet/spec-server/chain-spec*.json"
@@ -37,7 +39,9 @@ on:
       - "chain-registry/crates/**"
       - "chain-registry/Cargo.toml"
       - "chain-registry/Cargo.lock"
-      - "chain-registry/contracts/Registry.sol"
+      - "chain-registry/contracts/**"
+      - "chain-registry/foundry.toml"
+      - "chain-registry/scripts/bootstrap-foundry-dependencies.sh"
       - "chain-registry/scripts/check-security-freeze.sh"
       - "chain-registry/testnet/chain-spec*.json"
       - "chain-registry/testnet/spec-server/chain-spec*.json"
@@ -146,6 +150,24 @@ jobs:
             pkg-config libssl-dev build-essential clang llvm libclang-dev \
             cmake libopenblas-dev protobuf-compiler libprotobuf-dev
 
+      - name: Install pinned Foundry for admission rehearsal
+        # foundry-rs/foundry-toolchain v1.9.1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf
+        with:
+          version: v1.7.1
+
+      - name: Install pinned Solidity dependencies
+        working-directory: chain-registry
+        run: bash scripts/bootstrap-foundry-dependencies.sh
+
+      - name: Compile contracts for admission rehearsal
+        working-directory: chain-registry
+        run: forge build --force --sizes
+
+      - name: Verify Anvil for admission rehearsal
+        working-directory: chain-registry
+        run: anvil --version
+
       - name: Cache production recovery dependencies
         uses: actions/cache@v6
         with:
@@ -176,6 +198,9 @@ jobs:
         env:
           # Unreachable on purpose -> tests use their offline fallback path.
           CREG_NODE_URL: "http://127.0.0.1:19999"
+          # Foundry + compiled contracts are provisioned above; a missing
+          # anvil must fail this production-feature gate instead of skipping.
+          CREG_REQUIRE_ADMISSION_REHEARSAL: "1"
 
       - name: Consensus golden vectors under the Phase C encoding
         run: cargo test --locked --package common --features phase-c-canonical-transactions --test consensus_golden_vectors
