@@ -107,6 +107,7 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                     fallback_active: !status.isolated,
                     rootfs_configured,
                     max_timeout_secs: 10,
+                    self_test_error: status.self_test_error,
                 },
             };
             match serde_json::to_string(&report) {
@@ -354,6 +355,17 @@ async fn main() -> Result<()> {
     .await?;
 
     tracing::info!(ipc = %bind_addr, "Zone 3 creg-sandboxd online (INV-01 enforced)");
+    // Run the engine self-test now, so its result is in the log and ready
+    // before the validator asks for it.
+    tokio::spawn(async {
+        let status = validator::sandbox::engine_status().await;
+        tracing::info!(
+            engine = %status.engine,
+            isolated = status.isolated,
+            self_test_error = status.self_test_error.as_deref().unwrap_or("none"),
+            "sandbox engine status"
+        );
+    });
     server
         .serve(|sender, req| Box::pin(handle_sandbox_request(sender, req)))
         .await
@@ -471,13 +483,18 @@ mod tests {
             ZoneResponse::Capabilities { report_json } => {
                 let parsed: ZoneCapabilityReportV1 = serde_json::from_str(&report_json).unwrap();
                 assert_eq!(parsed.zone, ZoneId::Sandbox);
-                assert!(matches!(
-                    parsed.capabilities,
-                    ZoneCapabilitiesV1::Sandbox {
-                        max_timeout_secs: 10,
-                        ..
-                    }
-                ));
+                let expected = validator::sandbox::engine_status().await;
+                let ZoneCapabilitiesV1::Sandbox {
+                    fallback_active,
+                    max_timeout_secs: 10,
+                    self_test_error,
+                    ..
+                } = parsed.capabilities
+                else {
+                    panic!("unexpected capabilities: {:?}", parsed.capabilities);
+                };
+                assert_eq!(fallback_active, !expected.isolated);
+                assert_eq!(self_test_error, expected.self_test_error);
             }
             other => panic!("unexpected response: {other:?}"),
         }

@@ -37,7 +37,6 @@ use consensus::vote_v4::{WitnessPrecheckDecision, WitnessReplayGuard};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Mutex;
 use validator::kernel_sandbox::TriggerSpecV1;
@@ -169,7 +168,6 @@ pub trait WitnessReplayBackend: Send + Sync {
 pub struct Zone3WitnessReplayBackend {
     client: ZoneIpcClient,
     inbox_dir: PathBuf,
-    next_request_id: AtomicU64,
 }
 
 impl Zone3WitnessReplayBackend {
@@ -177,7 +175,6 @@ impl Zone3WitnessReplayBackend {
         Self {
             client,
             inbox_dir: inbox_dir.into(),
-            next_request_id: AtomicU64::new(1),
         }
     }
 
@@ -262,7 +259,6 @@ impl WitnessReplayBackend for Zone3WitnessReplayBackend {
         let expected_trigger_sha256 = parsed_trigger.canonical_sha256();
 
         let path = self.write_artifact(content_hash, tarball)?;
-        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let request = ZoneRequest::RunSandbox {
             package_canonical: package_canonical.to_string(),
             content_hash: content_hash.trim().to_string(),
@@ -272,7 +268,10 @@ impl WitnessReplayBackend for Zone3WitnessReplayBackend {
             phase_plan_id: WITNESS_REPLAY_PHASE_PLAN_ID.to_string(),
             trigger_spec_json: Some(trigger_spec_json),
         };
-        let result = self.client.call(request_id, &request).await;
+        let result = self
+            .client
+            .call(zone_ipc::next_request_id(), &request)
+            .await;
         let _ = std::fs::remove_file(&path);
         match result.context("Zone 3 witness replay request failed")? {
             ZoneResponse::SandboxRunResult {
@@ -741,7 +740,7 @@ mod tests {
     use common::crypto::SigningKey;
     use common::MAX_WITNESS_REPLAYS_PER_PACKAGE;
     use consensus::vote_v4::WitnessReplayGuardStateV1;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const BUNDLE: &str = "creg-policy-test-bundle";
     const PACKAGE: &str = "npm:witness-test@1.0.0";

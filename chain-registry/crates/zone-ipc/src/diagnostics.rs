@@ -44,6 +44,10 @@ pub enum ZoneCapabilitiesV1 {
         fallback_active: bool,
         rootfs_configured: bool,
         max_timeout_secs: u64,
+        /// Why the engine's startup self-test failed. `None` when it passed,
+        /// when no engine is installed, or when the daemon predates this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        self_test_error: Option<String>,
     },
     AgentRunner {
         ai_mode: String,

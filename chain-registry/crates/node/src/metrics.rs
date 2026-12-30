@@ -543,7 +543,7 @@ pub async fn render(state: Arc<RwLock<NodeState>>) -> String {
     );
 
     // ── MAL-001 sandbox posture (validators) ─────────────────────────────────
-    let sandbox = validator::sandbox::engine_status().await;
+    let sandbox = validator::sandbox_backend::active_engine_status().await;
     metric(
         &mut out,
         "creg_sandbox_dev_bypass",

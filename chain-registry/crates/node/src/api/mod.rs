@@ -861,7 +861,7 @@ async fn health(
                 .map_or(0, |keys| keys.len()),
         )
     };
-    let mut sandbox = validator::sandbox::engine_status().await;
+    let mut sandbox = validator::sandbox_backend::active_engine_status().await;
     if !is_validator && sandbox.engine == "none" {
         if let Some(peer_sandbox) = validator::sandbox::fleet_sandbox_from_peers(&peers).await {
             sandbox = peer_sandbox;

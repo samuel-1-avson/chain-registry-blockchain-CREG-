@@ -179,7 +179,7 @@ pub async fn refresh_incentives_status(
 }
 
 pub(crate) async fn runtime_config(State(state): State<SharedState>) -> impl IntoResponse {
-    let sandbox = validator::sandbox::engine_status().await;
+    let sandbox = validator::sandbox_backend::active_engine_status().await;
     let s = state.read().await;
 
     // Small L1 query for actual treasury monitoring (balance of treasury in token)

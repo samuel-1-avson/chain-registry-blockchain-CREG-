@@ -129,9 +129,11 @@ fn format_zone_capabilities_summary(caps: &ZoneCapabilitiesV1) -> String {
             fallback_active,
             rootfs_configured,
             max_timeout_secs,
+            self_test_error,
         } => format!(
-            "engine={selected_engine} available=[{}] fallback={fallback_active} rootfs={rootfs_configured} max_timeout={max_timeout_secs}s",
-            available_engines.join(",")
+            "engine={selected_engine} available=[{}] fallback={fallback_active} rootfs={rootfs_configured} max_timeout={max_timeout_secs}s self_test={}",
+            available_engines.join(","),
+            self_test_error.as_deref().unwrap_or("no error")
         ),
         ZoneCapabilitiesV1::AgentRunner {
             ai_mode,
@@ -278,6 +280,7 @@ mod tests {
                 fallback_active: false,
                 rootfs_configured: true,
                 max_timeout_secs: 30,
+                self_test_error: None,
             },
             ZoneId::AgentRunner => ZoneCapabilitiesV1::AgentRunner {
                 ai_mode: "hybrid_escalate".to_string(),
