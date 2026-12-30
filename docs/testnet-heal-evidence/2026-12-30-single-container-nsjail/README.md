@@ -89,6 +89,27 @@ The `creg-zone3-sandbox` profile must be loaded and selected as well.
   and no Vault backend, and the default build requires both when
   `CREG_TESTNET=false`.
 
+## v2 cannot replace these deployments yet (from reading the code)
+
+Only the v2 sandbox container was tested. The rest of
+`docker-compose.validator-v2.yml` does not run a validator:
+
+- `creg-consensusd` (`crates/node/src/bin/creg_consensusd.rs`) has no P2P, PBFT,
+  chain store or signing. It takes its tip height from `CREG_TIP_HEIGHT` and
+  answers `status: ok` to forwarded HTTP requests.
+- The compose file passes it no Ethereum RPC, IPFS URL or P2P seeds.
+
+`creg-node` can already send package runs to a separate `creg-sandboxd` with
+`CREG_SANDBOX_BACKEND=zone3` (`crates/validator/src/sandbox_backend.rs`). No
+shipped compose file wires the two together, and it has not been run.
+
+With `CREG_PUBLIC_VALIDATOR=true`, neither backend works on a stock Ubuntu host:
+
+| Backend | Result |
+|---|---|
+| in-process (default) | every package validation is refused (`backend_from_env`) |
+| `zone3` | the startup gate still self-tests nsjail inside the node's own container, so the node refuses to start |
+
 ## Limits
 
 - **`creg-node` itself was not run.** The image build did not finish: the test
