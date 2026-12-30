@@ -212,20 +212,22 @@ pub fn normalize_sandbox_ecosystem(ecosystem: &str) -> Result<&'static str> {
 }
 
 /// Bind-mount targets that nsjail creates inside the chroot directory when they
-/// are missing: the file mounts in `nsjail-seccomp.cfg` and the package bind
-/// ([`GUEST_PKG_PATH`]). nsjail creates each one as an empty regular file and
-/// mounts over it. The rootfs directory sits in the container's writable layer,
-/// so the files stay after the first jail run, and the pinned digests were
-/// computed without them. Found 2026-12-01 (`docker diff` after the first
-/// validator restart): without this, the first run (the startup self-test)
-/// made every later run fail its digest check.
+/// are missing: the package bind ([`GUEST_PKG_PATH`]) and the device files that
+/// `nsjail-seccomp.cfg` bound one by one until it switched to binding `/dev`
+/// whole. nsjail creates each one as an empty regular file and mounts over it.
+/// The rootfs directory sits in the container's writable layer, so the files
+/// stay after the first jail run, and the pinned digests were computed without
+/// them. Found 2026-12-01 (`docker diff` after the first validator restart):
+/// without this, the first run (the startup self-test) made every later run
+/// fail its digest check.
 pub const NSJAIL_FILE_MOUNT_TARGETS: &[&str] = &["dev/null", "dev/urandom", "pkg/package.tar.gz"];
 
 /// Directory mount targets nsjail creates in the chroot when they are missing.
 /// P2-01 mounts a tmpfs at `/work`; P2-06 pins `/work` into the rootfs. The
 /// tolerance remains for a V1 image or a rootfs whose `/work` was created by
-/// an earlier run.
-pub const NSJAIL_DIR_MOUNT_TARGETS: &[&str] = &["work"];
+/// an earlier run. `nsjail-seccomp.cfg` mounts `/dev` and `/proc` whole; the
+/// base images ship both directories, and a rootfs without them gains them.
+pub const NSJAIL_DIR_MOUNT_TARGETS: &[&str] = &["work", "dev", "proc"];
 
 /// One hashed entry of a rootfs tree. V1 lines are the historical format; V2
 /// adds mode bits and special-file entries. Keeping both lets a V2 binary
@@ -316,9 +318,10 @@ fn special_entry(_ft: &std::fs::FileType, _meta: &std::fs::Metadata) -> Option<(
 }
 
 /// Whether `dir` matches `pinned`, where each of [`NSJAIL_FILE_MOUNT_TARGETS`]
-/// may be present as an empty regular file or absent. Everything else must
-/// match exactly, including those paths if they hold any content. Also returns
-/// the exact digest and regular-file count, for error messages.
+/// may be present as an empty regular file or absent, and each of
+/// [`NSJAIL_DIR_MOUNT_TARGETS`] as an empty directory or absent. Everything else
+/// must match exactly, including those paths if they hold any content. Also
+/// returns the exact digest and regular-file count, for error messages.
 fn rootfs_matches_pin(
     dir: &Path,
     pinned: &RootfsDigestEntry,
@@ -338,7 +341,8 @@ fn rootfs_matches_pin(
         })
         .map(|(i, _)| i)
         .collect();
-    // Each target may be pinned or created by nsjail: at most 2^4 combinations.
+    // Each target may be pinned or created by nsjail: at most 2^5 combinations,
+    // because `dev` is only empty when neither device file is in it.
     for mask in 1u32..(1u32 << optional.len()) {
         let skip: HashSet<usize> = optional
             .iter()
@@ -2649,20 +2653,23 @@ mod tests {
         }
     }
 
+    /// Directories every rootfs image has before the first jail run.
+    const PRISTINE_ROOTFS_DIRS: &[&str] = &[
+        "bin",
+        "dev",
+        "pkg",
+        "home/sandbox",
+        "tmp",
+        "proc",
+        "etc",
+        "mnt",
+    ];
+
     /// A pristine npm-like rootfs: the directories every rootfs Dockerfile
     /// creates, no `dev/null`, `dev/urandom` or `pkg/package.tar.gz`.
     fn pristine_rootfs(base: &Path) {
         let eco = base.join("npm");
-        for d in [
-            "bin",
-            "dev",
-            "pkg",
-            "home/sandbox",
-            "tmp",
-            "proc",
-            "etc",
-            "mnt",
-        ] {
+        for d in PRISTINE_ROOTFS_DIRS {
             std::fs::create_dir_all(eco.join(d)).unwrap();
         }
         std::fs::write(eco.join("bin/sh"), b"#!/bin/busybox").unwrap();
@@ -2881,48 +2888,172 @@ mod tests {
         resolve_rootfs_strict(base, "npm").unwrap();
     }
 
-    /// Every bind mount in the shipped config, and the package bind, must be in
-    /// the tolerated list, or the first run that creates it breaks later runs.
+    /// The shipped config mounts `/dev` and `/proc` whole. A rootfs built
+    /// without those directories gains them, empty, on the first run.
+    #[test]
+    fn rootfs_without_dev_and_proc_still_verifies_after_a_jail_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let eco = base.join("npm");
+        pristine_rootfs(base);
+        for d in ["dev", "proc"] {
+            std::fs::remove_dir(eco.join(d)).unwrap();
+        }
+        let pinned = write_rootfs_digest_manifest(base, &["npm"])
+            .unwrap()
+            .ecosystems["npm"]
+            .clone();
+        // Not `resolve_rootfs_strict`: its cache is shared with parallel tests.
+        let matches_pin = || rootfs_matches_pin(&eco, &pinned, 2).unwrap().0;
+        assert!(matches_pin(), "rootfs verifies before the first run");
+
+        for d in ["dev", "proc", "work"] {
+            std::fs::create_dir(eco.join(d)).unwrap();
+        }
+        std::fs::write(eco.join("pkg/package.tar.gz"), b"").unwrap();
+        assert!(matches_pin(), "empty mount targets must be tolerated");
+
+        // Only the empty directory is a mount target; anything in it is not.
+        for d in ["dev", "proc"] {
+            let payload = eco.join(d).join("payload");
+            std::fs::write(&payload, b"").unwrap();
+            assert!(!matches_pin(), "`{d}/payload` must be rejected");
+            std::fs::remove_file(&payload).unwrap();
+        }
+        assert!(matches_pin(), "verifies again once the payloads are gone");
+    }
+
+    /// One `mount { ... }` block of an nsjail config.
+    #[derive(Debug, Clone)]
+    struct ConfigMount {
+        src: String,
+        dst: String,
+        is_bind: bool,
+        is_dir: Option<bool>,
+        mandatory: bool,
+    }
+
+    impl ConfigMount {
+        /// nsjail stats a bind's source when `is_dir` is unset, and treats every
+        /// other mount as a directory. `/dev` is the only directory the config
+        /// binds, so any other bind without `is_dir` counts as a file here.
+        fn target_is_dir(&self) -> bool {
+            self.is_dir.unwrap_or(!self.is_bind || self.src == "/dev")
+        }
+    }
+
+    fn config_mounts(cfg: &str) -> Vec<ConfigMount> {
+        let mut mounts = Vec::new();
+        let mut current = None::<ConfigMount>;
+        for line in cfg.lines().map(str::trim) {
+            if line.starts_with("mount {") || line == "mount{" {
+                current = Some(ConfigMount {
+                    src: String::new(),
+                    dst: String::new(),
+                    is_bind: false,
+                    is_dir: None,
+                    mandatory: true,
+                });
+                continue;
+            }
+            let Some(mount) = current.as_mut() else {
+                continue;
+            };
+            if line == "}" {
+                mounts.extend(current.take());
+            } else if let Some((key, value)) = line.split_once(':') {
+                let value = value.trim().trim_matches('"');
+                match key {
+                    "src" => mount.src = value.to_string(),
+                    "dst" => mount.dst = value.trim_start_matches('/').to_string(),
+                    "is_bind" => mount.is_bind = value == "true",
+                    "is_dir" => mount.is_dir = Some(value == "true"),
+                    "mandatory" => mount.mandatory = value == "true",
+                    _ => {}
+                }
+            }
+        }
+        mounts
+    }
+
+    /// The mounts whose target nsjail creates in the rootfs itself. nsjail
+    /// applies mounts in file order, so a target below an earlier mount is
+    /// created inside that mount and never reaches the rootfs. An optional
+    /// (`mandatory: false`) outer mount may be missing, so it covers nothing.
+    fn rootfs_level_mounts(cfg: &str) -> Vec<ConfigMount> {
+        let mounts = config_mounts(cfg);
+        mounts
+            .iter()
+            .enumerate()
+            .filter(|(i, mount)| {
+                !mounts[..*i].iter().any(|outer| {
+                    outer.mandatory && mount.dst.starts_with(&format!("{}/", outer.dst))
+                })
+            })
+            .map(|(_, mount)| mount.clone())
+            .collect()
+    }
+
+    /// Every bind that nsjail creates in the rootfs, and the package bind, must
+    /// be in the tolerated lists, or the first run that creates it breaks later
+    /// runs. A tmpfs or procfs target may instead be part of every rootfs image.
     #[test]
     fn mount_target_list_covers_config_binds_and_package_bind() {
         assert!(NSJAIL_FILE_MOUNT_TARGETS.contains(&GUEST_PKG_PATH.trim_start_matches('/')));
         let cfg = shipped_policy();
-        let mut binds = Vec::new();
-        let (mut dst, mut is_bind) = (None::<String>, false);
-        for line in cfg.lines().map(str::trim) {
-            if line.starts_with('#') {
-                continue;
-            }
-            if line.starts_with("mount {") || line == "mount{" {
-                dst = None;
-                is_bind = false;
-            } else if let Some(v) = line.strip_prefix("dst:") {
-                dst = Some(
-                    v.trim()
-                        .trim_matches('"')
-                        .trim_start_matches('/')
-                        .to_string(),
-                );
-            } else if line == "is_bind: true" {
-                is_bind = true;
-            } else if line == "}" {
-                if let (Some(d), true) = (dst.take(), is_bind) {
-                    binds.push(d);
-                }
-                is_bind = false;
-            }
-        }
         assert!(
-            !binds.is_empty(),
+            config_mounts(&cfg).iter().any(|m| m.is_bind),
             "no bind mounts parsed from the shipped config"
         );
-        for bind in &binds {
+        for mount in rootfs_level_mounts(&cfg) {
+            let target = mount.dst.as_str();
+            let (list, covered) = if mount.target_is_dir() {
+                let shipped = !mount.is_bind && PRISTINE_ROOTFS_DIRS.contains(&target);
+                (
+                    "NSJAIL_DIR_MOUNT_TARGETS",
+                    shipped || NSJAIL_DIR_MOUNT_TARGETS.contains(&target),
+                )
+            } else {
+                (
+                    "NSJAIL_FILE_MOUNT_TARGETS",
+                    NSJAIL_FILE_MOUNT_TARGETS.contains(&target),
+                )
+            };
             assert!(
-                NSJAIL_FILE_MOUNT_TARGETS.contains(&bind.as_str()),
-                "bind mount target `{bind}` is not in NSJAIL_FILE_MOUNT_TARGETS; nsjail creates it \
-                 in the rootfs on the first run and later digest checks would fail"
+                covered,
+                "mount target `{target}` is not in {list}; nsjail creates it in the rootfs on \
+                 the first run and later digest checks would fail"
             );
         }
+    }
+
+    /// The `/proc/*` masks stay out of the rootfs only because the procfs mount
+    /// comes first. Listed the other way round, they must be reported.
+    #[test]
+    fn mount_targets_are_nested_only_under_an_earlier_mandatory_mount() {
+        let procfs = "mount {\n dst: \"/proc\"\n fstype: \"proc\"\n is_dir: true\n}\n";
+        let mask = "mount {\n src: \"/dev/null\"\n dst: \"/proc/interrupts\"\n is_bind: true\n \
+                    is_dir: false\n}\n";
+        let targets = |cfg: String| {
+            rootfs_level_mounts(&cfg)
+                .iter()
+                .map(|m| {
+                    let kind = if m.target_is_dir() { "dir" } else { "file" };
+                    format!("{kind} {}", m.dst)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(targets(format!("{procfs}{mask}")), ["dir proc"]);
+        assert_eq!(
+            targets(format!("{mask}{procfs}")),
+            ["file proc/interrupts", "dir proc"]
+        );
+        let optional = procfs.replace("is_dir: true", "is_dir: true\n mandatory: false");
+        assert_eq!(
+            targets(format!("{optional}{mask}")),
+            ["dir proc", "file proc/interrupts"]
+        );
     }
 
     /// Build a real invocation against the pristine test rootfs, for the

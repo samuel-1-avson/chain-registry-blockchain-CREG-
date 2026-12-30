@@ -2,17 +2,24 @@
 //! + isolated host DNS/TLS sinkhole (`VNA-15`).
 
 use super::canary::CanaryProfile;
-use super::nsjail::{resolve_rootfs_strict, VerifiedRootfs};
 use super::schema::{
-    normalize_telemetry, CanaryChannel, CanaryExfiltration, ExecutionTier, KernelBehaviorGraphV1,
-    RawKernelEvent, TriggerSpecV1, MAX_KERNEL_EVENTS,
+    CanaryChannel, CanaryExfiltration, KernelBehaviorGraphV1, RawKernelEvent, TriggerSpecV1,
+    MAX_KERNEL_EVENTS,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use common::PackageManifest;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+
+// Only the Linux body of `run_firecracker_sandbox` uses these.
+#[cfg(target_os = "linux")]
+use {
+    super::nsjail::{resolve_rootfs_strict, VerifiedRootfs},
+    super::schema::{normalize_telemetry, ExecutionTier},
+    anyhow::Context,
+    std::time::{Duration, Instant},
+};
 
 pub const DEFAULT_VSOCK_CID: u32 = 3;
 pub const DEFAULT_VSOCK_PORT: u32 = 5005;

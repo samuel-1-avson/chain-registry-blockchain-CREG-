@@ -28,7 +28,7 @@ pub const CANARY_GUEST_PATHS: &[&str] = &[
     concat!("/home/sandbox/.e", "nv"),
 ];
 pub fn is_canary_guest_path(path: &str) -> bool {
-    CANARY_GUEST_PATHS.iter().any(|p| *p == path)
+    CANARY_GUEST_PATHS.contains(&path)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,14 +308,14 @@ fn build_token_variants(token: &str) -> Vec<(CanaryEncoding, Vec<u8>)> {
     for prefix in [1usize, 2usize] {
         let mut data = vec![0u8; prefix];
         data.extend_from_slice(raw);
-        let drop = (prefix * 8 + 5) / 6;
+        let drop = (prefix * 8).div_ceil(6);
         for (encoding, encoded) in [
             (CanaryEncoding::Base64, STANDARD.encode(&data)),
             (CanaryEncoding::Base64Url, URL_SAFE.encode(&data)),
         ] {
             let needle = encoded.trim_end_matches('=');
             if needle.len() > drop + 2 {
-                v.push((encoding, needle[drop..needle.len() - 2].as_bytes().to_vec()));
+                v.push((encoding, needle.as_bytes()[drop..needle.len() - 2].to_vec()));
             }
         }
     }
@@ -336,7 +336,7 @@ fn decoded_candidates(payload: &[u8]) -> Vec<Vec<u8>> {
         }
     }
     if !compact.is_empty()
-        && compact.len() % 2 == 0
+        && compact.len().is_multiple_of(2)
         && compact.bytes().all(|b| b.is_ascii_hexdigit())
     {
         if let Ok(d) = hex::decode(&compact) {
