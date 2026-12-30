@@ -1,14 +1,22 @@
 //! End-to-end Anvil + 4-validator + fresh-applicant automatic admission rehearsal.
 //!
+//! Required gate: with `CREG_REQUIRE_ADMISSION_REHEARSAL=1` (set by the
+//! production-feature CI job and the release workflow) a missing `anvil` fails
+//! closed. Local/default-feature runs print the availability skip so the
+//! rehearsal is not silently vacuous where Foundry is unavailable.
+//!
 //! Exercises:
 //!   1. Real Anvil EVM chain + real compiled CregToken & Staking contracts.
-//!   2. 4 active bootstrap validators + 1 fresh observer candidate (`admission_auto_activate=true`).
+//!   2. 4 active bootstrap validators + 1 fresh observer candidate (`admission_auto_activate=true`)
+//!      that starts at height 0 and syncs block #1 without voting authority.
 //!   3. Dual-signed registration gossiped across loopback libp2p mesh.
 //!   4. Gas-only-on-submitter constraint (only v1 holds ETH; v2..v4 have 0 ETH).
 //!   5. 2-of-4 insufficiency + missing signer setup telemetry.
 //!   6. Interrupted run safe resume from durable disk journal without duplicate inflation.
-//!   7. 3-of-4 automatic quorum -> Sepolia `approveByConsensus` -> certified R7 transition at block #2 ->
-//!      observer auto-activation -> 5-validator quorum (4-of-5) finalizes block #2 with candidate's vote.
+//!   7. 3-of-4 automatic quorum -> Sepolia `approveByConsensus` -> positive L1 finality lag holds
+//!      activation at `waiting_l1_finality` until the Anvil head advances -> certified R7
+//!      transition -> observer auto-activation -> 5-validator quorum (4-of-5) finalizes a block
+//!      with the candidate's vote.
 //!   8. Separate timing measurements for all four stages + live `/v1/public/validator/admission-status`.
 
 use alloy::{
@@ -79,6 +87,11 @@ sol!(
     }
 );
 
+/// Positive L1 finality lag enforced throughout the rehearsal. Anvil only
+/// advances its head on transactions or explicit mining, so the rehearsal must
+/// prove activation waits for the lag and proceeds once the head catches up.
+const REHEARSAL_FINALITY_LAG: u64 = 2;
+
 struct AnvilGuard {
     child: Child,
     rpc_url: String,
@@ -113,7 +126,6 @@ fn find_anvil_binary() -> PathBuf {
 }
 
 /// True when a runnable `anvil` exists: either the bundled Windows build or one on `PATH`.
-/// The gate container ships neither, so the rehearsal skips there instead of panicking.
 fn anvil_available() -> bool {
     let bin = find_anvil_binary();
     if bin.is_absolute() {
@@ -200,6 +212,27 @@ async fn anvil_set_balance(rpc_url: &str, addr: Address, wei: U256) {
         .expect("anvil_setBalance ok");
     let val: serde_json::Value = resp.json().await.expect("json");
     assert!(val.get("error").is_none(), "anvil_setBalance error: {val}");
+}
+
+async fn anvil_mine(rpc_url: &str, blocks: u64) {
+    let client = reqwest::Client::new();
+    for _ in 0..blocks {
+        let resp = client
+            .post(rpc_url)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "evm_mine",
+                "params": [],
+                "id": 1
+            }))
+            .send()
+            .await
+            .expect("evm_mine post")
+            .error_for_status()
+            .expect("evm_mine ok");
+        let val: serde_json::Value = resp.json().await.expect("json");
+        assert!(val.get("error").is_none(), "evm_mine error: {val}");
+    }
 }
 
 async fn deploy_contract(rpc_url: &str, deployer_key: &str, init_code: Vec<u8>) -> Address {
@@ -371,7 +404,9 @@ async fn spawn_rehearsal_node(
     let (tx_sender, tx_receiver) = finalized_tx::channel();
     let event_bus = new_event_bus();
     let store = AttestationStore::for_chain_in_dir(Some(31337), Some(data_dir.clone()));
-    store.set_finality_lag_override(Some(0)).await;
+    store
+        .set_finality_lag_override(Some(REHEARSAL_FINALITY_LAG))
+        .await;
 
     let state: SharedState = Arc::new(RwLock::new(NodeState {
         chain,
@@ -482,9 +517,16 @@ async fn query_admission_status(
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn end_to_end_automatic_validator_admission_rehearsal() {
     if !anvil_available() {
+        assert_ne!(
+            std::env::var("CREG_REQUIRE_ADMISSION_REHEARSAL").as_deref(),
+            Ok("1"),
+            "required admission rehearsal cannot find anvil: install Foundry or \
+             place anvil at testnet/.tools/foundry/anvil"
+        );
         eprintln!(
             "skipping admission rehearsal: anvil not found (install Foundry or add \
-             testnet/.tools/foundry/anvil)"
+             testnet/.tools/foundry/anvil; set CREG_REQUIRE_ADMISSION_REHEARSAL=1 \
+             to make this a hard failure)"
         );
         return;
     }
@@ -697,6 +739,17 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
     .await
     .expect("loopback P2P mesh connects");
     tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        applicant_node
+            .state
+            .read()
+            .await
+            .chain
+            .tip_height()
+            .unwrap_or(0),
+        0,
+        "fresh applicant must start as an unsynced observer before block #1"
+    );
 
     // 3. Finalize baseline block #1 under the 4 bootstrap validators
     let signer_refs: Vec<(&str, &SigningKey)> = validators
@@ -876,7 +929,9 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
     validators[1].admission_task.take().unwrap().abort();
     let v2_reloaded =
         AttestationStore::for_chain_in_dir(Some(31337), Some(validators[1].data_dir.clone()));
-    v2_reloaded.set_finality_lag_override(Some(0)).await;
+    v2_reloaded
+        .set_finality_lag_override(Some(REHEARSAL_FINALITY_LAG))
+        .await;
     v2_reloaded
         .set_admission_signer_override(Some(Some(validators[1].evm_key_hex.clone())))
         .await;
@@ -936,6 +991,26 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
     .expect("approveByConsensus confirms on Anvil");
     let d_l1_confirm = t_quorum.elapsed();
     let t_l1_done = Instant::now();
+
+    // 7b-lag. Prove the positive L1 finality lag holds activation: the approval
+    // is confirmed on Anvil, but the head is still too close to the receipt.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let s = query_admission_status(&http_client, &validators[0].http_url, addrs[4]).await;
+            if s["applicants"][0]["stage"] == "waiting_l1_finality" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("positive L1 finality lag holds candidate at waiting_l1_finality");
+    assert!(
+        !applicant_node.state.read().await.config.is_validator,
+        "candidate must not activate before the L1 finality lag is satisfied"
+    );
+    anvil_mine(&anvil.rpc_url, REHEARSAL_FINALITY_LAG).await;
+
     assert_eq!(
         gov_staking.validatorSetEpoch().call().await.unwrap()._0,
         U256::from(5u64)
