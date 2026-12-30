@@ -11,9 +11,13 @@ use super::firecracker::{
 };
 use super::schema::RawKernelEvent;
 use anyhow::{Context, Result};
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::task::Poll;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::OwnedMutexGuard;
 
 /// Ports we can usefully observe without an in-netns nftables redirect. The
 /// corpus and normal package traffic use these; arbitrary ports are recorded
@@ -22,6 +26,11 @@ pub const SINKHOLE_TCP_PORTS: &[u16] = &[80, 443, 8080, 8443, 3000, 5000, 9000];
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
 const DNS_PORT: u16 = 53;
 
+/// Held while a sinkhole exists. Every run uses the same loopback ports and
+/// shares the namespace with its guest, so a second one could not start, or
+/// would record the first package's traffic.
+static SINKHOLE_SLOT: LazyLock<Arc<tokio::sync::Mutex<()>>> = LazyLock::new(Default::default);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SinkholeObservation {
     pub destination: String,
@@ -29,8 +38,24 @@ pub struct SinkholeObservation {
     pub payload: Vec<u8>,
 }
 
-/// A running sinkhole. Dropping it aborts the listener tasks and stops the
-/// namespace from being shared by the next run.
+/// One listener task. The fields drop in order: the socket closes first, then
+/// the slot is released, so the next sinkhole can always bind.
+struct ListenerTask {
+    listener: Pin<Box<dyn Future<Output = ()> + Send>>,
+    _slot: Arc<OwnedMutexGuard<()>>,
+}
+
+impl Future for ListenerTask {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+        self.listener.as_mut().poll(cx)
+    }
+}
+
+/// A running sinkhole. Only one exists at a time. Dropping it stops the
+/// listeners, and the next [`SinkholeHandle::start`] waits until their ports
+/// are free.
 pub struct SinkholeHandle {
     observations: Arc<Mutex<Vec<SinkholeObservation>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -45,38 +70,60 @@ impl Drop for SinkholeHandle {
 }
 
 impl SinkholeHandle {
-    /// Starts the sinkhole on loopback. Binding a low port can fail for a
-    /// non-root test process; the caller then keeps the isolated netns rather
-    /// than silently exposing the host network.
+    /// Waits for the previous sinkhole to end, then starts one on loopback.
+    /// Callers must not run a package when this fails: its network attempts
+    /// would leave no evidence.
     pub async fn start() -> Result<Self> {
-        let observations = Arc::new(Mutex::new(Vec::new()));
-        let mut tasks = Vec::new();
+        Self::start_on(DNS_PORT, SINKHOLE_TCP_PORTS).await
+    }
 
-        let dns_udp = UdpSocket::bind(("127.0.0.1", DNS_PORT))
+    async fn start_on(dns_port: u16, tcp_ports: &[u16]) -> Result<Self> {
+        let slot = Arc::new(SINKHOLE_SLOT.clone().lock_owned().await);
+
+        // Bind every port before starting a task. A task outlives its dropped
+        // handle, so a later bind error would leave ports taken for good.
+        let dns_udp = UdpSocket::bind(("127.0.0.1", dns_port))
             .await
-            .with_context(|| "bind sinkhole DNS/udp 127.0.0.1:53")?;
-        tasks.push(tokio::spawn(dns_udp_loop(dns_udp, observations.clone())));
-
-        let dns_tcp = TcpListener::bind(("127.0.0.1", DNS_PORT))
+            .with_context(|| format!("bind sinkhole DNS/udp 127.0.0.1:{dns_port}"))?;
+        let dns_tcp = TcpListener::bind(("127.0.0.1", dns_port))
             .await
-            .with_context(|| "bind sinkhole DNS/tcp 127.0.0.1:53")?;
-        tasks.push(tokio::spawn(dns_tcp_loop(dns_tcp, observations.clone())));
-
-        for port in SINKHOLE_TCP_PORTS {
+            .with_context(|| format!("bind sinkhole DNS/tcp 127.0.0.1:{dns_port}"))?;
+        let mut tcp = Vec::with_capacity(tcp_ports.len());
+        for port in tcp_ports {
             let listener = TcpListener::bind(("127.0.0.1", *port))
                 .await
                 .with_context(|| format!("bind sinkhole tcp 127.0.0.1:{port}"))?;
-            tasks.push(tokio::spawn(tcp_loop(
+            tcp.push((*port, listener));
+        }
+
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let spawn = |listener: Pin<Box<dyn Future<Output = ()> + Send>>| {
+            tokio::spawn(ListenerTask {
                 listener,
-                *port,
+                _slot: Arc::clone(&slot),
+            })
+        };
+        let mut tasks = vec![
+            spawn(Box::pin(dns_udp_loop(dns_udp, observations.clone()))),
+            spawn(Box::pin(dns_tcp_loop(dns_tcp, observations.clone()))),
+        ];
+        for (port, listener) in tcp {
+            tasks.push(spawn(Box::pin(tcp_loop(
+                listener,
+                port,
                 observations.clone(),
-            )));
+            ))));
         }
 
         Ok(Self {
             observations,
             tasks,
         })
+    }
+
+    /// False once any listener has stopped, so later traffic was not recorded.
+    pub fn is_complete(&self) -> bool {
+        self.tasks.iter().all(|task| !task.is_finished())
     }
 
     pub fn observations(&self) -> Vec<SinkholeObservation> {
@@ -306,6 +353,65 @@ fn dns_response(query: &[u8], qname: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// Ports that were free a moment ago: one for DNS, one for TCP.
+    async fn free_ports() -> (u16, u16) {
+        let dns = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        (
+            dns.local_addr().unwrap().port(),
+            tcp.local_addr().unwrap().port(),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_overlapping_run_waits_for_the_sinkhole_instead_of_losing_it() {
+        let (dns, tcp) = free_ports().await;
+        let first = SinkholeHandle::start_on(dns, &[tcp]).await.unwrap();
+        let mut second =
+            tokio::spawn(async move { SinkholeHandle::start_on(dns, &[tcp]).await.map(drop) });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut second)
+                .await
+                .is_err(),
+            "the second sinkhole must wait while the first one runs"
+        );
+        drop(first);
+        second.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn back_to_back_runs_always_find_the_ports_free() {
+        let (dns, tcp) = free_ports().await;
+        for run in 0..50 {
+            SinkholeHandle::start_on(dns, &[tcp])
+                .await
+                .unwrap_or_else(|error| panic!("run {run}: {error:#}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_reports_the_port_and_releases_the_others() {
+        let (dns, tcp) = free_ports().await;
+        let other_program = TcpListener::bind(("127.0.0.1", tcp)).await.unwrap();
+        let error = SinkholeHandle::start_on(dns, &[tcp]).await.map(drop);
+        assert!(format!("{:#}", error.unwrap_err()).contains(&tcp.to_string()));
+        drop(other_program);
+        SinkholeHandle::start_on(dns, &[tcp]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stopped_listener_makes_the_sinkhole_incomplete() {
+        let (dns, tcp) = free_ports().await;
+        let sinkhole = SinkholeHandle::start_on(dns, &[tcp]).await.unwrap();
+        assert!(sinkhole.is_complete());
+        sinkhole.tasks[0].abort();
+        while !sinkhole.tasks[0].is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!sinkhole.is_complete());
+    }
 
     #[test]
     fn dns_response_advertises_loopback() {

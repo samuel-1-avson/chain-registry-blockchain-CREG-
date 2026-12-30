@@ -4,7 +4,8 @@
 #   - `creg-sandboxd` (UID 200000): runs untrusted packages; no keys, no network
 #
 # Status: the startup check and package runs were tested on Ubuntu 24.04 with
-# throwaway keys. Do not move a live validator to it yet: a sandbox defect is open.
+# throwaway keys. Do not move a live validator to it yet: the shipped build has not
+# run as an admitted validator. Packages are checked one at a time.
 # See docs/testnet-heal-evidence/2026-12-30-two-container-ubuntu/README.md.
 #
 # The two containers share only a Unix socket and an inbox for package files.

@@ -258,6 +258,7 @@ impl WitnessReplayBackend for Zone3WitnessReplayBackend {
             serde_json::from_str(&trigger_spec_json).context("round-trip witness trigger spec")?;
         let expected_trigger_sha256 = parsed_trigger.canonical_sha256();
 
+        let _turn = validator::sandbox_backend::zone3_run_turn().await;
         let path = self.write_artifact(content_hash, tarball)?;
         let request = ZoneRequest::RunSandbox {
             package_canonical: package_canonical.to_string(),

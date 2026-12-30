@@ -24,15 +24,24 @@ use zone_ipc::{
 
 use crate::sandbox::{self, SandboxConfig, SandboxResult, SandboxStatus};
 
-/// `creg-sandboxd` stops a run after 180 s. This only catches a daemon that
-/// accepted the request and then stopped answering.
-const ZONE3_RUN_TIMEOUT: Duration = Duration::from_secs(240);
+/// `creg-sandboxd` stops a run after 180 s. This allows for one earlier run
+/// that is still going, for example after a node restart. Beyond that, the
+/// daemon has stopped answering.
+const ZONE3_RUN_TIMEOUT: Duration = Duration::from_secs(420);
 /// Limit for one status request. Validator activation probes while it holds
 /// the node state lock, so this must stay short.
 const ZONE3_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long health and metrics reuse the last status answer.
 const ZONE3_STATUS_TTL: Duration = Duration::from_secs(15);
 const ZONE3_STATUS_RETRY: Duration = Duration::from_secs(2);
+
+/// Wait for this process's turn to use the sandbox container, which runs one
+/// package at a time. Queueing here keeps the wait out of the request's time
+/// limit and leaves only one package file in the inbox.
+pub async fn zone3_run_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    TURN.lock().await
+}
 
 /// One execution backend for Stage 2.
 #[async_trait]
@@ -127,6 +136,7 @@ impl SandboxBackend for Zone3IpcBackend {
         let content_hash = hex::encode(Sha256::digest(tarball_bytes));
         let manifest_json =
             serde_json::to_string(manifest).context("serialize package manifest")?;
+        let _turn = zone3_run_turn().await;
         let path = self.write_artifact(&content_hash, tarball_bytes).await?;
         let request = ZoneRequest::RunSandbox {
             package_canonical: pkg_id.canonical(),
@@ -442,36 +452,41 @@ mod tests {
         }
     }
 
+    /// The answer `creg-sandboxd` gives for a clean package.
+    fn clean_run(request: ZoneRequest) -> ZoneResponse {
+        let ZoneRequest::RunSandbox {
+            content_hash,
+            manifest_json,
+            policy_bundle_id,
+            phase_plan_id,
+            ..
+        } = request
+        else {
+            panic!("unexpected request");
+        };
+        ZoneResponse::SandboxRunResult {
+            result_json: serde_json::json!({
+                "findings": [],
+                "observed_network_hosts": [],
+                "observed_fs_writes": [],
+                "observed_process_spawns": [],
+                "metrics": sandbox::SandboxMetrics::default(),
+            })
+            .to_string(),
+            content_hash,
+            manifest_sha256: hex::encode(Sha256::digest(manifest_json.as_bytes())),
+            policy_bundle_id,
+            phase_plan_id,
+        }
+    }
+
     #[tokio::test]
     async fn a_new_backend_per_package_is_not_rejected_as_a_replay() {
         let runs = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&runs);
         let endpoint = serve(move |request| {
-            let ZoneRequest::RunSandbox {
-                content_hash,
-                manifest_json,
-                policy_bundle_id,
-                phase_plan_id,
-                ..
-            } = request
-            else {
-                panic!("unexpected request");
-            };
             seen.fetch_add(1, Ordering::SeqCst);
-            ZoneResponse::SandboxRunResult {
-                result_json: serde_json::json!({
-                    "findings": [],
-                    "observed_network_hosts": [],
-                    "observed_fs_writes": [],
-                    "observed_process_spawns": [],
-                    "metrics": sandbox::SandboxMetrics::default(),
-                })
-                .to_string(),
-                content_hash,
-                manifest_sha256: hex::encode(Sha256::digest(manifest_json.as_bytes())),
-                policy_bundle_id,
-                phase_plan_id,
-            }
+            clean_run(request)
         })
         .await;
         let inbox = tempfile::tempdir().unwrap();
@@ -488,6 +503,34 @@ mod tests {
         }
         assert_eq!(runs.load(Ordering::SeqCst), 3);
         assert_eq!(std::fs::read_dir(inbox.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn packages_sent_together_are_queued_before_the_request() {
+        let inbox = tempfile::tempdir().unwrap();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let most = Arc::clone(&waiting);
+        let watched = inbox.path().to_path_buf();
+        let endpoint = serve(move |request| {
+            let files = std::fs::read_dir(&watched).unwrap().count();
+            most.fetch_max(files, Ordering::SeqCst);
+            clean_run(request)
+        })
+        .await;
+        let run = |package: u8| {
+            let backend = Zone3IpcBackend::new(client(&endpoint), inbox.path(), "policy");
+            async move {
+                let id = PackageId::new("npm", "demo", format!("1.0.{package}"));
+                backend
+                    .run(&id, &[package], &PackageManifest::default())
+                    .await
+            }
+        };
+        let (a, b, c) = tokio::join!(run(0), run(1), run(2));
+        for result in [a, b, c] {
+            result.unwrap();
+        }
+        assert_eq!(waiting.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

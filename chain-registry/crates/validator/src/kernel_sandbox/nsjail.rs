@@ -2075,29 +2075,26 @@ pub async fn run_nsjail_sandbox_strict(
 
     // P3-03: only share the caller netns when it has no non-loopback interface.
     // The sinkhole then answers DNS/TLS/HTTP on loopback and never forwards.
-    let mut sinkhole = if sinkhole_available() {
-        match SinkholeHandle::start().await {
-            Ok(handle) => Some(handle),
-            Err(error) => {
-                tracing::warn!("Network sinkhole unavailable; keeping isolated netns: {error:#}");
-                None
-            }
-        }
+    // Fail the run when it cannot start: a hidden lookup would leave no
+    // evidence, and the package would look clean.
+    let sinkhole = if sinkhole_available() {
+        Some(
+            SinkholeHandle::start()
+                .await
+                .context("network sinkhole could not start, so the package was not run")?,
+        )
     } else {
         None
     };
-    let mut etc_overlay = None;
-    if sinkhole.is_some() {
-        match prepare_etc_overlay(rootfs_base_dir, &pkg_id.ecosystem, run_dir.path()) {
-            Ok(path) => etc_overlay = Some(path),
-            Err(error) => {
-                tracing::warn!(
-                    "Cannot prepare sinkhole /etc overlay; keeping isolated netns: {error:#}"
-                );
-                sinkhole = None;
-            }
-        }
-    }
+    let etc_overlay = if sinkhole.is_some() {
+        Some(
+            prepare_etc_overlay(rootfs_base_dir, &pkg_id.ecosystem, run_dir.path()).context(
+                "the /etc files for the network sinkhole could not be prepared, so the package was not run",
+            )?,
+        )
+    } else {
+        None
+    };
 
     // P2-02: detect the artifact from its bytes, unpack it on the host, and run
     // one nsjail invocation per phase. Unknown formats keep the legacy single
@@ -2346,6 +2343,10 @@ pub async fn run_nsjail_sandbox_strict(
     }
 
     if let Some(sinkhole) = sinkhole.as_ref() {
+        anyhow::ensure!(
+            sinkhole.is_complete(),
+            "the network sinkhole stopped during the run, so its evidence is incomplete"
+        );
         let (events, leaks) = sinkhole.graph_events(&canary);
         all_events.extend(events);
         all_leaks.extend(leaks);

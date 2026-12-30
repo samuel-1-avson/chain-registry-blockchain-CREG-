@@ -6,6 +6,7 @@
 use anyhow::{bail, Context, Result};
 use common::{PackageId, PackageManifest};
 use sha2::{Digest, Sha256};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use validator::kernel_sandbox::TriggerSpecV1;
@@ -73,6 +74,17 @@ fn read_inbox_artifact(artifact_ref: &str, content_hash: &str) -> Result<Vec<u8>
     }
     let _ = std::fs::remove_file(&path);
     Ok(bytes)
+}
+
+/// Run one package at a time, because runs share the network sinkhole. The
+/// time limit starts when the package's turn comes, not while it waits.
+async fn run_in_turn<T>(
+    limit: Duration,
+    run: impl Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = TURN.lock().await;
+    tokio::time::timeout(limit, run).await
 }
 
 pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneResponse {
@@ -185,7 +197,7 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                 bypass_cache: true,
                 ..SandboxConfig::default()
             };
-            let res = tokio::time::timeout(
+            let res = run_in_turn(
                 capped.saturating_add(Duration::from_secs(2)),
                 run_with_config(&pkg_id, &tarball, &manifest, config),
             )
@@ -212,7 +224,7 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                 },
                 Ok(Err(e)) => ZoneResponse::Error {
                     code: 500,
-                    message: format!("sandbox replay failed: {e}"),
+                    message: format!("sandbox replay failed: {e:#}"),
                 },
                 Err(_) => ZoneResponse::Error {
                     code: 504,
@@ -293,7 +305,7 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                 bypass_cache: true,
                 ..SandboxConfig::default()
             };
-            let res = tokio::time::timeout(
+            let res = run_in_turn(
                 Duration::from_secs(120 + 60),
                 run_with_config(&pkg_id, &tarball, &manifest, config),
             )
@@ -314,7 +326,7 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                 },
                 Ok(Err(e)) => ZoneResponse::Error {
                     code: 500,
-                    message: format!("sandbox execution failed: {e}"),
+                    message: format!("sandbox execution failed: {e:#}"),
                 },
                 Err(_) => ZoneResponse::Error {
                     code: 504,
@@ -424,6 +436,22 @@ mod tests {
             }
             other => panic!("expected 400, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn packages_run_one_at_a_time_and_waiting_is_not_timed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        let run = || {
+            run_in_turn(Duration::from_millis(900), async {
+                assert_eq!(RUNNING.fetch_add(1, Ordering::SeqCst), 0, "runs overlap");
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                RUNNING.fetch_sub(1, Ordering::SeqCst);
+            })
+        };
+        // The fourth run starts after 1.2 s, later than its own limit.
+        let (a, b, c, d) = tokio::join!(run(), run(), run(), run());
+        assert!([a, b, c, d].iter().all(Result::is_ok));
     }
 
     #[test]

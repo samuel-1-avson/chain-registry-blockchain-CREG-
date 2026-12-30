@@ -1,8 +1,9 @@
 # Two-container validator on Ubuntu 24.04 (2026-12-30)
 
 **The startup check and package runs work on a stock Ubuntu host. Do not move a
-live validator to this file yet:** one sandbox defect is open, and the shipped
-build has not run as an admitted validator.
+live validator to this file yet:** the shipped build has not run as an admitted
+validator, and the fix for problem 3 was tested in Docker on Windows, not on
+Ubuntu.
 
 Tested: `docker-compose.validator-two-container.yml` as committed with this note,
 and source `7418f1f`. Host: Ubuntu 24.04.5, kernel 7.0.0-1022-gcp, Docker 29.1.3,
@@ -47,17 +48,46 @@ Phase C needs at least four validators (`raw/3`).
 2. **`docker-compose.validator.yml` has the same two gaps, not fixed.** With the
    same image it stopped at the scanner check. The `CREG_PEERS` gap is from
    reading the file.
-3. **Open sandbox defect.** A package's result can depend on what else the sandbox
-   is running. It must be fixed before live use. Details are left out of this
-   public note until then.
+3. **Overlapping runs lost network evidence, fixed in the commit that adds
+   `raw/5`.** The sandbox catches network use with listeners on fixed loopback
+   ports, so only one run at a time could have them. A second run logged a warning
+   and carried on without evidence. On this host a package that only makes a hidden
+   DNS lookup was rejected alone (score 100) and approved (score 42) while another
+   package was running, 2 of 2 times. See the next section.
 4. **Approved packages were often left out of blocks.** The block producer
    deferred them with `analysis committee snapshot hash does not match authority
    validator set`. This happens after the sandbox step. The cause was not
    established; the faked L1 is one possible reason.
 
+## The fix for problem 3
+
+- `creg-sandboxd` runs one package at a time. A package's 180 s limit starts when
+  its turn comes.
+- The node queues packages before it sends them, and waits up to 420 s for an
+  answer (240 s before).
+- A run fails if the listeners cannot start, or stop part-way. The node then casts
+  no vote and the package stays pending.
+
+Test (`raw/5`, `scripts/overlap*`): each package looks up its own host name.
+
+| Case | Before (`625b1ed`) | After |
+|---|---|---|
+| 4 npm packages at once | evidence for 1 of 4 | 4 of 4 |
+| npm and Python packages at once | not run | 2 of 2 |
+| 20 npm packages at once | not run | 20 of 20, each with only its own host name |
+| DNS port taken by another program | not run | both packages refused, then normal once it was free |
+| DNS port taken when the service starts | not run | self-test fails, `isolated=false` |
+
+This ran in Docker on Windows (WSL2), against the sandbox service only, with a
+reduced image (npm and Python rootfs, no link-time optimisation). The node's queue
+and the "stop part-way" case are covered by unit tests only.
+
+Cost: packages now wait for each other. Small ones took about 2 s each here, so 20
+took 38 s. A package that uses its full 180 s holds up the rest for that long.
+
 ## Limits
 
 - The scanner bundle was synthetic (`scripts/mkscanner.py`), in the right format.
 - No peers, no real L1 and no multi-validator consensus.
-- Log lines about P2P, the scanner and problem 3 were removed from `raw/`. IP
+- Log lines about P2P, the scanner and problem 3 were removed from `raw/1` to `raw/4`. IP
   addresses, the host name and the published Anvil test key are replaced.
