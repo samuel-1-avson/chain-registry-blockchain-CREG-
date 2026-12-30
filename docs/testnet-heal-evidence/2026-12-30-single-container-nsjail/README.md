@@ -99,6 +99,8 @@ The `creg-zone3-sandbox` profile must be loaded and selected as well.
   which could only remove permissions.
 - `docker-default` was written from Docker's published template.
 - The v2 control on the Ubuntu kernels ran as UID 10002, not 200000.
+- The onboarding branch of `start-external-validator.ps1` also passes no security
+  options. It was read, not run.
 - `docker-compose.light.yml`, `docker-compose.observer-ha.yml`,
   `testnet/docker-compose.validator.yml` and others in `testnet/` also run the
   node with no `security_opt`. `docker-compose.testnet.yml` and
