@@ -3,6 +3,7 @@ use crate::llm::LlmReview;
 use crate::reputation::{FinalDecision, ReputationAssessment};
 use common::{sha256_hex, DeterministicRiskSummary, Finding, FindingSeverity, PackageId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RiskBand {
@@ -99,6 +100,8 @@ pub struct RiskAggregator {
     block_threshold: u8,
     review_threshold: u8,
     llm_review_threshold: u8,
+    /// Whether sandbox evidence counts toward the vote.
+    sandbox_enforced: bool,
 }
 
 impl Default for RiskAggregator {
@@ -107,6 +110,7 @@ impl Default for RiskAggregator {
             block_threshold: env_u8("CREG_RISK_BLOCK_THRESHOLD", 85),
             review_threshold: env_u8("CREG_RISK_REVIEW_THRESHOLD", 55),
             llm_review_threshold: env_u8("CREG_RISK_LLM_THRESHOLD", 40),
+            sandbox_enforced: crate::sandbox::sandbox_findings_enforced(),
         }
     }
 }
@@ -124,10 +128,7 @@ impl RiskAggregator {
         bundle_set: &AnalysisBundleSet,
         reputation: &ReputationAssessment,
     ) -> RiskSummary {
-        let deterministic: Vec<&Finding> = findings
-            .iter()
-            .filter(|finding| is_deterministic_finding(finding.id.as_str()))
-            .collect();
+        let deterministic = deterministic_evidence(findings, self.sandbox_enforced);
         let advisory_findings = findings.len().saturating_sub(deterministic.len());
         let allow_testnet_dev_sandbox_bypass = allow_testnet_dev_sandbox_bypass();
 
@@ -271,7 +272,7 @@ fn is_non_blocking_testnet_dev_bypass(
     allow_testnet_dev_sandbox_bypass && finding.id == "SB012"
 }
 
-fn is_deterministic_finding(id: &str) -> bool {
+fn is_deterministic_finding(id: &str, sandbox_enforced: bool) -> bool {
     if id.starts_with("OSV") {
         return id == "OSV002" && ml_validator::osv_block_critical_enabled();
     }
@@ -280,7 +281,32 @@ fn is_deterministic_finding(id: &str) -> bool {
         "SA011" | "SA012" | "SB010" | "SB012" | "SB013" | "DF005" | "DF006" | "DF007"
     ) && !id.starts_with("LLM")
         && !id.starts_with("AI-")
-        && !crate::sandbox::is_shadow_sandbox_finding(id)
+        && (sandbox_enforced || !crate::sandbox::is_sandbox_evidence(id))
+}
+
+/// The findings that count toward the vote.
+///
+/// Sandbox evidence is reduced to one finding per id, keeping the most severe:
+/// how often a run records a violation depends on timing, and the score and
+/// the evidence digest must not.
+fn deterministic_evidence(findings: &[Finding], sandbox_enforced: bool) -> Vec<&Finding> {
+    let mut evidence: Vec<&Finding> = Vec::new();
+    let mut sandbox_evidence: BTreeMap<&str, &Finding> = BTreeMap::new();
+    for finding in findings {
+        if !is_deterministic_finding(&finding.id, sandbox_enforced) {
+            continue;
+        }
+        if !crate::sandbox::is_sandbox_evidence(&finding.id) {
+            evidence.push(finding);
+            continue;
+        }
+        let kept = sandbox_evidence.entry(&finding.id).or_insert(finding);
+        if severity_rank(finding.severity) > severity_rank(kept.severity) {
+            *kept = finding;
+        }
+    }
+    evidence.extend(sandbox_evidence.into_values());
+    evidence
 }
 
 fn build_reasons(findings: &[&Finding], reputation_delta: i32) -> Vec<String> {
@@ -641,5 +667,116 @@ mod tests {
         assert!(!crate::sandbox::is_shadow_sandbox_finding("SA001"));
         assert!(!crate::sandbox::is_shadow_sandbox_finding("SB006"));
         assert!(crate::sandbox::is_shadow_sandbox_finding("KB-FS-PERSIST"));
+    }
+
+    fn summarize(aggregator: &RiskAggregator, findings: &[Finding], score: f64) -> RiskSummary {
+        aggregator.summarize(
+            &PackageId::new("npm", "pkg", "1.0.0"),
+            findings,
+            score,
+            0.0,
+            0.0,
+            None,
+            &AnalysisBundleSet::default(),
+            &reputation(0),
+        )
+    }
+
+    /// HI-12: `DF004` reports a host the sandbox saw at run time, so it is as
+    /// run-dependent as `KB-NET-UNDECLARED` and must stay advisory with it.
+    #[test]
+    fn hosts_seen_only_in_an_advisory_sandbox_do_not_change_the_vote() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let package = PackageId::new("npm", "pkg", "1.0.0");
+        let manifest = common::PackageManifest::default();
+        let vote = |observed: Vec<String>| {
+            let sandbox = crate::sandbox::SandboxResult {
+                findings: vec![],
+                observed_network_hosts: observed,
+                observed_fs_writes: vec![],
+                observed_process_spawns: vec![],
+                kernel_graph: None,
+                metrics: crate::sandbox::SandboxMetrics {
+                    engine_used: "nsjail".into(),
+                    wall_time_ms: 0,
+                    exit_code: 0,
+                    observations_count: 0,
+                    findings_count: 0,
+                },
+            };
+            let mut report = crate::report::ValidationReport::new(package.clone());
+            report.apply_diff(crate::diff::analyze(&manifest, &sandbox, None, None));
+            let summary = summarize(
+                &RiskAggregator::default(),
+                &report.findings,
+                report.deterministic_score,
+            );
+            (report.findings.len(), summary)
+        };
+
+        let (_, quiet) = vote(vec![]);
+        let (reported, contacted) = vote(vec!["203.0.113.9".into()]);
+
+        assert_eq!(reported, 1, "the observation is still reported");
+        assert_eq!(contacted.advisory_findings, 1);
+        assert_eq!(quiet.evidence_digest, contacted.evidence_digest);
+        assert_eq!(quiet.band, contacted.band);
+        assert_eq!(quiet.disposition, contacted.disposition);
+    }
+
+    /// HI-12: under a bundle that enforces sandbox evidence, how often or in
+    /// which order a run recorded a violation must not split the vote.
+    #[test]
+    fn repeated_sandbox_violations_count_once_when_enforced() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let aggregator = RiskAggregator {
+            sandbox_enforced: true,
+            ..RiskAggregator::default()
+        };
+        let one_run = [
+            finding("KB-NET-UNDECLARED", FindingSeverity::High),
+            finding("KB-CANARY-READ", FindingSeverity::High),
+        ];
+        let other_run = [
+            finding("KB-CANARY-READ", FindingSeverity::High),
+            finding("KB-NET-UNDECLARED", FindingSeverity::Medium),
+            finding("KB-NET-UNDECLARED", FindingSeverity::High),
+            finding("KB-NET-UNDECLARED", FindingSeverity::High),
+            finding("KB-CANARY-READ", FindingSeverity::High),
+        ];
+
+        let first = summarize(&aggregator, &one_run, 75.0);
+        let second = summarize(&aggregator, &other_run, 75.0);
+
+        assert_eq!(first.evidence_digest, second.evidence_digest);
+        assert_eq!(first.score, second.score);
+        assert_eq!(first.band, second.band);
+        assert_eq!(first.disposition, second.disposition);
+
+        // A malicious violation still blocks, and different violations are
+        // still different evidence.
+        let malicious = summarize(
+            &aggregator,
+            &[finding("KB-CANARY-EXFIL", FindingSeverity::Critical)],
+            100.0,
+        );
+        assert_eq!(malicious.disposition, RiskDisposition::Block);
+        assert_ne!(malicious.evidence_digest, first.evidence_digest);
+
+        // Repeated static evidence is deterministic and keeps its weight.
+        let once = summarize(
+            &aggregator,
+            &[finding("SA005", FindingSeverity::Medium)],
+            50.0,
+        );
+        let twice = summarize(
+            &aggregator,
+            &[
+                finding("SA005", FindingSeverity::Medium),
+                finding("SA005", FindingSeverity::Medium),
+            ],
+            50.0,
+        );
+        assert_ne!(once.evidence_digest, twice.evidence_digest);
     }
 }
