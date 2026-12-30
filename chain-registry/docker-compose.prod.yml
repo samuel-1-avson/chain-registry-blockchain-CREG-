@@ -54,7 +54,8 @@ services:
       - "50051:50051" # gRPC
     volumes:
       - node-data:/data
-      - ./config:/app/config:ro
+      # config/sandbox comes from the image. A mount on it or on a parent
+      # directory hides the digest-pinned rootfs, and the sandbox self-test fails.
     environment:
       CREG_CHAIN_ID: "creg-mainnet-beta"
       CREG_TESTNET: "false"
