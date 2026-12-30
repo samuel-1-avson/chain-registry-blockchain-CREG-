@@ -485,10 +485,12 @@ static RESULT_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Sandbo
 static CANONICAL_STORE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, SandboxResult>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+/// Runs per `(engine, ecosystem, outcome)`.
+type SandboxRunCounts = HashMap<(String, String, String), u64>;
+
 /// P0-06: run counters exposed as `creg_sandbox_runs_total`.
-static SANDBOX_RUN_COUNTS: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<(String, String, String), u64>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static SANDBOX_RUN_COUNTS: std::sync::LazyLock<std::sync::Mutex<SandboxRunCounts>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 fn record_sandbox_run(engine: &str, ecosystem: &str, outcome: &str) {
     if let Ok(mut counts) = SANDBOX_RUN_COUNTS.lock() {
