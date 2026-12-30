@@ -49,6 +49,7 @@ mod rate_limit;
 mod redact;
 mod revocation_gossip;
 mod rpc_failover;
+mod signing_gate;
 mod state;
 mod sync;
 mod threshold_shares;
@@ -903,6 +904,19 @@ async fn main() -> Result<()> {
         if config.admission_auto_activate {
             match membership {
                 Ok(()) => {
+                    // V05: a certified candidate only enables signing after the
+                    // fail-closed pre-vote security gate passes as a validator
+                    // (sandbox policy/self-test and Docker-socket policy).
+                    let gate_errors = signing_gate::pre_vote_gate_errors(&config).await;
+                    if !gate_errors.is_empty() {
+                        for error in &gate_errors {
+                            tracing::error!("  ✗ {}", error);
+                        }
+                        anyhow::bail!(
+                            "Cannot activate validator signing role: pre-vote security gate failed \
+                             (see the errors above)."
+                        );
+                    }
                     let activation_height = validator_set_history::load_checked(&config.data_dir)?
                         .into_iter()
                         .filter_map(|entry| entry.certificate)

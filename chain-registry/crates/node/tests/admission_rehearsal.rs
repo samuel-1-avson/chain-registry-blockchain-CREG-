@@ -492,6 +492,10 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
         .with_env_filter("info,node::consensus_admission=info,consensus::pbft=info")
         .try_init();
 
+    // Testnet lab rehearsal: explicit SBX-01 opt-out so candidate activation is
+    // not blocked on hosts whose mount namespace exposes the Docker socket.
+    std::env::set_var("CREG_ALLOW_DOCKER_SOCKET", "true");
+
     // 1. Start real Anvil & deploy compiled CregToken + Staking contracts
     let anvil = spawn_anvil().await;
     let gov_key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";

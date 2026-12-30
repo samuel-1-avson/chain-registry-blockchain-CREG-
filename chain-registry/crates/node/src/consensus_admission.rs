@@ -931,6 +931,47 @@ fn admission_finality_lag(is_testnet: bool) -> u64 {
         .unwrap_or(default_lag)
 }
 
+/// V07: fail-closed L1 finality gate for a phase-2 (approved on L1) applicant.
+///
+/// Promotion to the auto-admission phase-2 set requires a recorded L1
+/// confirmation receipt with a block number, a current L1 head, and a head at
+/// least `finality_lag` blocks past that receipt. Missing receipts or heads,
+/// and a head behind the receipt (shallow reorg), keep the applicant out of
+/// the set instead of admitting it immediately from contract state alone.
+fn l1_finality_gate(
+    confirmed_block: Option<u64>,
+    latest_l1_block: Option<u64>,
+    finality_lag: u64,
+) -> Result<(), String> {
+    let Some(confirmed_block) = confirmed_block else {
+        return Err(
+            "L1 approval is active but no confirmation receipt block is recorded on this node; \
+             waiting for the L1 confirmation before auto-admission"
+                .to_string(),
+        );
+    };
+    let Some(latest) = latest_l1_block else {
+        return Err(format!(
+            "Sepolia approval confirmed at L1 block #{confirmed_block}; waiting for an L1 head \
+             to verify finality lag ({finality_lag} blocks)"
+        ));
+    };
+    if latest < confirmed_block {
+        return Err(format!(
+            "L1 head #{latest} is behind the recorded confirmation block #{confirmed_block}; \
+             waiting for reorg recovery before auto-admission"
+        ));
+    }
+    if latest < confirmed_block.saturating_add(finality_lag) {
+        return Err(format!(
+            "Sepolia approval confirmed at L1 block #{confirmed_block}; waiting for finality lag \
+             ({}/{finality_lag} blocks)",
+            latest.saturating_sub(confirmed_block)
+        ));
+    }
+    Ok(())
+}
+
 fn designated_submitter_override() -> Option<Address> {
     std::env::var("CREG_VALIDATOR_ADMISSION_SUBMITTER")
         .ok()
@@ -1404,6 +1445,18 @@ pub async fn try_activate_candidate_validator(state: &SharedState) -> anyhow::Re
         return Ok(false);
     }
 
+    // V05: certified membership is necessary but not sufficient. Re-run the
+    // fail-closed pre-vote security gate as a validator immediately before
+    // enabling signing; startup checks ran while this node was still an
+    // observer and therefore skipped the validator-only policies.
+    let gate_errors = crate::signing_gate::pre_vote_gate_errors(&s.config).await;
+    if !gate_errors.is_empty() {
+        anyhow::bail!(
+            "candidate validator activation refused by pre-vote security gate: {}",
+            gate_errors.join("; ")
+        );
+    }
+
     let activation_height = crate::validator_set_history::load_checked(&s.config.data_dir)?
         .into_iter()
         .filter_map(|entry| entry.certificate)
@@ -1816,23 +1869,19 @@ async fn auto_tick(
         }
 
         if v.state == 2u8 {
-            // Check L1 finality lag if we observed the confirmation block
+            // V07: only promote after observing the L1 confirmation receipt
+            // and a head at least `finality_lag` blocks past it. Missing
+            // receipts/heads and shallow reorgs fail closed.
             let tx_rec = store
                 .latest_confirmed_tx_record(&applicant_key, v.appliedAt)
                 .await;
-            let waiting_finality = match (tx_rec.and_then(|r| r.confirmed_block), latest_l1_block) {
-                (Some(conf_block), Some(latest))
-                    if latest < conf_block.saturating_add(finality_lag) =>
-                {
-                    l1_issue = Some(format!(
-                        "Sepolia approval confirmed at L1 block #{conf_block}; waiting for finality lag ({}/{finality_lag} blocks)",
-                        latest.saturating_sub(conf_block)
-                    ));
-                    true
-                }
-                _ => false,
-            };
-            if !waiting_finality {
+            if let Err(issue) = l1_finality_gate(
+                tx_rec.as_ref().and_then(|r| r.confirmed_block),
+                latest_l1_block,
+                finality_lag,
+            ) {
+                l1_issue = Some(issue);
+            } else {
                 phase2_candidates.push(CandidateInfo {
                     applicant,
                     applicant_key: applicant_key.clone(),
@@ -4432,10 +4481,86 @@ mod tests {
         crate::validator_set_history::record_authenticated(dir.path(), snapshot, &bootstrap, None)
             .unwrap();
 
+        // V05: even a certified candidate must pass the fail-closed pre-vote
+        // gate. With a failing public-validator sandbox posture, activation is
+        // refused and the node stays a non-signing observer.
+        let mut denied_facts = crate::signing_gate::PreVoteGateFacts::isolated_test_default();
+        denied_facts.public_validator = true;
+        denied_facts.sandbox = Some(validator::sandbox::SandboxStatus {
+            engine: "nsjail".into(),
+            isolated: false,
+            self_test_error: Some("nsjail self-test failed: rootfs missing".into()),
+            ..crate::signing_gate::ready_sandbox_status()
+        });
+        let refused = crate::signing_gate::with_test_pre_vote_facts(denied_facts, async {
+            try_activate_candidate_validator(&state).await
+        })
+        .await;
+        assert!(
+            refused.is_err(),
+            "pre-vote gate failure must refuse activation"
+        );
+        {
+            let s = state.read().await;
+            assert!(!s.config.is_validator);
+            assert!(s.chain.pbft_safety_journal().is_err());
+            assert_eq!(s.validator_set.validators.len(), 4);
+        }
+
+        // With the gate clean, the certified candidate activates exactly once.
         assert!(try_activate_candidate_validator(&state).await.unwrap());
         let s = state.read().await;
         assert!(s.config.is_validator);
         assert!(s.chain.pbft_safety_journal().is_ok());
         assert_eq!(s.validator_set.validators.len(), 5);
+    }
+
+    #[test]
+    fn l1_finality_gate_enforces_confirmation_lag_and_fails_closed() {
+        // Positive lag: head one block past the confirmation is not final.
+        let lagging = l1_finality_gate(Some(100), Some(101), 6).unwrap_err();
+        assert!(
+            lagging.contains("waiting for finality lag (1/6 blocks)"),
+            "{lagging}"
+        );
+
+        // Head equal to the confirmation block has zero finality depth.
+        let at_confirmation = l1_finality_gate(Some(100), Some(100), 6).unwrap_err();
+        assert!(
+            at_confirmation.contains("(0/6 blocks)"),
+            "{at_confirmation}"
+        );
+
+        // Unknown L1 head fails closed.
+        let unknown_head = l1_finality_gate(Some(100), None, 6).unwrap_err();
+        assert!(
+            unknown_head.contains("waiting for an L1 head"),
+            "{unknown_head}"
+        );
+
+        // Missing confirmation receipt fails closed even with a fresh head.
+        let missing_receipt = l1_finality_gate(None, Some(200), 6).unwrap_err();
+        assert!(
+            missing_receipt.contains("no confirmation receipt"),
+            "{missing_receipt}"
+        );
+
+        // Shallow reorg: head behind the recorded confirmation stays out, even
+        // when the configured lag is zero.
+        let reorg = l1_finality_gate(Some(100), Some(99), 6).unwrap_err();
+        assert!(
+            reorg.contains("behind the recorded confirmation block"),
+            "{reorg}"
+        );
+        let reorg_zero_lag = l1_finality_gate(Some(100), Some(99), 0).unwrap_err();
+        assert!(
+            reorg_zero_lag.contains("behind the recorded confirmation block"),
+            "{reorg_zero_lag}"
+        );
+
+        // Confirmed controls: exactly at lag and beyond are admitted.
+        assert!(l1_finality_gate(Some(100), Some(106), 6).is_ok());
+        assert!(l1_finality_gate(Some(100), Some(200), 6).is_ok());
+        assert!(l1_finality_gate(Some(100), Some(100), 0).is_ok());
     }
 }

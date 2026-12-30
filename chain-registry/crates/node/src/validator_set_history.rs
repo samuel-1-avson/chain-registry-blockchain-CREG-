@@ -662,6 +662,25 @@ pub fn pending_next_height_transition(
     })
 }
 
+/// V06: resolve the certified admission certificate for `height` under the
+/// configured weak-subjectivity policy. At/after a configured checkpoint only
+/// the checkpoint-descended chain is trusted (a synced node may legitimately
+/// have pruned the pre-checkpoint prefix); earlier history stays anchored to
+/// the immutable deployment bootstrap.
+fn authenticated_signing_certificate_at(
+    data_dir: &Path,
+    height: u64,
+    trusted_bootstrap: &ValidatorSet,
+    checkpoint: Option<&AuthenticatedValidatorSetSnapshot>,
+) -> anyhow::Result<Option<AuthenticatedValidatorSetSnapshot>> {
+    match checkpoint {
+        Some(checkpoint) if height >= checkpoint.effective_from_height => {
+            authenticated_at_from_checkpoint_checked(data_dir, height, checkpoint)
+        }
+        _ => authenticated_at_checked(data_dir, height, trusted_bootstrap),
+    }
+}
+
 /// A new signing node must already have verified the chain block anchoring its
 /// admission and the preceding validators' quorum certificate. L1 status and
 /// unsigned history alone cannot enable a local signing key.
@@ -683,7 +702,13 @@ pub(crate) fn require_phase_c_signing_membership(
     if matches(trusted_bootstrap) {
         return Ok(());
     }
-    let Some(certificate) = authenticated_at_checked(data_dir, next_height, trusted_bootstrap)?
+    let checkpoint = checkpoint_from_env().map_err(anyhow::Error::msg)?;
+    let Some(certificate) = authenticated_signing_certificate_at(
+        data_dir,
+        next_height,
+        trusted_bootstrap,
+        checkpoint.as_ref(),
+    )?
     else {
         anyhow::bail!("local Phase C signing identity has no certified validator admission");
     };
@@ -1156,6 +1181,80 @@ mod tests {
         )
         .is_err());
         require(22, &candidate.pubkey, &certificate.previous_block_hash).unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_descendant_admission_accepts_pruned_pre_checkpoint_prefix() {
+        // V06: a node that synced from a later configured weak-subjectivity
+        // checkpoint keeps only the checkpoint certificate and its descendants
+        // (the pre-checkpoint prefix was pruned). Bootstrap-anchored continuity
+        // can no longer be replayed, but the checkpoint-anchored chain is
+        // authoritative and must enable the admitted candidate.
+        let data = tempfile::tempdir().unwrap();
+        let keys: Vec<_> = (0..9).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let bootstrap = keyed_set(&keys[..4]);
+        let intermediate = keyed_set(&keys[4..8]);
+        let admitted = keyed_set(&keys[4..9]);
+        let candidate = &admitted.validators[4];
+
+        // T1: bootstrap -> intermediate at height 3 (pruned from local history).
+        let _first = signed_transition(3, &bootstrap, &intermediate, &keys[..4]);
+        // T2: intermediate -> admitted (candidate joins) at height 7.
+        let checkpoint = signed_transition(7, &intermediate, &admitted, &keys[4..8]);
+
+        write_history(
+            data.path(),
+            &[ValidatorSetSnapshot {
+                effective_from_height: checkpoint.effective_from_height,
+                validators: checkpoint.validators.clone(),
+                certificate: Some(checkpoint.clone()),
+            }],
+        );
+
+        let require = || {
+            require_phase_c_signing_membership(
+                data.path(),
+                8,
+                &bootstrap,
+                &candidate.id,
+                &candidate.pubkey,
+                |parent_height| {
+                    assert_eq!(parent_height, 6);
+                    Ok(Some(checkpoint.previous_block_hash.clone()))
+                },
+            )
+        };
+
+        // Without the configured checkpoint the pruned prefix is rejected
+        // because bootstrap continuity cannot be replayed.
+        let without_checkpoint = with_checkpoint_env_override(None, async { require() }).await;
+        assert!(without_checkpoint.is_err());
+
+        // With the checkpoint configured the same admission is accepted.
+        let configured = with_checkpoint_env_override(
+            Some(serde_json::to_string(&checkpoint).unwrap()),
+            async { require() },
+        )
+        .await;
+        assert!(configured.is_ok(), "got {configured:?}");
+
+        // Anchoring remains mandatory: a certificate whose parent block does
+        // not match the local canonical chain is still rejected.
+        let wrong_block = with_checkpoint_env_override(
+            Some(serde_json::to_string(&checkpoint).unwrap()),
+            async {
+                require_phase_c_signing_membership(
+                    data.path(),
+                    8,
+                    &bootstrap,
+                    &candidate.id,
+                    &candidate.pubkey,
+                    |_| Ok(Some("f".repeat(64))),
+                )
+            },
+        )
+        .await;
+        assert!(wrong_block.is_err());
     }
 
     #[test]
