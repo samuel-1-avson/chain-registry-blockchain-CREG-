@@ -3,8 +3,9 @@
 #   - `validator`     (`creg-node`, UID 10002): consensus, P2P, API, signing keys
 #   - `creg-sandboxd` (UID 200000): runs untrusted packages; no keys, no network
 #
-# Status: checked statically only. It has not run on a Linux host yet, so do not
-# move a live validator to it.
+# Status: the startup check and package runs were tested on Ubuntu 24.04 with
+# throwaway keys. Do not move a live validator to it yet: a sandbox defect is open.
+# See docs/testnet-heal-evidence/2026-12-30-two-container-ubuntu/README.md.
 #
 # The two containers share only a Unix socket and an inbox for package files.
 # The node refuses to start until the sandbox container reports a passing
@@ -15,6 +16,10 @@
 #
 # Required env vars: the ones listed in docker-compose.validator.yml, plus
 #   CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX   # openssl rand -hex 32
+#   CREG_PEERS                     # HTTP address of at least one synced node
+#   CREG_SCANNER_DIR               # known_malicious_hashes.json, osv_snapshot.json
+#   CREG_SCANNER_PROFILE_DIGEST    # digest the network published for that bundle
+#   CREG_OSV_SNAPSHOT_EPOCH        # epoch of that bundle
 #
 # The service, container and data volume names match docker-compose.validator.yml
 # on purpose. Started from the same directory, this file replaces that validator
@@ -65,6 +70,9 @@ services:
       CREG_LISTEN: "0.0.0.0:8080"
       CREG_P2P_LISTEN: "/ip4/0.0.0.0/tcp/9000"
       CREG_P2P_SEEDS: "${CREG_P2P_SEEDS:-${CREG_VALIDATOR_P2P_SEEDS:-}}"
+      # HTTP sync peers. A validator without one refuses to start, because it
+      # could not fetch blocks it missed.
+      CREG_PEERS: "${CREG_PEERS:?set it to at least one HTTP sync peer of your network}"
       CREG_VALIDATOR_P2P_SEEDS: "${CREG_VALIDATOR_P2P_SEEDS:-}"
       CREG_CHAIN_SPEC_URL: "${CREG_CHAIN_SPEC_URL:-https://spec.testnet.cregnet.dev/chain-spec.json}"
       CREG_VALIDATOR_SET: "${VALIDATOR_SET_JSON:-}"
@@ -89,6 +97,15 @@ services:
       CREG_NAMESPACE_AUTHORITY_ARCHIVE_MIN_RETENTION_SECS: "${CREG_NAMESPACE_AUTHORITY_ARCHIVE_MIN_RETENTION_SECS:-31536000}"
       CREG_ZK_KEYS_DIR: "${CREG_ZK_KEYS_DIR:-/app/circuits}"
       CREG_YARA_RULES_DIR: "${CREG_YARA_RULES_DIR:-/app/rules}"
+      # The shipped node build refuses to start without the network's scanner
+      # bundle. Every validator needs the same one, or their verdicts differ.
+      CREG_SCANNER_PROFILE_DIGEST: "${CREG_SCANNER_PROFILE_DIGEST:?set it to the scanner profile digest your network published}"
+      CREG_THREAT_DB_PATH: /scanner/known_malicious_hashes.json
+      CREG_OSV_CONSENSUS: "true"
+      CREG_OSV_BLOCK_CRITICAL: "true"
+      CREG_OSV_LIVE_FALLBACK: "false"
+      CREG_OSV_SNAPSHOT_PATH: /scanner/osv_snapshot.json
+      CREG_OSV_SNAPSHOT_EPOCH: "${CREG_OSV_SNAPSHOT_EPOCH:?set it to the OSV snapshot epoch your network published}"
       CREG_ML_ENABLED: "${CREG_ML_ENABLED:-true}"
       CREG_ML_MODEL_PATH: /app/models
       CREG_TLS_CERT: "${CREG_TLS_CERT:-/app/certs/server.crt}"
@@ -101,6 +118,7 @@ services:
       - ./circuits:/app/circuits:ro
       - ./models:/app/models:ro
       - ./rules:/app/rules:ro
+      - ${CREG_SCANNER_DIR:?set it to the directory holding the scanner bundle}:/scanner:ro
       - ./testnet/certs:/app/certs:ro
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=512m

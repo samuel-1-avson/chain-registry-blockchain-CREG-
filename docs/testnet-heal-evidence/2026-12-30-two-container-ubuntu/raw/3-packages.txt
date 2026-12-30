@@ -1,0 +1,111 @@
+=== 1. packages 2-6 in a row
+[pkg 2]   ✓ Package submitted to pending pool.
+[pkg 3]   ✓ Package submitted to pending pool.
+[pkg 4]   ✓ Package submitted to pending pool.
+[pkg 5]   ✓ Package submitted to pending pool.
+[pkg 6]   ✓ Package submitted to pending pool.
+21:35:19.700425Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-2@1.0.0 (set size: 1, this node selected)
+21:35:19.703414Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-3@1.0.0 (set size: 1, this node selected)
+21:35:20.294333Z  WARN validator: [npm:creg-vmtest-3@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 44) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:35:20.298033Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-3@1.0.0 → VERIFIED
+21:35:20.315149Z  WARN validator: [npm:creg-vmtest-2@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 44) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:35:20.319053Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-2@1.0.0 → VERIFIED
+21:35:20.742015Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-4@1.0.0 (set size: 1, this node selected)
+21:35:20.753676Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-5@1.0.0 (set size: 1, this node selected)
+21:35:21.376830Z  WARN validator: [npm:creg-vmtest-5@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 44) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:35:21.383149Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-5@1.0.0 → VERIFIED
+21:35:21.406324Z  WARN validator: [npm:creg-vmtest-4@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 44) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:35:21.410328Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-4@1.0.0 → VERIFIED
+21:35:21.670075Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-6@1.0.0 (set size: 1, this node selected)
+21:35:22.188553Z  WARN validator: [npm:creg-vmtest-6@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 44) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:35:22.192634Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-6@1.0.0 → VERIFIED
+-- sandbox
+21:35:19.709308Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-vmtest-2@1.0.0
+21:35:19.711319Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-vmtest-3@1.0.0
+21:35:20.754309Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-vmtest-4@1.0.0
+21:35:20.762890Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-vmtest-5@1.0.0
+21:35:21.678277Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-vmtest-6@1.0.0
+=== 2. restart the node only, then packages 7-9
+[pkg 7]   ✓ Package submitted to pending pool.
+[pkg 8]   ✓ Package submitted to pending pool.
+[pkg 9]   ✓ Package submitted to pending pool.
+21:35:46.339208Z  INFO creg_node:   MAL-001: public validator sandbox engine=nsjail isolated=true (self-test passed)
+21:35:59.649733Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-8@1.0.0 (set size: 1, this node selected)
+21:35:59.653360Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-7@1.0.0 (set size: 1, this node selected)
+21:36:00.314372Z  WARN validator: [npm:creg-vmtest-7@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 44) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:36:00.318980Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-7@1.0.0 → VERIFIED
+21:36:00.358450Z  WARN validator: [npm:creg-vmtest-8@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 44) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:36:00.362459Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-8@1.0.0 → VERIFIED
+21:36:00.601750Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-9@1.0.0 (set size: 1, this node selected)
+21:36:00.705075Z  INFO consensus::pbft: [PBFT] FINALISED block 6ea3efd0767d (1 approvals / 1 commits)
+21:36:01.130385Z  WARN validator: [npm:creg-vmtest-9@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 44) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:36:01.134310Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-9@1.0.0 → VERIFIED
+21:36:02.694009Z  INFO consensus::pbft: [PBFT] FINALISED block 4ea1ab0f95bd (1 approvals / 1 commits)
+-- sandbox
+21:35:59.661335Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-vmtest-8@1.0.0
+21:35:59.664588Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-vmtest-7@1.0.0
+21:36:00.610264Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-vmtest-9@1.0.0
+=== 3. inbox and scratch left behind
+total 8
+drwxrws--- 2 creg-consensus creg-sandbox-host 4096 Dec 30 21:36 .
+drwxr-xr-x 3 root           root              4096 Dec 30 18:11 ..
+=== 4. chain
+{"tip_height":3,"tip_hash":"4ea1ab0f95bd416847b8444cafab2a2243579181f52ac2c47a02685bc563f413","package_count":4,"block_count":4,"chain_id":"creg-two-container-t
+
+=== 5. report for package 2
+{"error":"Package not found: npm:creg-vmtest-2@1.0.0"}
+
+DONE
+
+=== 6. packages 10-12, no restart, wait 60 s for blocks
+[pkg 10]   ✓ Package submitted to pending pool.
+[pkg 11]   ✓ Package submitted to pending pool.
+[pkg 12]   ✓ Package submitted to pending pool.
+21:37:48.691277Z  INFO consensus::pbft: [PBFT] FINALISED block 2fa162146fa7 (1 approvals / 1 commits)
+21:37:48.692992Z  INFO creg_node::block_producer: [PBFT] Proposer created block 2fa162146fa7 at height 6 (0 tx) — starting round
+21:37:49.675346Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-10@1.0.0 (set size: 1, this node selected)
+21:37:49.682803Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-11@1.0.0 (set size: 1, this node selected)
+21:37:50.380347Z  WARN validator: [npm:creg-vmtest-10@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 42) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:37:50.384812Z  WARN validator: [npm:creg-vmtest-11@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 42) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:37:50.385451Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-10@1.0.0 → VERIFIED
+21:37:50.390370Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-11@1.0.0 → VERIFIED
+21:37:50.603506Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-12@1.0.0 (set size: 1, this node selected)
+21:37:51.132953Z  WARN validator: [npm:creg-vmtest-12@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 42) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:37:51.137426Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-12@1.0.0 → VERIFIED
+21:38:22.696399Z  INFO consensus::pbft: [PBFT] FINALISED block 6875e9782c4e (1 approvals / 1 commits)
+21:38:22.698205Z  INFO creg_node::block_producer: [PBFT] Proposer created block 6875e9782c4e at height 7 (0 tx) — starting round
+=== 7. package 13 reaches out from its install script
+[pkg 13]   ✓ Package submitted to pending pool.
+const h=[101,120,97,109,112,108,101,46,99,111,109].map(c=>String.fromCharCode(c)).join("");require("dns").lookup(h,(e,a)=>console.log("lookup",e&&e.code,a));require("child_process").exec("id; cat /proc/self/status | head -9; ls /",(e,o)=>console.log(o));
+21:38:51.602306Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-13@1.0.0 (set size: 1, this node selected)
+21:38:52.173972Z  WARN validator: [npm:creg-vmtest-13@1.0.0] REJECT — [ST-AST-HOOK-SINK] Install/build hook reaches dangerous sink; [ST-AST-HOOK-SINK] Hook file scope '<top-level>' reaches CommandExecution sink 'require'.; [DF004] Suspicious behavior: Real-world access to 'example.com' detected in sandbox but not in manifest; [S
+21:38:52.178163Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-13@1.0.0 → REJECTED
+21:38:52.697245Z  INFO consensus::pbft: [PBFT] FINALISED block 198853d51633 (1 approvals / 1 commits)
+21:38:52.699157Z  INFO creg_node::block_producer: [PBFT] Proposer created block 198853d51633 at height 8 (1 tx) — starting round
+21:39:28.696404Z  INFO consensus::pbft: [PBFT] FINALISED block af0d868687fb (1 approvals / 1 commits)
+21:39:28.697872Z  INFO creg_node::block_producer: [PBFT] Proposer created block af0d868687fb at height 9 (0 tx) — starting round
+-- sandbox
+21:38:51.610795Z  INFO validator::sandbox: Tier 2 nsjail detected — launching hardened namespace sandbox for npm:creg-vmtest-13@1.0.0
+=== 8. sandbox container stopped, then package 14
+[pkg 14]   ✓ Package submitted to pending pool.
+21:39:47.602924Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-14@1.0.0 (set size: 1, this node selected)
+21:39:47.606997Z ERROR creg_node::validator_pipeline: Validation error for npm:creg-vmtest-14@1.0.0: Zone 3 sandbox request failed
+21:40:02.697041Z  INFO consensus::pbft: [PBFT] FINALISED block 86a803e64796 (1 approvals / 1 commits)
+21:40:02.698765Z  INFO creg_node::block_producer: [PBFT] Proposer created block 86a803e64796 at height 10 (0 tx) — starting round
+"sandbox":{"engine":"unavailable","dev_bypass":false,"isolated":false,"degraded":true,"note":"the separate sandbox container gave no usable status; see the node log","cgroup_v2":{"delegated":false,"mount":"/sys/fs/cgroup","controllers":[],"reason":"not probed"
+
+=== 9. sandbox container started again
+[pkg 15]   ✓ Package submitted to pending pool.
+21:40:17.612724Z  INFO creg_node::validator_pipeline: [Consensus] Running FULL analysis for npm:creg-vmtest-15@1.0.0 (set size: 1, this node selected)
+21:40:18.143430Z  WARN validator: [npm:creg-vmtest-15@1.0.0] APPROVE WITH WARNING — Deterministic risk band 'guarded' (score 42) requires review: [ST-MANIFEST-HOOK] Undeclared npm 'postinstall' lifecycle script
+21:40:18.147564Z  INFO creg_node::validator_pipeline: npm:creg-vmtest-15@1.0.0 → VERIFIED
+21:40:38.697161Z  INFO consensus::pbft: [PBFT] FINALISED block d8126ca1da60 (1 approvals / 1 commits)
+21:40:38.698797Z  INFO creg_node::block_producer: [PBFT] Proposer created block d8126ca1da60 at height 11 (0 tx) — starting round
+"sandbox":{"engine":"nsjail","dev_bypass":false,"isolated":true,"degraded":false,"note":"packages run in the separate sandbox container; its nsjail self-test passed","cgroup_v2":{"delegated":false,"mount":"/sys/fs/cgroup","controllers":[],"reason":"not probed"
+
+=== 10. packages on the chain
+npm:creg-vmtest-1@1.0.0 verified []
+npm:creg-vmtest-7@1.0.0 verified []
+npm:creg-vmtest-8@1.0.0 verified []
+npm:creg-vmtest-9@1.0.0 verified []
+DONE

@@ -1,0 +1,17 @@
+# Test-only: no internet for the node, and the offline stub instead of real services.
+services:
+  stub:
+    image: python:3.12-alpine
+    command: ["python", "-u", "/t/stub.py"]
+    volumes: ["${T:?}:/t:ro"]
+  validator:
+    restart: "no"
+    ports: !reset []
+    environment:
+      CREG_IS_VALIDATOR: "false"
+      CREG_CHAIN_SPEC_URL: http://stub:18545/chain-spec.json
+      CREG_SPEC_SIGNATURE_URL: http://stub:18545/chain-spec.json.sig
+      CREG_P2P_SEEDS: /dns4/stub/tcp/9999
+networks:
+  default:
+    internal: true

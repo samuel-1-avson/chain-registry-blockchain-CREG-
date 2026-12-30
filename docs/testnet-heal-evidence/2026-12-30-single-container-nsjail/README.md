@@ -115,8 +115,8 @@ the startup gate now asks the sandbox container for its self-test result, and
 `docker-compose.validator-two-container.yml` wires `creg-node` to `creg-sandboxd`.
 Reading the code also showed that every package after the first would have been
 refused as a replay, because each new client restarted its request IDs at 1. That
-is fixed too. All of this has unit tests and static checks only. It has not run on
-a Linux host.
+is fixed too. It was then run on an Ubuntu 24.04 host; see
+`../2026-12-30-two-container-ubuntu/README.md`.
 
 ## Limits
 

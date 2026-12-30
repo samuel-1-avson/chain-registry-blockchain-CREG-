@@ -1,0 +1,46 @@
+=== A. sandbox container keeps Docker's /proc masks (no systempaths)
+after 2s: status=exited exit=1
+2026-12-30T21:27:34.701997Z  INFO creg_node: Spec signature verified
+2026-12-30T21:27:34.751940Z ERROR creg_node: MAL-001: sandbox engine 'nsjail' is installed but its self-test failed, so packages are not executed: runChild():486 Launching child process failed.
+Error: MAL-001: public validator sandbox self-test failed (engine=nsjail): runChild():486 Launching child process failed
+...
+sandbox log:
+2026-12-30T21:27:34.474819Z ERROR validator::sandbox: Tier 2 nsjail is installed but its self-test failed; packages will not execute: runChild():486 Launching child process failed
+2026-12-30T21:27:34.474848Z  INFO creg_sandboxd: sandbox engine status engine=nsjail isolated=false self_test_error="runChild():486 Launching child process failed"
+=== B. sandbox container with Docker's default AppArmor profile
+after 2s: status=exited exit=1
+2026-12-30T21:27:47.694900Z  INFO creg_node: Spec signature verified
+2026-12-30T21:27:47.743386Z ERROR creg_node: MAL-001: sandbox engine 'nsjail' is installed but its self-test failed, so packages are not executed: runChild():486 Launching child process failed.
+Error: MAL-001: public validator sandbox self-test failed (engine=nsjail): runChild():486 Launching child process failed
+...
+sandbox log:
+2026-12-30T21:27:47.400829Z ERROR validator::sandbox: Tier 2 nsjail is installed but its self-test failed; packages will not execute: runChild():486 Launching child process failed
+2026-12-30T21:27:47.400853Z  INFO creg_sandboxd: sandbox engine status engine=nsjail isolated=false self_test_error="runChild():486 Launching child process failed"
+=== E. node starts 40 s before the sandbox container
+node before sandbox: running
+20
+=== E. (sandbox started now)
+after 2s: status=exited exit=1
+2026-12-30T21:28:00.533491Z  INFO creg_node: Spec signature verified
+2026-12-30T21:28:00.581591Z  WARN validator::sandbox_backend: waiting for the sandbox container: connect Unix zone endpoint /run/creg-ipc/sandbox.sock: No such file or directory (os error 2)
+...
+=== C. node uses the wrong link key
+after 183s: status=exited exit=1
+2026-12-30T21:28:53.965790Z  INFO creg_node: Spec signature verified
+2026-12-30T21:28:54.018250Z  WARN validator::sandbox_backend: waiting for the sandbox container: early eof
+...
+2026-12-30T21:31:52.165912Z  WARN validator::sandbox_backend: waiting for the sandbox container: early eof
+2026-12-30T21:31:54.167545Z ERROR validator::sandbox_backend: sandbox container status is unavailable: early eof
+2026-12-30T21:31:54.167612Z ERROR creg_node: MAL-001: sandbox engine 'unavailable' is installed but its self-test failed, so packages are not executed: the separate sandbox container gave no usable status; see the node log.
+Error: MAL-001: public validator sandbox self-test failed (engine=unavailable): the separate sandbox container gave no usable status; see the node log
+sandbox log:
+2026-12-30T21:28:54.365841Z  INFO creg_sandboxd: sandbox engine status engine=nsjail isolated=true self_test_error="none"
+=== D. sandbox container missing
+after 182s: status=exited exit=1
+2026-12-30T21:32:07.838182Z  WARN validator::sandbox_backend: waiting for the sandbox container: connect Unix zone endpoint /run/creg-ipc/sandbox.sock: No such file or directory (os error 2)
+...
+2026-12-30T21:35:05.964893Z  WARN validator::sandbox_backend: waiting for the sandbox container: connect Unix zone endpoint /run/creg-ipc/sandbox.sock: No such file or directory (os error 2)
+2026-12-30T21:35:07.965345Z ERROR validator::sandbox_backend: sandbox container status is unavailable: connect Unix zone endpoint /run/creg-ipc/sandbox.sock: No such file or directory (os error 2)
+2026-12-30T21:35:07.965400Z ERROR creg_node: MAL-001: sandbox engine 'unavailable' is installed but its self-test failed, so packages are not executed: the separate sandbox container gave no usable status; see the node log.
+Error: MAL-001: public validator sandbox self-test failed (engine=unavailable): the separate sandbox container gave no usable status; see the node log
+ALLDONE
