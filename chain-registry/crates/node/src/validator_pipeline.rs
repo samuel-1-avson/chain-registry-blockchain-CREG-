@@ -252,37 +252,16 @@ async fn process_package(
         is_validator,
         node_id,
         privkey_opt,
-        prev_manifest,
-        reputation_snapshot,
+        evidence_inputs,
         assigned_validator_count,
         admitted_committee,
         chain_id,
         genesis_hash,
     ) = {
         let s = state.read().await;
-        let prev = s
-            .chain
-            .get_latest_version(&req.id.ecosystem, &req.id.name)
-            .ok()
-            .flatten();
-        let tip = s.chain.tip_height().unwrap_or(0);
-        let tip_timestamp = s
-            .chain
-            .get_block_by_height(tip)
-            .ok()
-            .flatten()
-            .map(|b| b.header.timestamp)
-            .unwrap_or_else(|| common::Block::genesis().header.timestamp);
-        let rep_snapshot = s.publisher_index.get(&req.publisher_pubkey).map(|stats| {
-            validator::reputation::PublisherReputationSnapshot {
-                total_packages: stats.total_packages,
-                verified_count: stats.verified_count,
-                revoked_count: stats.revoked_count,
-                stake_wei: stats.stake_wei,
-                account_age_days: stats.account_age_days_at(tip_timestamp),
-                revoked_pgp_fps: Vec::new(),
-            }
-        });
+        // Publisher history and previous version, read at a height every
+        // validator agrees on rather than at this node's tip (HI-12).
+        let evidence_inputs = crate::evidence_inputs::evidence_inputs(&s.chain, &req);
         let genesis_hash = if !s.config.network_genesis_hash.is_empty() {
             s.config.network_genesis_hash.clone()
         } else {
@@ -297,10 +276,7 @@ async fn process_package(
             s.config.is_validator,
             s.config.node_id.clone(),
             s.config.validator_privkey.clone(),
-            // Retrieve the previous version's manifest for diff analysis.
-            // Returns None for the first publish of a package.
-            prev.and_then(|r| r.manifest),
-            rep_snapshot,
+            evidence_inputs,
             s.validator_set.validators.len(),
             s.pending_pool.get_committee(&canonical).cloned(),
             s.config.chain_id.clone(),
@@ -410,13 +386,25 @@ async fn process_package(
                 canonical,
                 assigned_validator_count
             );
+            let evidence_inputs = match evidence_inputs {
+                Ok(inputs) => inputs,
+                Err(e) => {
+                    tracing::error!(
+                        "Cannot read the agreed publication history for {}: {:#}",
+                        canonical,
+                        e
+                    );
+                    cleanup(&state, &canonical).await;
+                    return;
+                }
+            };
             match validator::validate_package_with_reputation(
                 &req,
                 &tarball,
                 privkey,
-                prev_manifest.as_ref(),
+                evidence_inputs.previous_manifest.as_ref(),
                 None,
-                reputation_snapshot.as_ref(),
+                evidence_inputs.reputation.as_ref(),
             )
             .await
             {

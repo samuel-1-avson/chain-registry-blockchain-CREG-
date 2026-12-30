@@ -78,6 +78,13 @@ const STATUS_LEAF_PREFIX: &[u8] = b"l\0";
 const STATUS_EXPIRY_PREFIX: &[u8] = b"x\0";
 const STATUS_ROOT_KEY: &[u8] = b"m\0root";
 const STATUS_TIP_KEY: &[u8] = b"m\0tip";
+/// Publication history (HI-12): `<prefix><id>\0<height, big-endian>` holds the
+/// value after that block, for publisher stats (`None` once a key rotation
+/// moved them) and for package versions. Kept in the status column family so
+/// that a rebuild or reorg clears and replays both together.
+const HISTORY_PUBLISHER_PREFIX: &[u8] = b"h\0p\0";
+const HISTORY_VERSION_PREFIX: &[u8] = b"h\0v\0";
+const HISTORY_TIP_KEY: &[u8] = b"m\0history_tip";
 const META_WITNESS_PREFIX: &str = "witness:";
 const META_WITNESS_ID_PREFIX: &str = "witness_id:";
 /// Node-local, not chain-derived: never cleared by a rebuild.
@@ -95,6 +102,43 @@ struct StatusRootRecord {
     height: u64,
     #[serde(with = "common::status_tree::hex32")]
     root: [u8; 32],
+}
+
+/// A package version in the publication history.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct VersionHistoryEntry {
+    /// Block that holds the record this state belongs to.
+    published_height: u64,
+    verified: bool,
+}
+
+/// What one block changed, staged into the publication history.
+struct HistoryChanges<'a> {
+    records: &'a HashMap<String, ChainRecord>,
+    publisher_stats: &'a HashMap<String, crate::publisher_index::PublisherStats>,
+    removed_publishers: &'a HashSet<String>,
+}
+
+fn history_key(prefix: &[u8], id: &str, height: u64) -> Vec<u8> {
+    [prefix, id.as_bytes(), b"\0", &height.to_be_bytes()].concat()
+}
+
+/// Split `<id>\0<height>` (a history key without its prefix).
+fn split_history_key(key: &[u8]) -> Option<(&[u8], u64)> {
+    let (id, height) = key.split_at_checked(key.len().checked_sub(9)?)?;
+    let height = height.strip_prefix(b"\0")?;
+    Some((id, u64::from_be_bytes(height.try_into().ok()?)))
+}
+
+/// Semver order, or string order when either version is not semver.
+fn is_newer_version(candidate: &str, current: &str) -> bool {
+    match (
+        semver::Version::parse(candidate),
+        semver::Version::parse(current),
+    ) {
+        (Ok(candidate), Ok(current)) => candidate > current,
+        _ => candidate > current,
+    }
 }
 
 fn status_leaf_key(canonical: &str) -> Vec<u8> {
@@ -1956,6 +2000,17 @@ impl ChainStore {
                 &mut pkg_overlay,
                 block.header.height,
             )?;
+            if should_update_pub_index {
+                self.stage_history(
+                    &mut batch,
+                    block,
+                    &HistoryChanges {
+                        records: &pkg_overlay,
+                        publisher_stats: &pub_stats_overlay,
+                        removed_publishers: &pub_stats_deleted,
+                    },
+                )?;
+            }
         }
 
         for (namespace, state) in namespace_effects.controllers {
@@ -2107,6 +2162,195 @@ impl ChainStore {
         Ok(())
     }
 
+    /// Stage what `block` changed into the publication history.
+    fn stage_history(
+        &self,
+        batch: &mut rocksdb::WriteBatch,
+        block: &Block,
+        changes: &HistoryChanges<'_>,
+    ) -> Result<()> {
+        let height = block.header.height;
+        let cf = self
+            .db
+            .cf_handle(CF_PACKAGE_STATUS)
+            .context("cf package_status")?;
+        for (pubkey, stats) in changes.publisher_stats {
+            let key = history_key(HISTORY_PUBLISHER_PREFIX, pubkey, height);
+            batch.put_cf(&cf, key, serde_json::to_vec(&Some(stats))?);
+        }
+        for pubkey in changes.removed_publishers {
+            let key = history_key(HISTORY_PUBLISHER_PREFIX, pubkey, height);
+            batch.put_cf(&cf, key, b"null");
+        }
+
+        let published: HashSet<String> = block
+            .transactions
+            .iter()
+            .filter_map(|tx| tx.published_record())
+            .map(|record| record.id.canonical())
+            .collect();
+        for (canonical, record) in changes.records {
+            let before = self
+                .history_as_of(HISTORY_VERSION_PREFIX, canonical, height)?
+                .map(|bytes| serde_json::from_slice::<VersionHistoryEntry>(&bytes))
+                .transpose()
+                .context("decode version history")?;
+            let published_height = if published.contains(canonical) {
+                height
+            } else if let Some(before) = &before {
+                before.published_height
+            } else {
+                continue;
+            };
+            let after = VersionHistoryEntry {
+                published_height,
+                verified: record.status == PackageStatus::Verified,
+            };
+            if before.as_ref() != Some(&after) {
+                let key = history_key(HISTORY_VERSION_PREFIX, canonical, height);
+                batch.put_cf(&cf, key, serde_json::to_vec(&after)?);
+            }
+        }
+
+        // The marker advances only over an unbroken history, so a store that
+        // predates it is recognised as stale and rebuilt.
+        if height == 0 || self.history_tip()? == height.checked_sub(1) {
+            batch.put_cf(&cf, HISTORY_TIP_KEY, height.to_be_bytes());
+        }
+        Ok(())
+    }
+
+    /// Latest history value of `id` at or below `height`.
+    fn history_as_of(&self, prefix: &[u8], id: &str, height: u64) -> Result<Option<Vec<u8>>> {
+        let cf = self
+            .db
+            .cf_handle(CF_PACKAGE_STATUS)
+            .context("cf package_status")?;
+        let newest = history_key(prefix, id, height);
+        let mode = rocksdb::IteratorMode::From(&newest, rocksdb::Direction::Reverse);
+        for item in self.db.iterator_cf(&cf, mode) {
+            let (key, value) = item?;
+            let Some(entry) = key.strip_prefix(prefix) else {
+                break;
+            };
+            match split_history_key(entry) {
+                Some((found, _)) if found == id.as_bytes() => return Ok(Some(value.to_vec())),
+                _ if entry.starts_with(id.as_bytes()) => continue,
+                _ => break,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Height of the last block in the publication history.
+    fn history_tip(&self) -> Result<Option<u64>> {
+        let Some(cf) = self.db.cf_handle(CF_PACKAGE_STATUS) else {
+            return Ok(None);
+        };
+        Ok(self
+            .db
+            .get_cf(&cf, HISTORY_TIP_KEY)?
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+            .map(u64::from_be_bytes))
+    }
+
+    fn ensure_history_covers(&self, height: u64) -> Result<()> {
+        let tip = self.history_tip()?;
+        if tip.is_none_or(|tip| tip < height) {
+            anyhow::bail!(
+                "publication history is at height {tip:?}, not {height}; rebuild the package index"
+            );
+        }
+        Ok(())
+    }
+
+    /// Height of the last canonical block with a timestamp at or before
+    /// `time` (genesis when there is none). Block times strictly increase.
+    pub fn height_at_or_before(&self, time: DateTime<Utc>) -> Result<u64> {
+        let (mut low, mut high) = (0, self.tip_height()?);
+        while low < high {
+            let middle = low + (high - low).div_ceil(2);
+            let block = self
+                .get_block_by_height(middle)?
+                .with_context(|| format!("canonical block {middle} is missing"))?;
+            if block.header.timestamp <= time {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        Ok(low)
+    }
+
+    /// Publisher statistics as they were after the block at `height`.
+    pub fn publisher_stats_as_of(
+        &self,
+        pubkey: &str,
+        height: u64,
+    ) -> Result<Option<crate::publisher_index::PublisherStats>> {
+        self.ensure_history_covers(height)?;
+        match self.history_as_of(HISTORY_PUBLISHER_PREFIX, pubkey, height)? {
+            Some(bytes) => serde_json::from_slice(&bytes).context("decode publisher history"),
+            None => Ok(None),
+        }
+    }
+
+    /// Manifest of the latest version of a package that was verified after
+    /// the block at `height`.
+    pub fn verified_manifest_as_of(
+        &self,
+        ecosystem: &str,
+        name: &str,
+        height: u64,
+    ) -> Result<Option<common::PackageManifest>> {
+        self.ensure_history_covers(height)?;
+        let cf = self
+            .db
+            .cf_handle(CF_PACKAGE_STATUS)
+            .context("cf package_status")?;
+        let package = format!("{ecosystem}:{name}@");
+        let prefix = [HISTORY_VERSION_PREFIX, package.as_bytes()].concat();
+        let mut versions: BTreeMap<String, VersionHistoryEntry> = BTreeMap::new();
+        let mode = rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward);
+        for item in self.db.iterator_cf(&cf, mode) {
+            let (key, value) = item?;
+            let Some(entry) = key.strip_prefix(prefix.as_slice()) else {
+                break;
+            };
+            let (version, changed_at) =
+                split_history_key(entry).context("malformed version history key")?;
+            // Heights ascend within a version, so the last one kept is the
+            // state at `height`.
+            if changed_at <= height {
+                let version = String::from_utf8(version.to_vec()).context("version history key")?;
+                let state = serde_json::from_slice(&value).context("decode version history")?;
+                versions.insert(version, state);
+            }
+        }
+
+        let mut latest: Option<(&str, u64)> = None;
+        for (version, state) in versions.iter().filter(|(_, state)| state.verified) {
+            if latest.is_none_or(|(current, _)| is_newer_version(version, current)) {
+                latest = Some((version, state.published_height));
+            }
+        }
+        let Some((version, published_height)) = latest else {
+            return Ok(None);
+        };
+        let canonical = format!("{package}{version}");
+        let block = self
+            .get_block_by_height(published_height)?
+            .with_context(|| format!("canonical block {published_height} is missing"))?;
+        let record = block
+            .transactions
+            .iter()
+            .rev()
+            .filter_map(|tx| tx.published_record())
+            .find(|record| record.id.canonical() == canonical)
+            .with_context(|| format!("block {published_height} does not publish {canonical}"))?;
+        Ok(record.manifest.clone())
+    }
+
     /// Committed status leaf of one version (`None` when never published or
     /// when the store predates the index).
     pub fn status_leaf(&self, canonical: &str) -> Result<Option<common::StatusLeafV1>> {
@@ -2196,10 +2440,12 @@ impl ChainStore {
             .map(u64::from_be_bytes))
     }
 
-    /// True when the package-status index does not reflect the canonical tip
-    /// (a store created before ADR-019 part 2); the caller must rebuild.
+    /// True when the package-status index or the publication history does not
+    /// reflect the canonical tip (a store created before ADR-019 part 2 or
+    /// before HI-12); the caller must rebuild.
     pub fn package_status_index_is_stale(&self) -> Result<bool> {
-        Ok(self.status_indexed_tip()? != Some(self.tip_height()?))
+        let tip = Some(self.tip_height()?);
+        Ok(self.status_indexed_tip()? != tip || self.history_tip()? != tip)
     }
 
     /// Indexed trigger witnesses of one version, oldest first.
@@ -2417,23 +2663,12 @@ impl ChainStore {
             }
             let record: ChainRecord = serde_json::from_slice(&bytes)?;
 
-            if record.status == PackageStatus::Verified {
-                let is_newer = match &latest {
-                    None => true,
-                    Some(current) => {
-                        // Parse as semver for correct ordering (e.g., 9.0.0 < 10.0.0).
-                        // Fall back to string comparison if either version is non-semver.
-                        let new_ver = semver::Version::parse(&record.id.version);
-                        let cur_ver = semver::Version::parse(&current.id.version);
-                        match (new_ver, cur_ver) {
-                            (Ok(nv), Ok(cv)) => nv > cv,
-                            _ => record.id.version > current.id.version,
-                        }
-                    }
-                };
-                if is_newer {
-                    latest = Some(record);
-                }
+            if record.status == PackageStatus::Verified
+                && latest
+                    .as_ref()
+                    .is_none_or(|current| is_newer_version(&record.id.version, &current.id.version))
+            {
+                latest = Some(record);
             }
         }
         Ok(latest)
@@ -5304,6 +5539,114 @@ mod tests {
             let tip_val = store.db.get_cf(&cf_pub, PUB_IDX_TIP_KEY).unwrap().unwrap();
             assert_eq!(u64::from_be_bytes(tip_val.try_into().unwrap()), 2);
         }
+    }
+
+    /// HI-12: the publication history answers for every height exactly as a
+    /// replay up to that height would, survives a rebuild, and is rebuilt when
+    /// a store predates it.
+    #[test]
+    fn publication_history_matches_a_replay_at_every_height() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ChainStore::open(dir.path()).expect("open");
+        let record = |name: &str, version: &str, publisher: &str| {
+            let mut record = publish_record(name);
+            record.id.version = version.into();
+            record.publisher_pubkey = publisher.into();
+            Transaction::Publish(record)
+        };
+        let revoke = |canonical: &str| Transaction::Revoke {
+            package_canonical: canonical.into(),
+            reason: "bad".into(),
+            revoked_by: "validator-1".into(),
+            evidence_hash: "e".into(),
+        };
+        let blocks = [
+            vec![record("one", "1.0.0", "alice")],
+            vec![
+                record("one", "1.1.0", "alice"),
+                record("two", "1.0.0", "bob"),
+            ],
+            vec![],
+            vec![revoke("npm:one@1.1.0")],
+            vec![Transaction::RotatePublisherKey {
+                canonical_prefix: "npm:one".into(),
+                old_pubkey: "alice".into(),
+                new_pubkey: "carol".into(),
+                sig_from_old: String::new(),
+                sig_from_new: String::new(),
+                timestamp: Utc::now(),
+                nonce: 1,
+            }],
+            vec![record("one", "1.2.0", "carol"), revoke("npm:one@1.0.0")],
+        ];
+        for transactions in blocks {
+            let tip = store.tip_height().expect("tip");
+            let parent = store.tip_hash().expect("tip hash");
+            store
+                .insert_block(&block_with_transactions(
+                    tip + 1,
+                    &parent,
+                    "node-a",
+                    transactions,
+                ))
+                .expect("insert block");
+        }
+
+        let check = |store: &ChainStore| {
+            let mut replay = crate::publisher_index::PublisherIndex::new();
+            for height in 0..=store.tip_height().expect("tip") {
+                let block = store
+                    .get_block_by_height(height)
+                    .expect("read block")
+                    .expect("block");
+                replay.apply_block(&block);
+                for publisher in ["alice", "bob", "carol", "ali"] {
+                    let summary = |stats: &crate::publisher_index::PublisherStats| {
+                        (
+                            stats.total_packages,
+                            stats.verified_count,
+                            stats.revoked_count,
+                            stats.first_seen_at,
+                        )
+                    };
+                    assert_eq!(
+                        store
+                            .publisher_stats_as_of(publisher, height)
+                            .expect("history")
+                            .as_ref()
+                            .map(summary),
+                        replay.get(publisher).map(summary),
+                        "{publisher} at height {height}"
+                    );
+                }
+                assert_eq!(
+                    store
+                        .height_at_or_before(block.header.timestamp)
+                        .expect("height"),
+                    height
+                );
+            }
+        };
+        assert!(!store.package_status_index_is_stale().expect("stale"));
+        check(&store);
+        store.rebuild_package_index().expect("rebuild");
+        check(&store);
+
+        // A store written before the history existed fails closed until the
+        // startup rebuild, even after it has appended new blocks.
+        let cf = store.db.cf_handle(CF_PACKAGE_STATUS).expect("status cf");
+        store.db.delete_cf(&cf, HISTORY_TIP_KEY).expect("drop");
+        assert!(store.package_status_index_is_stale().expect("stale"));
+        assert!(store.publisher_stats_as_of("bob", 0).is_err());
+        let parent = store.tip_hash().expect("tip hash");
+        store
+            .insert_block(&block_with_transactions(7, &parent, "node-a", vec![]))
+            .expect("append");
+        assert!(store.package_status_index_is_stale().expect("stale"));
+        assert!(store.verified_manifest_as_of("npm", "one", 7).is_err());
+        store.rebuild_package_index().expect("rebuild");
+        assert!(!store.package_status_index_is_stale().expect("stale"));
+        check(&store);
     }
 
     #[test]

@@ -18,6 +18,7 @@ mod config;
 mod consensus_admission;
 mod equivocation_monitor;
 mod events;
+mod evidence_inputs;
 mod explorer;
 mod finalized_tx;
 mod gossip;
