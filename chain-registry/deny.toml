@@ -12,6 +12,11 @@ all-features = false
 
 [advisories]
 version = 2
+# Check transitive crates too. cargo-deny 0.22.0 changed this default from "all"
+# to "workspace" (direct dependencies only). CI installs the latest cargo-deny,
+# so without this line unmaintained transitive crates go unreported and their
+# ignores below look stale while the crates are still in Cargo.lock.
+unmaintained = "all"
 # Yanked releases are reported but do not fail the check.
 yanked = "warn"
 # Record a RUSTSEC id here, with a reason and a review date, when a finding is
