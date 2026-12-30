@@ -78,15 +78,16 @@ pub(crate) async fn with_test_pre_vote_facts<F: std::future::Future>(
 /// Evaluate the fail-closed pre-vote security gate for a node about to assume
 /// the validator signing role.
 pub async fn pre_vote_gate_errors(config: &NodeConfig) -> Vec<String> {
-    pre_vote_gate_errors_with(config, &host_pre_vote_facts(config).await)
+    pre_vote_gate_errors_with(config, &host_pre_vote_facts().await)
 }
 
+/// Collect the facts the gate needs. This can take seconds when the sandbox
+/// container is stuck, so do not call it while holding the node state lock.
 #[cfg(not(test))]
-async fn host_pre_vote_facts(_config: &NodeConfig) -> PreVoteGateFacts {
+pub(crate) async fn host_pre_vote_facts() -> PreVoteGateFacts {
     let public_validator = crate::config::creg_public_validator();
     let sandbox = if public_validator {
-        // A single attempt: in-process activation holds the state lock here,
-        // and refusing is safe because activation is retried.
+        // A single attempt: refusing is safe because activation is retried.
         Some(validator::sandbox_backend::probe_engine_status(Duration::ZERO).await)
     } else {
         None
@@ -102,7 +103,7 @@ async fn host_pre_vote_facts(_config: &NodeConfig) -> PreVoteGateFacts {
 }
 
 #[cfg(test)]
-async fn host_pre_vote_facts(_config: &NodeConfig) -> PreVoteGateFacts {
+pub(crate) async fn host_pre_vote_facts() -> PreVoteGateFacts {
     TEST_PRE_VOTE_FACTS
         .try_with(Clone::clone)
         .unwrap_or_else(|_| PreVoteGateFacts::isolated_test_default())

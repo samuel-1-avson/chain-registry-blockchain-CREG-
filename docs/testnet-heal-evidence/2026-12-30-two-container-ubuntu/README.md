@@ -66,7 +66,7 @@ Phase C needs at least four validators (`raw/3`).
 - The node queues packages before it sends them, and waits up to 420 s for an
   answer (240 s before).
 - A run fails if the listeners cannot start, or stop part-way. The node then casts
-  no vote and the package stays pending.
+  no vote. At the time of the tests below it also dropped the package.
 
 Test (`raw/5`, `scripts/overlap*`): each package looks up its own host name.
 
@@ -85,8 +85,28 @@ and the "stop part-way" case are covered by unit tests only.
 Cost: packages now wait for each other. Small ones took about 2 s each here, so 20
 took 38 s. A package that uses its full 180 s holds up the rest for that long.
 
+## Changes after a code review
+
+Covered by unit tests only. None of this was in the builds tested above, and none of
+it was tried with several validators.
+
+- **Sandbox faults are retried.** If the sandbox cannot run a package, the node
+  tries up to 4 times, 30 s apart. Then it drops the package and the publisher
+  must submit it again. A package that uses up its 180 s is not retried.
+- **An engine failure is never a result.** If the jail could not start, the node
+  casts no vote. Before, a sandbox that broke after startup could lead to approval
+  of a package that never ran.
+- **Vote rounds allow for the queue.** A round stays open 180 s longer for each
+  other pending package, up to three. A round that cannot reach a quorum can
+  therefore hold up the next packages for 11 minutes instead of 2.
+- **AI agent replays wait at most 5 s for a turn.** After that the agent goes on
+  without the replay.
+
 ## Limits
 
+- All validators of a network must move to this setup together. The
+  single-container files do not record host name lookups, so votes on the same
+  package can differ.
 - The scanner bundle was synthetic (`scripts/mkscanner.py`), in the right format.
 - No peers, no real L1 and no multi-validator consensus.
 - Log lines about P2P, the scanner and problem 3 were removed from `raw/1` to `raw/4`. IP

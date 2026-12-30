@@ -32,6 +32,10 @@ use tokio::sync::RwLock;
 
 /// Build a Prometheus text-format metrics response.
 pub async fn render(state: Arc<RwLock<NodeState>>) -> String {
+    // Ask before taking the state lock: a stuck sandbox container takes
+    // seconds to time out, and consensus needs the lock.
+    let sandbox = validator::sandbox_backend::active_engine_status().await;
+    let readiness = validator::sandbox::readiness().await;
     let s = state.read().await;
     let stats = s.chain.stats();
     let sync = &s.validator_set_sync;
@@ -543,7 +547,6 @@ pub async fn render(state: Arc<RwLock<NodeState>>) -> String {
     );
 
     // ── MAL-001 sandbox posture (validators) ─────────────────────────────────
-    let sandbox = validator::sandbox_backend::active_engine_status().await;
     metric(
         &mut out,
         "creg_sandbox_dev_bypass",
@@ -580,7 +583,6 @@ pub async fn render(state: Arc<RwLock<NodeState>>) -> String {
         ],
         1.0,
     );
-    let readiness = validator::sandbox::readiness().await;
     for (ecosystem, state) in &readiness.ecosystems {
         labeled_metric(
             &mut out,

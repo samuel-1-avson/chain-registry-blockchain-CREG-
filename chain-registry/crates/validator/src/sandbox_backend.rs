@@ -22,18 +22,24 @@ use zone_ipc::{
     ZoneId, ZoneIpcClient, ZoneIpcToken, ZoneLinkKey, ZoneRequest, ZoneResponse,
 };
 
+use crate::kernel_sandbox::SB_ENGINE_FAILED;
 use crate::sandbox::{self, SandboxConfig, SandboxResult, SandboxStatus};
 
 /// `creg-sandboxd` stops a run after 180 s. This allows for one earlier run
 /// that is still going, for example after a node restart. Beyond that, the
 /// daemon has stopped answering.
-const ZONE3_RUN_TIMEOUT: Duration = Duration::from_secs(420);
-/// Limit for one status request. Validator activation probes while it holds
-/// the node state lock, so this must stay short.
+pub const ZONE3_RUN_TIMEOUT: Duration = Duration::from_secs(420);
+/// Limit for one status request. Health, metrics and activation wait for it.
 const ZONE3_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long health and metrics reuse the last status answer.
 const ZONE3_STATUS_TTL: Duration = Duration::from_secs(15);
 const ZONE3_STATUS_RETRY: Duration = Duration::from_secs(2);
+
+/// The sandbox could not run the package, for a reason that may pass, such as
+/// a sandbox container that is restarting. The caller may try again later.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct SandboxFault(pub String);
 
 /// Wait for this process's turn to use the sandbox container, which runs one
 /// package at a time. Queueing here keeps the wait out of the request's time
@@ -154,8 +160,8 @@ impl SandboxBackend for Zone3IpcBackend {
         .await;
         let _ = std::fs::remove_file(&path);
         let response = result
-            .context("Zone 3 sandbox did not answer in time")?
-            .context("Zone 3 sandbox request failed")?;
+            .context(SandboxFault("Zone 3 sandbox did not answer in time".into()))?
+            .context(SandboxFault("Zone 3 sandbox request failed".into()))?;
         match response {
             ZoneResponse::SandboxRunResult {
                 result_json,
@@ -174,7 +180,19 @@ impl SandboxBackend for Zone3IpcBackend {
                 if !self.policy_bundle_id.is_empty() && policy_bundle_id != self.policy_bundle_id {
                     anyhow::bail!("Zone 3 policy bundle binding mismatch");
                 }
-                serde_json::from_str(&result_json).context("parse Zone 3 sandbox result")
+                let result: SandboxResult =
+                    serde_json::from_str(&result_json).context("parse Zone 3 sandbox result")?;
+                // The finding is advisory, so a vote on this result could
+                // approve a package that never ran. The sandbox container can
+                // break after the startup gate, so check every run.
+                if let Some(failed) = result.findings.iter().find(|f| f.id == SB_ENGINE_FAILED) {
+                    return Err(SandboxFault(failed.description.clone()).into());
+                }
+                Ok(result)
+            }
+            // 504 means the package used up its time, so a retry is no help.
+            ZoneResponse::Error { code, message } if code >= 500 && code != 504 => {
+                Err(SandboxFault(format!("Zone 3 sandbox error {code}: {message}")).into())
             }
             ZoneResponse::Error { code, message } => {
                 anyhow::bail!("Zone 3 sandbox error {code}: {message}")
@@ -222,8 +240,8 @@ fn backend_mode() -> Result<BackendMode> {
     }
 }
 
-/// True when packages run in a separate sandbox container.
-pub(crate) fn runs_in_zone3() -> bool {
+/// True when packages run in a separate sandbox container, one at a time.
+pub fn runs_in_zone3() -> bool {
     matches!(backend_mode(), Ok(BackendMode::Zone3))
 }
 
@@ -454,6 +472,10 @@ mod tests {
 
     /// The answer `creg-sandboxd` gives for a clean package.
     fn clean_run(request: ZoneRequest) -> ZoneResponse {
+        run_with_findings(request, serde_json::json!([]))
+    }
+
+    fn run_with_findings(request: ZoneRequest, findings: serde_json::Value) -> ZoneResponse {
         let ZoneRequest::RunSandbox {
             content_hash,
             manifest_json,
@@ -466,7 +488,7 @@ mod tests {
         };
         ZoneResponse::SandboxRunResult {
             result_json: serde_json::json!({
-                "findings": [],
+                "findings": findings,
                 "observed_network_hosts": [],
                 "observed_fs_writes": [],
                 "observed_process_spawns": [],
@@ -503,6 +525,73 @@ mod tests {
         }
         assert_eq!(runs.load(Ordering::SeqCst), 3);
         assert_eq!(std::fs::read_dir(inbox.path()).unwrap().count(), 0);
+    }
+
+    async fn run_against<F>(answer: F) -> Result<SandboxResult>
+    where
+        F: Fn(ZoneRequest) -> ZoneResponse + Send + Sync + 'static,
+    {
+        let endpoint = serve(answer).await;
+        let inbox = tempfile::tempdir().unwrap();
+        Zone3IpcBackend::new(client(&endpoint), inbox.path(), "policy")
+            .run(
+                &PackageId::new("npm", "demo", "1.0.0"),
+                b"tarball",
+                &PackageManifest::default(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_engine_failed_is_an_error_not_a_result() {
+        let error = run_against(|request| {
+            run_with_findings(
+                request,
+                serde_json::json!([{
+                    "id": SB_ENGINE_FAILED,
+                    "title": "Sandbox engine failed before running the package",
+                    "severity": "High",
+                    "description": "nsjail could not start the jail: Couldn't mount '/proc'",
+                    "file": "sandbox-engine",
+                    "line": null,
+                }]),
+            )
+        })
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<SandboxFault>().is_some());
+        assert!(error.to_string().contains("/proc"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn only_faults_of_the_sandbox_are_worth_a_retry() {
+        for (code, retry) in [(400, false), (500, true), (504, false)] {
+            let error = run_against(move |_| ZoneResponse::Error {
+                code,
+                message: "refused".into(),
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<SandboxFault>().is_some(),
+                retry,
+                "{code}"
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = ZoneEndpoint::Tcp(listener.local_addr().unwrap());
+        drop(listener);
+        let inbox = tempfile::tempdir().unwrap();
+        let error = Zone3IpcBackend::new(client(&endpoint), inbox.path(), "policy")
+            .run(
+                &PackageId::new("npm", "demo", "1.0.0"),
+                b"tarball",
+                &PackageManifest::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<SandboxFault>().is_some());
     }
 
     #[tokio::test]

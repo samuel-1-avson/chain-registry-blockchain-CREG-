@@ -14,6 +14,15 @@ use tokio::time::{interval, Duration};
 
 const POLL_INTERVAL_SECS: u64 = 1;
 const VOTE_POLL_MS: u64 = 500;
+/// Attempts per package when the sandbox cannot run it, and the pause between
+/// them. Together they cover a sandbox container that is restarting.
+const MAX_SANDBOX_ATTEMPTS: u32 = 4;
+const SANDBOX_RETRY_SECS: u64 = 30;
+/// Longest time `creg-sandboxd` spends on one package.
+const SANDBOX_PACKAGE_LIMIT_SECS: u64 = 180;
+/// Queued packages a vote round waits for. The pipeline starts no new batch
+/// while a round is open, so this bounds how long a failing round delays others.
+const MAX_QUEUED_PACKAGES_PER_ROUND: u64 = 3;
 
 pub async fn run(
     state: Arc<RwLock<NodeState>>,
@@ -146,6 +155,41 @@ async fn tick(
         }
     }
     Ok(())
+}
+
+/// How long a vote round stays open. With a separate sandbox container each
+/// validator checks one package at a time, in its own order, so peers may be
+/// busy with the other pending packages before they vote on this one.
+fn vote_round_limit_secs(vote_timeout_secs: u64, other_pending: usize, one_at_a_time: bool) -> u64 {
+    if !one_at_a_time {
+        return vote_timeout_secs;
+    }
+    let queued = (other_pending as u64).min(MAX_QUEUED_PACKAGES_PER_ROUND);
+    vote_timeout_secs.saturating_add(queued * SANDBOX_PACKAGE_LIMIT_SECS)
+}
+
+/// After a sandbox fault, keep the package for another attempt. Returns false
+/// when the error is about the package itself or the attempts are used up.
+fn retry_after_sandbox_fault(
+    pool: &mut crate::pending_pool::PendingPool,
+    canonical: &str,
+    error: &anyhow::Error,
+) -> bool {
+    if error
+        .downcast_ref::<validator::sandbox_backend::SandboxFault>()
+        .is_none()
+    {
+        return false;
+    }
+    let delay = chrono::Duration::seconds(SANDBOX_RETRY_SECS as i64);
+    let Some(attempt) = pool.retry_later(canonical, MAX_SANDBOX_ATTEMPTS, delay) else {
+        return false;
+    };
+    tracing::warn!(
+        "Sandbox could not run {canonical} (attempt {attempt} of {MAX_SANDBOX_ATTEMPTS}); \
+         retrying in {SANDBOX_RETRY_SECS}s: {error:#}"
+    );
+    true
 }
 
 static PIPELINE_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
@@ -440,6 +484,13 @@ async fn process_package(
                     )
                 }
                 Err(e) => {
+                    let retrying = {
+                        let mut s = state.write().await;
+                        retry_after_sandbox_fault(&mut s.pending_pool, &canonical, &e)
+                    };
+                    if retrying {
+                        return;
+                    }
                     tracing::error!("Validation error for {}: {}", canonical, e);
                     cleanup(&state, &canonical).await;
                     return;
@@ -737,13 +788,21 @@ async fn process_package(
             .unwrap_or_default()
     };
 
-    let max_iterations = vote_timeout_secs
-        .saturating_mul(1000)
-        .div_ceil(VOTE_POLL_MS);
-    for i in 0..max_iterations {
+    let one_at_a_time = validator::sandbox_backend::runs_in_zone3();
+    let mut round_limit_secs = vote_timeout_secs;
+    let mut i = 0;
+    while i < round_limit_secs.saturating_mul(1000).div_ceil(VOTE_POLL_MS) {
         let mut sign_hold = false;
         {
             let sr = state.read().await;
+            // Only ever extended: peers may still have a package queued that
+            // has already left this node's pool.
+            let other_pending = sr.pending_pool.len().saturating_sub(1);
+            round_limit_secs = round_limit_secs.max(vote_round_limit_secs(
+                vote_timeout_secs,
+                other_pending,
+                one_at_a_time,
+            ));
             if let Some(round) = sr.package_round(&canonical) {
                 // Use hybrid quorum logic (mandatory core first, volunteers for liveness)
                 let v3 = aggregate_evidence_votes(round.signatures(), &committee);
@@ -900,7 +959,7 @@ async fn process_package(
         }
 
         // Hybrid expansion: after primary timeout, expand eligible committee
-        if i > (vote_timeout_secs * 1000 / VOTE_POLL_MS) / 2 {
+        if i > (round_limit_secs * 1000 / VOTE_POLL_MS) / 2 {
             let mut sw = state.write().await;
             let expanded_size = sw.package_committees.get_mut(&canonical).and_then(|c| {
                 if c.effective_size < (c.members.len() as u32).min(256) {
@@ -920,6 +979,7 @@ async fn process_package(
         }
 
         tokio::time::sleep(tokio::time::Duration::from_millis(VOTE_POLL_MS)).await;
+        i += 1;
     }
 
     let Some(decision) = decision else {
@@ -935,7 +995,7 @@ async fn process_package(
             tracing::error!(
                 "Class C hold for {} did not gather a quarantine certificate within {}s ({}); not publishing: {}",
                 canonical,
-                vote_timeout_secs,
+                round_limit_secs,
                 reason,
                 detail
             );
@@ -945,7 +1005,7 @@ async fn process_package(
             tracing::error!(
                 "{} was approved but its committee approval certificate did not form within {}s ({}); not publishing: {}",
                 canonical,
-                vote_timeout_secs,
+                round_limit_secs,
                 reason,
                 detail
             );
@@ -953,7 +1013,7 @@ async fn process_package(
             tracing::error!(
                 "Consensus timeout for package {} after {}s (quorum needs {} of {} validators): {}",
                 canonical,
-                vote_timeout_secs,
+                round_limit_secs,
                 (assigned_validator_count * 2 / 3) + 1,
                 assigned_validator_count,
                 detail
@@ -1484,6 +1544,55 @@ mod shielded_tests {
             super::precheck_fetched_tarball_drop_reason(false, false, "AA", "aa"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod sandbox_queue_tests {
+    use super::*;
+    use anyhow::Context;
+    use validator::sandbox_backend::SandboxFault;
+
+    /// Worst case: this validator checks a package first and votes, while a
+    /// peer checks it last, after every other package used its full time.
+    #[test]
+    fn a_round_outlasts_a_peer_that_checks_the_package_last() {
+        for packages in 1..=MAX_QUEUED_PACKAGES_PER_ROUND + 1 {
+            let first_vote = SANDBOX_PACKAGE_LIMIT_SECS;
+            let last_vote = packages * SANDBOX_PACKAGE_LIMIT_SECS;
+            let limit = vote_round_limit_secs(120, packages as usize - 1, true);
+            assert!(first_vote + limit > last_vote, "{packages} packages");
+        }
+    }
+
+    #[test]
+    fn the_extension_is_capped_and_only_for_a_separate_sandbox() {
+        let cap = 120 + MAX_QUEUED_PACKAGES_PER_ROUND * SANDBOX_PACKAGE_LIMIT_SECS;
+        assert_eq!(vote_round_limit_secs(120, 2_000, true), cap);
+        assert_eq!(vote_round_limit_secs(120, 0, true), 120);
+        assert_eq!(vote_round_limit_secs(120, 2_000, false), 120);
+    }
+
+    #[test]
+    fn only_a_sandbox_fault_keeps_the_package() {
+        let request = PublishRequest {
+            id: common::PackageId::new("npm", "pkg", "1.0.0"),
+            ..Default::default()
+        };
+        let canonical = request.id.canonical();
+        let mut pool = crate::pending_pool::PendingPool::new();
+        pool.insert(request);
+        pool.ready_for_validation();
+
+        let refused = anyhow::anyhow!("Zone 3 content binding mismatch");
+        assert!(!retry_after_sandbox_fault(&mut pool, &canonical, &refused));
+
+        // As the backend builds it: the fault is context on the real cause.
+        let fault = Err::<(), _>(std::io::Error::other("connection refused"))
+            .context(SandboxFault("Zone 3 sandbox request failed".into()))
+            .unwrap_err();
+        assert!(retry_after_sandbox_fault(&mut pool, &canonical, &fault));
+        assert!(pool.contains(&canonical));
     }
 }
 

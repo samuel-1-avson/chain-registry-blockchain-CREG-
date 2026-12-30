@@ -15,6 +15,9 @@ pub struct PendingEntry {
     pub attempt_count: u32,
     /// Set to true once the validator pipeline has picked this up.
     pub in_progress: bool,
+    /// Set by [`PendingPool::retry_later`]: do not pick this up before then.
+    /// Not persisted, so a restart retries at once.
+    pub retry_at: Option<DateTime<Utc>>,
 
     // === HYBRID ANALYSIS COMMITTEE (mandatory + voluntary support) ===
     /// Populated at admission. Contains the deterministically selected mandatory committee.
@@ -79,6 +82,7 @@ impl PendingPool {
                                 attempt_count: persisted.attempt_count,
                                 // Stuck in_progress entries become eligible again after restart.
                                 in_progress: false,
+                                retry_at: None,
                                 analysis_committee: persisted.analysis_committee,
                             },
                         );
@@ -199,6 +203,7 @@ impl PendingPool {
                 received_at: Utc::now(),
                 attempt_count: 0,
                 in_progress: false,
+                retry_at: None,
                 analysis_committee: None, // set later by admission or first processor
             },
         );
@@ -316,13 +321,36 @@ impl PendingPool {
         Ok(removed)
     }
 
-    /// Returns entries ready for validation (not in progress, or stuck > 5 min).
+    /// Keep a package whose validation could not run and offer it again after
+    /// `delay`. Returns the attempts used so far, or `None` when the package is
+    /// gone or has used all `max_attempts`.
+    pub fn retry_later(
+        &mut self,
+        canonical: &str,
+        max_attempts: u32,
+        delay: Duration,
+    ) -> Option<u32> {
+        let entry = self
+            .entries
+            .get_mut(canonical)
+            .filter(|entry| entry.attempt_count < max_attempts)?;
+        entry.in_progress = false;
+        entry.retry_at = Some(Utc::now() + delay);
+        let attempts = entry.attempt_count;
+        self.persist();
+        Some(attempts)
+    }
+
+    /// Returns entries ready for validation (not in progress, or stuck > 5 min)
+    /// that are not waiting for a retry.
     pub fn ready_for_validation(&mut self) -> Vec<PublishRequest> {
-        let cutoff = Utc::now() - Duration::minutes(5);
+        let now = Utc::now();
+        let cutoff = now - Duration::minutes(5);
         let eligible: Vec<_> = self
             .entries
             .values_mut()
             .filter(|e| !e.in_progress || e.received_at < cutoff)
+            .filter(|e| e.retry_at.is_none_or(|at| at <= now))
             .collect();
 
         if !eligible.is_empty() {
@@ -336,6 +364,7 @@ impl PendingPool {
             .into_iter()
             .map(|e| {
                 e.in_progress = true;
+                e.retry_at = None;
                 e.attempt_count += 1;
                 e.request.clone()
             })
@@ -403,6 +432,34 @@ mod tests {
         let pool = PendingPool::open(dir.path());
         assert!(pool.contains(canonical));
         assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn retry_later_waits_and_gives_up_after_the_last_attempt() {
+        let canonical = "npm:pkg@1.0.0";
+        let mut pool = PendingPool::new();
+        pool.insert(sample_request("pkg", "hash-a"));
+
+        assert_eq!(pool.ready_for_validation().len(), 1);
+        assert_eq!(
+            pool.retry_later(canonical, 2, Duration::minutes(1)),
+            Some(1)
+        );
+        assert!(pool.contains(canonical));
+        assert!(pool.ready_for_validation().is_empty(), "retry is not due");
+
+        // An entry older than the stuck-entry cutoff must still wait.
+        let entry = pool.entries.get_mut(canonical).unwrap();
+        entry.received_at = Utc::now() - Duration::minutes(10);
+        assert!(pool.ready_for_validation().is_empty(), "retry is not due");
+
+        pool.entries.get_mut(canonical).unwrap().retry_at = Some(Utc::now());
+        assert_eq!(pool.ready_for_validation().len(), 1);
+        assert_eq!(pool.retry_later(canonical, 2, Duration::minutes(1)), None);
+        assert_eq!(
+            pool.retry_later("npm:gone@1.0.0", 2, Duration::zero()),
+            None
+        );
     }
 
     #[test]

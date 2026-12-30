@@ -76,13 +76,18 @@ fn read_inbox_artifact(artifact_ref: &str, content_hash: &str) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+/// How long an AI agent replay waits for its turn. The agent has 45 s in total
+/// by default, so it is better told that the sandbox is busy.
+const REPLAY_QUEUE_LIMIT: Duration = Duration::from_secs(5);
+
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Run one package at a time, because runs share the network sinkhole. The
 /// time limit starts when the package's turn comes, not while it waits.
 async fn run_in_turn<T>(
     limit: Duration,
     run: impl Future<Output = T>,
 ) -> Result<T, tokio::time::error::Elapsed> {
-    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _turn = TURN.lock().await;
     tokio::time::timeout(limit, run).await
 }
@@ -197,7 +202,14 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                 bypass_cache: true,
                 ..SandboxConfig::default()
             };
-            let res = run_in_turn(
+            let Ok(_turn) = tokio::time::timeout(REPLAY_QUEUE_LIMIT, TURN.lock()).await else {
+                return ZoneResponse::Error {
+                    code: 503,
+                    message: "the sandbox is busy with another package; continue without a replay"
+                        .into(),
+                };
+            };
+            let res = tokio::time::timeout(
                 capped.saturating_add(Duration::from_secs(2)),
                 run_with_config(&pkg_id, &tarball, &manifest, config),
             )
@@ -452,6 +464,27 @@ mod tests {
         // The fourth run starts after 1.2 s, later than its own limit.
         let (a, b, c, d) = tokio::join!(run(), run(), run(), run());
         assert!([a, b, c, d].iter().all(Result::is_ok));
+    }
+
+    #[tokio::test]
+    async fn an_agent_replay_does_not_wait_behind_a_long_run() {
+        let _running = TURN.lock().await;
+        let tarball = b"package";
+        let replay = handle_sandbox_request(
+            ZoneId::AgentRunner,
+            ZoneRequest::RunSandboxReplay {
+                package_canonical: "npm:foo@1.0.0".into(),
+                content_hash: hex::encode(Sha256::digest(tarball)),
+                tarball_b64: zone_ipc::encode_b64(tarball),
+                manifest_json: serde_json::to_string(&PackageManifest::default()).unwrap(),
+                trigger_spec_json: serde_json::to_string(&TriggerSpecV1::default()).unwrap(),
+                timeout_secs: 10,
+            },
+        );
+        let response = tokio::time::timeout(Duration::from_secs(10), replay)
+            .await
+            .expect("the replay is refused well before the running package ends");
+        assert!(matches!(response, ZoneResponse::Error { code: 503, .. }));
     }
 
     #[test]

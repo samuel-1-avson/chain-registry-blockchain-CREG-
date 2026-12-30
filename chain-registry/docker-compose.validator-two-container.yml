@@ -6,6 +6,12 @@
 # Status: the startup check and package runs were tested on Ubuntu 24.04 with
 # throwaway keys. Do not move a live validator to it yet: the shipped build has not
 # run as an admitted validator. Packages are checked one at a time.
+#
+# Move every validator of a network at the same time. Only this setup records the
+# host names a package looks up, and that counts in the vote (DF004). Next to
+# validators on the single-container files, votes on the same package can differ
+# and miss the quorum.
+#
 # See docs/testnet-heal-evidence/2026-12-30-two-container-ubuntu/README.md.
 #
 # The two containers share only a Unix socket and an inbox for package files.

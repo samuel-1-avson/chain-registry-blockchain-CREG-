@@ -269,12 +269,17 @@ impl WitnessReplayBackend for Zone3WitnessReplayBackend {
             phase_plan_id: WITNESS_REPLAY_PHASE_PLAN_ID.to_string(),
             trigger_spec_json: Some(trigger_spec_json),
         };
-        let result = self
-            .client
-            .call(zone_ipc::next_request_id(), &request)
-            .await;
+        // Packages wait for this turn, so a silent sandbox must not hold it.
+        let result = tokio::time::timeout(
+            validator::sandbox_backend::ZONE3_RUN_TIMEOUT,
+            self.client.call(zone_ipc::next_request_id(), &request),
+        )
+        .await;
         let _ = std::fs::remove_file(&path);
-        match result.context("Zone 3 witness replay request failed")? {
+        match result
+            .context("Zone 3 witness replay did not finish in time")?
+            .context("Zone 3 witness replay request failed")?
+        {
             ZoneResponse::SandboxRunResult {
                 result_json,
                 content_hash: echoed_content_hash,

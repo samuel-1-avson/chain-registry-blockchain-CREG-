@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 /// Floor applied when overlaying chain-spec `vote_timeout_ms` onto
 /// `vote_timeout_secs`. Matches the behavioural-sandbox wall clock so a
-/// 10s spec timeout cannot expire while analysis is still running.
+/// 10s spec timeout cannot expire while analysis is still running. Time spent
+/// queueing for a separate sandbox container is added by the vote round.
 pub(crate) const MIN_SPEC_VOTE_TIMEOUT_SECS: u64 = 120;
 
 /// Empty/zero staking means chain-authoritative validator-set sync is off.
