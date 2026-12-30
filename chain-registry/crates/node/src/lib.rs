@@ -41,6 +41,7 @@ pub mod rate_limit;
 pub mod redact;
 pub mod revocation_gossip;
 pub mod rpc_failover;
+pub mod signing_gate;
 pub mod state;
 pub mod threshold_shares;
 pub mod validator_pipeline;

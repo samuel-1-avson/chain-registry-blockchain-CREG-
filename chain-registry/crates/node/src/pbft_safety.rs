@@ -274,7 +274,7 @@ impl PbftSigningJournal {
         let mut options = WriteOptions::default();
         options.set_sync(true);
         self.db
-            .put_opt(key, view_number.to_be_bytes().to_vec(), &options)
+            .put_opt(key, view_number.to_be_bytes(), &options)
             .context("sync durable certified PBFT view floor")?;
         Ok(())
     }

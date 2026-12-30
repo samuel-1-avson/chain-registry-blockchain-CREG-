@@ -1128,23 +1128,29 @@ impl NodeConfig {
     /// MAL-001: public validators (CREG_PUBLIC_VALIDATOR=true) must not run the
     /// behavioural-sandbox dev bypass and must use an isolated engine (nsjail, etc.).
     pub fn validate_mal001_public_validator(&self) -> Vec<String> {
-        if !self.is_validator {
-            return Vec::new();
-        }
-        if !creg_public_validator() {
-            return Vec::new();
-        }
+        self.mal001_public_validator_errors(
+            creg_public_validator(),
+            env_flag_sandbox("CREG_DEV_SANDBOX"),
+        )
+    }
 
-        let mut errors = Vec::new();
-        if env_flag_sandbox("CREG_DEV_SANDBOX") {
-            errors.push(
-                "MAL-001: CREG_DEV_SANDBOX=true is forbidden when CREG_PUBLIC_VALIDATOR=true — \
-                 public validators must run a real sandbox (nsjail). Use docker-compose.fleet-sandbox.yml \
-                 or unset CREG_PUBLIC_VALIDATOR for local-only dev."
-                    .into(),
-            );
+    /// Policy form of [`Self::validate_mal001_public_validator`] with explicit
+    /// inputs, shared with the fail-closed pre-vote gate so both activation
+    /// paths evaluate the same MAL-001 rule.
+    pub(crate) fn mal001_public_validator_errors(
+        &self,
+        public_validator: bool,
+        dev_sandbox_requested: bool,
+    ) -> Vec<String> {
+        if !self.is_validator || !public_validator || !dev_sandbox_requested {
+            return Vec::new();
         }
-        errors
+        vec![
+            "MAL-001: CREG_DEV_SANDBOX=true is forbidden when CREG_PUBLIC_VALIDATOR=true — \
+             public validators must run a real sandbox (nsjail). Use docker-compose.fleet-sandbox.yml \
+             or unset CREG_PUBLIC_VALIDATOR for local-only dev."
+                .into(),
+        ]
     }
 
     /// SBX-01 (P0-02): a validator must not hold the host Docker socket. The
@@ -1153,16 +1159,28 @@ impl NodeConfig {
     /// exists in this mount namespace, unless this is an explicit testnet lab
     /// opt-out (`CREG_TESTNET=true` and `CREG_ALLOW_DOCKER_SOCKET=true`).
     pub fn validate_no_docker_socket(&self) -> Vec<String> {
+        self.no_docker_socket_errors(
+            std::path::Path::new("/var/run/docker.sock").exists(),
+            &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+            env_flag_sandbox("CREG_ALLOW_DOCKER_SOCKET"),
+        )
+    }
+
+    /// Policy form of [`Self::validate_no_docker_socket`] with explicit mount
+    /// facts, shared with the fail-closed pre-vote gate.
+    pub(crate) fn no_docker_socket_errors(
+        &self,
+        docker_socket_present: bool,
+        mountinfo: &str,
+        allow_docker_socket_opt_out: bool,
+    ) -> Vec<String> {
         if !self.is_validator {
             return Vec::new();
         }
-        if self.is_testnet && env_flag_sandbox("CREG_ALLOW_DOCKER_SOCKET") {
+        if self.is_testnet && allow_docker_socket_opt_out {
             return Vec::new();
         }
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        if std::path::Path::new("/var/run/docker.sock").exists()
-            || mountinfo_has_docker_socket(&mountinfo)
-        {
+        if docker_socket_present || mountinfo_has_docker_socket(mountinfo) {
             return vec![
                 "SBX-01: the host Docker socket is present in this validator's mount \
                  namespace (/var/run/docker.sock). Remove the socket mount and the docker \
