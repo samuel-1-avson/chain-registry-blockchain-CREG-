@@ -16,8 +16,10 @@ exit.
   `creg evidence slash-proposal` builds a payload offline; Governance signers
   submit and vote with their own wallet tooling.
 - **No live submission without explicit maintainer approval for that specific**
-  evidence. An approved proposal executes immediately at the 2-of-3 threshold
-  (the deployed Governance has no timelock) and cannot be undone.
+  evidence. A slash cannot be undone once it executes. When that happens depends
+  on the deployed Governance contract (section 0, step 2): the R7 and R9.1
+  contracts execute at the threshold vote; current source queues the proposal
+  for at least 48 hours first.
 - Never act on `EquivocationEvidence::verify()` alone. The only accepted gate
   is `creg evidence verify-equivocation`, which also checks the accused's keys
   against certified validator-set history at the evidence height (for v2
@@ -30,9 +32,14 @@ exit.
    comparison described in whitepaper section 10 for those two contracts.
    The Phase 1 flow assumes the deployed `slashSeverity` / `slash` /
    `submit` / `vote` semantics match the source in `chain-registry/contracts/`;
-   any unexplained difference is a stop.
+   any unexplained difference is a stop. The execution delay is an expected
+   difference for R7 and R9.1 (step 2).
 2. Read `Governance.signerCount()` and `threshold()` with `eth_call` and
-   confirm they match the expected signer set. Read `Staking`s view of the
+   confirm they match the expected signer set. Read `timelockDelay()` as well.
+   A number is the delay in seconds between approval and `execute`; a revert
+   means the contract predates the delay and the threshold vote executes the
+   slash. The choice of call (section 3) and the final steps (section 6)
+   depend on it. Read `Staking`s view of the
    accused (section 3) the same way.
 3. Confirm the detecting node runs with `CREG_EQUIVOCATION_DETECTION=true`
    (`creg_equivocation_detection_enabled 1` in `/metrics`). Detection is
@@ -82,6 +89,14 @@ Read the tuple `Staking.validators(<eth_address>)` =
 | `Unbonding` | `slash(account, floor(stake * 30 / 100), slash_reason)` | `slashSeverity` percentages use *publisher* stake off the Active path, so it reverts for a pure unbonding validator |
 | `Withdrawn` / other | **Stop** | Nothing is slashable; record the incident only |
 
+**With an execution delay, use the exact-amount `slash` call for an `Active`
+accused too.** The accused can see the queued proposal and start unbonding
+before it executes, and `slashSeverity` then reverts. `slash` with an exact
+amount works in both states, and still increments `slashCount` if the accused
+is `Active` when it executes. The amount is fixed when you build the proposal:
+if another slash lands during the delay, it is no longer 30% of the remaining
+stake, and it reverts if it exceeds that stake.
+
 For the unbonding path, re-read `stake` immediately before submission (a prior
 slash changes the base) and compute the deadline: execution must land before
 `unbondingAt + UNBONDING_PERIOD` (14 days), after which the stake can be
@@ -92,8 +107,10 @@ withdrawn. Budget for the whole flow:
 | Detect → evidence file | seconds |
 | Preserve + two independent verifications | < 1 day |
 | Dedup check + build proposal | < 1 day |
-| Submit → threshold → execution (auto-executes, no timelock) | same day; proposals expire after the 3-day voting period |
-| **Total** | **≤ 3 days, ~11 days inside the unbonding deadline** |
+| Submit → threshold | same day; proposals expire after the 3-day voting period |
+| Threshold → execution | none on R7 and R9.1; 48 hours with the execution delay (governance can raise it to 3 days) |
+| **Total, no delay** | **≤ 3 days, ~11 days inside the unbonding deadline** |
+| **Total, 48-hour delay** | **≤ 5 days, ~9 days inside the unbonding deadline** |
 
 ## 4. Dedup check (mandatory)
 
@@ -103,21 +120,23 @@ slashes twice. Before building a proposal:
 1. Search `Staking` `Slashed` logs (`eth_getLogs`) for this account and check
    every `reason` against this evidence's `slash_reason`.
 2. Scan existing Governance proposals (`proposalCount`, `getProposal`) for a
-   description or call naming this `evidence_id`, including pending ones.
+   description or call naming this `evidence_id`, including pending and queued
+   ones (status 0 and 3).
 
 A hit means this offense was already handled (or is in flight): stop and
 reconcile instead of proposing again.
 
 ## 5. Build the proposal (offline)
 
-Active accused:
+Active accused, contract without an execution delay:
 
 ```bash
 creg evidence slash-proposal <evidence.json> \
   --spec <chain-spec.json> --history <history.json> --json > proposal.json
 ```
 
-Unbonding accused (30% computed from the stake read in section 3):
+Unbonding accused, or any accused when the contract has an execution delay (30%
+computed from the stake read in section 3):
 
 ```bash
 creg evidence slash-proposal <evidence.json> \
@@ -136,9 +155,16 @@ exactly `(eth_address, 2, slash_reason)` (severity) or
 1. Signer A calls `Governance.submit(target, call_data, description)` from
    `proposal.json` and records the proposal id.
 2. Each approving signer votes only after their own section 2 verification
-   and section 5 rebuild match. The second approval executes the slash in
-   the same transaction.
-3. Record proposal id and transaction hashes in the incident bundle.
+   and section 5 rebuild match. Without an execution delay, the second approval
+   executes the slash in the same transaction.
+3. With an execution delay, the second approval queues the proposal instead.
+   Read `Governance.getQueue(id)` = `(executeAfter, expiresAt, cancelVotes)`,
+   and re-read the accused's `stake` and `state` before `executeAfter`. If the
+   slash is no longer right, two signers call `voteCancel(id)`. Otherwise any
+   signer calls `execute(id)` as soon as `executeAfter` has passed; the
+   proposal expires 14 days later. A failed `execute` changes nothing and can be
+   tried again.
+4. Record proposal id and transaction hashes in the incident bundle.
 
 ## 7. Confirm the effect
 

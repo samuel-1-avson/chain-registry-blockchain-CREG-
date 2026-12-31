@@ -149,7 +149,7 @@ Live values below were read from the public API and the running containers on 20
 
 | Milestone | Status |
 |-----------|--------|
-| Sepolia contracts | Fresh Phase C deployment — addresses in [`phase-c/r7/chain-spec.json`](chain-registry/testnet/phase-c/r7/chain-spec.json) and [`deployment-manifest.json`](chain-registry/testnet/phase-c/deployment-manifest.json). Staking, Registry and ValidatorRewards predate the current source (the 2026-11-14 fixes are not deployed); Governance is the original 2-of-3 `Governance.sol` without a timelock |
+| Sepolia contracts | Fresh Phase C deployment — addresses in [`phase-c/r7/chain-spec.json`](chain-registry/testnet/phase-c/r7/chain-spec.json) and [`deployment-manifest.json`](chain-registry/testnet/phase-c/deployment-manifest.json). Staking, Registry and ValidatorRewards predate the current source (the 2026-11-14 fixes are not deployed); Governance is the original 2-of-3 `Governance.sol` without the execution delay that the source now has |
 | Validator set | Seven voting validators (5-of-7 PBFT), grown from four through automatic admission and certified transitions at heights 22–24, plus four non-voting observers. **All operated by the maintainer**, with concentrated hosting: real finality, but not independent Byzantine fault tolerance |
 | Real sandbox engine | Done (Tier 2 nsjail with seccomp-BPF and a digest-pinned rootfs; no development bypass) |
 | Public API | Serves R7 at finalized h23 (blocks 21–23 on 2026-11-26/27; no blocks while idle — 24 blocks total); 11 packages (8 revoked in September, 3 verified internal test packages); validator-set sync `synced`, cursor at L1 block 12,249,217 (read 2026-12-01) |

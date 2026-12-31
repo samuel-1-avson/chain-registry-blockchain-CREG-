@@ -115,6 +115,15 @@ contract StakingFuzzTest is Test {
         assertEq(staking.stakedBalance(publisher), 0);
     }
 
+    /// Approve a proposal, wait out the governance delay and execute it.
+    function _approveAndExecute(uint256 id) internal {
+        vm.prank(GOV_SIGNER);
+        governance.vote(id, true);
+        vm.warp(block.timestamp + governance.timelockDelay());
+        vm.prank(GOV_SIGNER);
+        governance.execute(id);
+    }
+
     // ── Fuzz: Validator stake ─────────────────────────────────────────────────
 
     function testFuzz_ValidatorStakeApplyAndApprove(uint96 amount) public {
@@ -133,8 +142,7 @@ contract StakingFuzzTest is Test {
             abi.encodeCall(staking.approveValidator, (validator)),
             "Approve validator"
         );
-        vm.prank(GOV_SIGNER);
-        governance.vote(0, true);
+        _approveAndExecute(0);
 
         assertTrue(staking.isActiveValidator(validator));
     }
@@ -157,8 +165,7 @@ contract StakingFuzzTest is Test {
             abi.encodeCall(staking.approveValidator, (validator)),
             "Approve"
         );
-        vm.prank(GOV_SIGNER);
-        governance.vote(0, true);
+        _approveAndExecute(0);
 
         vm.prank(validator);
         staking.initiateUnbonding();
@@ -186,8 +193,7 @@ contract StakingFuzzTest is Test {
             abi.encodeCall(staking.approveValidator, (validator)),
             "Approve"
         );
-        vm.prank(GOV_SIGNER);
-        governance.vote(0, true);
+        _approveAndExecute(0);
 
         vm.prank(validator);
         staking.initiateUnbonding();
@@ -221,8 +227,7 @@ contract StakingFuzzTest is Test {
                 abi.encodeCall(staking.approveValidator, (val)),
                 string.concat("Approve ", vm.toString(i))
             );
-            vm.prank(GOV_SIGNER);
-            governance.vote(i, true);
+            _approveAndExecute(i);
         }
 
         assertEq(staking.activeValidatorCount(), countBefore + joinCount);

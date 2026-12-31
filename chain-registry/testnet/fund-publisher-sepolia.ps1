@@ -124,6 +124,11 @@ if ($useGovernance) {
     & $cast send $gov "vote(uint256,bool)" $proposalId true --private-key $signerKey --rpc-url $RpcUrl
     if ($LASTEXITCODE -ne 0) { throw "governance vote failed" }
     Start-Sleep -Seconds 3
+    . (Join-Path $PSScriptRoot "governance-proposal.ps1")
+    if (-not (Write-GovernanceOutcome -Cast $cast -Governance $gov -ProposalId $proposalId -RpcUrl $RpcUrl)) {
+        Write-Host "The publisher has not received any CREG yet." -ForegroundColor Yellow
+        exit 0
+    }
 } else {
     Write-Host "From:      $deployer" -ForegroundColor Cyan
     Write-Host "Mode:      transfer" -ForegroundColor DarkGray

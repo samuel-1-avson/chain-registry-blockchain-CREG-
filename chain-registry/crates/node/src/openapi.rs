@@ -1170,6 +1170,11 @@ pub mod paths {
     pub async fn bridge_anchors() {}
 
     /// Governance proposal list mirrored from Governance.sol via L1 eth_call.
+    ///
+    /// `status` is `active`, `queued`, `executed` or `cancelled`. A `queued`
+    /// proposal is approved but not executed; it carries `execute_after` and
+    /// `expires_at` (Unix seconds). Contracts deployed before the execution
+    /// delay never report `queued`.
     #[utoipa::path(
         get,
         path = "/v1/governance/proposals",
@@ -1212,13 +1217,17 @@ pub mod paths {
             (status = 401, description = "Missing or invalid operator credentials", body = ApiError),
             (status = 403, description = "CREG_GOVERNANCE_KEY is not a contract signer", body = ApiError),
             (status = 404, description = "Proposal does not exist", body = ApiError),
-            (status = 409, description = "Proposal already executed or cancelled", body = ApiError),
+            (status = 409, description = "Proposal already approved, executed or cancelled", body = ApiError),
             (status = 503, description = "Operator ACL, signer key, or L1 RPC unavailable", body = ApiError),
         ),
     )]
     pub async fn governance_vote() {}
 
-    /// Approval vote that triggers Governance.sol auto-execute at threshold.
+    /// Execute an approved Governance.sol proposal once its delay has passed.
+    ///
+    /// Contracts deployed before the execution delay have no separate execute
+    /// step. For those this casts an approval vote, which executes the proposal
+    /// if it reaches the threshold.
     #[utoipa::path(
         post,
         path = "/v1/operator/governance/proposals/{id}/execute",
@@ -1226,11 +1235,11 @@ pub mod paths {
         security(("OperatorKey" = []), ("OperatorBearer" = [])),
         params(("id" = u64, Path, description = "Proposal id")),
         responses(
-            (status = 200, description = "L1 approval vote accepted; execution is automatic at threshold", body = Object),
+            (status = 200, description = "Proposal executed or, on a contract without the delay, L1 approval vote accepted", body = Object),
             (status = 401, description = "Missing or invalid operator credentials", body = ApiError),
             (status = 403, description = "CREG_GOVERNANCE_KEY is not a contract signer", body = ApiError),
             (status = 404, description = "Proposal does not exist", body = ApiError),
-            (status = 409, description = "Proposal already executed or cancelled", body = ApiError),
+            (status = 409, description = "Proposal not approved yet, still waiting, expired, already executed or cancelled, or its call failed", body = ApiError),
             (status = 503, description = "Operator ACL, signer key, or L1 RPC unavailable", body = ApiError),
         ),
     )]

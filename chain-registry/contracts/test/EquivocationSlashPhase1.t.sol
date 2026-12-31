@@ -70,14 +70,25 @@ contract EquivocationSlashPhase1Test is Test {
         (, s,,,,) = staking.validators(who);
     }
 
-    /// Submit + approve a Governance proposal (2-of-3 auto-executes).
-    function _executeProposal(bytes memory callData, string memory description) internal {
+    /// Submit + approve a Governance proposal (2-of-3 queues it).
+    function _queueProposal(bytes memory callData, string memory description)
+        internal
+        returns (uint256 id)
+    {
         vm.prank(signer1);
-        uint256 id = governance.submit(address(staking), callData, description);
+        id = governance.submit(address(staking), callData, description);
         vm.prank(signer1);
         governance.vote(id, true);
         vm.prank(signer2);
         governance.vote(id, true);
+    }
+
+    /// Approve a Governance proposal, wait out the delay and execute it.
+    function _executeProposal(bytes memory callData, string memory description) internal {
+        uint256 id = _queueProposal(callData, description);
+        vm.warp(block.timestamp + governance.timelockDelay());
+        vm.prank(signer1);
+        governance.execute(id);
     }
 
     function _severityCalldata(string memory reason) internal view returns (bytes memory) {
@@ -95,17 +106,15 @@ contract EquivocationSlashPhase1Test is Test {
     function test_governanceProposal_criticalSlashExecutes() public {
         uint256 epochBefore = staking.validatorSetEpoch();
 
-        vm.prank(signer1);
-        uint256 id = governance.submit(
-            address(staking), _severityCalldata(REASON_1), "ADR-016 equivocation slash"
-        );
-        vm.prank(signer1);
-        governance.vote(id, true);
-        // The second approval executes; the slash event fires in that call.
+        uint256 id = _queueProposal(_severityCalldata(REASON_1), "ADR-016 equivocation slash");
+        assertEq(_valStake(val), VAL_STAKE, "approval alone must not slash");
+
+        // After the delay any signer executes; the slash event fires in that call.
+        vm.warp(block.timestamp + governance.timelockDelay());
         vm.expectEmit(true, false, false, true, address(staking));
         emit Staking.Slashed(val, 30e18, REASON_1);
-        vm.prank(signer2);
-        governance.vote(id, true);
+        vm.prank(signer3);
+        governance.execute(id);
 
         assertEq(_valStake(val), 70e18, "Critical must take 30% of validator stake");
         assertEq(_valSlashCount(val), 1, "slashCount must increment");
@@ -174,6 +183,42 @@ contract EquivocationSlashPhase1Test is Test {
         vm.prank(address(governance));
         vm.expectRevert(Staking.InsufficientStake.selector);
         staking.slash(val, 1, REASON_2);
+    }
+
+    /// The delay gives the accused time to start unbonding. That makes a queued
+    /// `slashSeverity` fail, while an exact-amount `slash` lands in both states
+    /// and still counts as an offense on an Active validator. The runbook
+    /// therefore always builds the exact-amount call.
+    function test_accusedCanDodgeAQueuedSeveritySlash_butNotAnExactOne() public {
+        uint256 amount = (VAL_STAKE * 30) / 100;
+        bytes memory exactCall = abi.encodeWithSignature(
+            "slash(address,uint256,string)", val, amount, REASON_1
+        );
+        uint256 severityId = _queueProposal(_severityCalldata(REASON_1), "by severity");
+        uint256 exactId = _queueProposal(exactCall, "exact amount");
+
+        vm.prank(val);
+        staking.initiateUnbonding();
+        vm.warp(block.timestamp + governance.timelockDelay());
+
+        vm.prank(signer1);
+        vm.expectRevert(Governance.ExecutionFailed.selector);
+        governance.execute(severityId);
+        assertEq(_valStake(val), VAL_STAKE, "the severity slash was dodged");
+
+        vm.prank(signer1);
+        governance.execute(exactId);
+        assertEq(_valStake(val), VAL_STAKE - amount, "the exact slash still lands");
+    }
+
+    function test_exactAmountSlashCountsAsAnOffenseWhileActive() public {
+        bytes memory exactCall = abi.encodeWithSignature(
+            "slash(address,uint256,string)", val, (VAL_STAKE * 30) / 100, REASON_1
+        );
+        _executeProposal(exactCall, "exact amount");
+        assertEq(_valStake(val), 70e18);
+        assertEq(_valSlashCount(val), 1, "same offense count as slashSeverity");
+        assertTrue(staking.isActiveValidator(val));
     }
 
     /// Known procedural hazard (ADR-016 phase 1): Governance has no

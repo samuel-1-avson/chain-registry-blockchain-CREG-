@@ -1,8 +1,10 @@
 # Submit and Co-Sign Governance Proposal (2-of-3 Multisig)
 #
-# Enables decentralized execution under the 2-of-3 threshold:
+# Collects the 2-of-3 approvals:
 # 1. Signer A submits the proposal and votes 'true' (1/2 approvals)
-# 2. Signer B votes 'true' (2/2 approvals -> triggers automatic execution)
+# 2. Signer B votes 'true' (2/2 approvals -> the proposal is queued)
+# After the execution delay, run execute-governance-proposal.ps1. Governance contracts
+# deployed before the delay existed execute at step 2.
 #
 # Usage:
 #   .\testnet\submit-and-vote-governance.ps1 `
@@ -28,6 +30,7 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $scriptDir
 Set-Location $repoRoot
+. (Join-Path $scriptDir "governance-proposal.ps1")
 
 $env:FOUNDRY_DISABLE_NIGHTLY_WARNING = "1"
 $toolsCast = Join-Path $scriptDir ".tools\foundry\cast.exe"
@@ -75,7 +78,7 @@ $proposerAddr = (& $cast wallet address --private-key $ProposerKey 2>&1 | Out-St
 $cosignerAddr = (& $cast wallet address --private-key $CoSignerKey 2>&1 | Out-String).Trim()
 
 Write-Host ""
-Write-Host "=== Governance 2-of-3 Proposal Execution ===" -ForegroundColor Cyan
+Write-Host "=== Governance 2-of-3 Proposal Approval ===" -ForegroundColor Cyan
 Write-Host "Governance Contract : $GovAddr"
 Write-Host "Target Contract     : $Target"
 Write-Host "Description         : $Description"
@@ -110,18 +113,15 @@ Write-Host "  -> Signer A approved (1/2 threshold reached)" -ForegroundColor Dar
 
 Start-Sleep -Seconds 3
 
-# 4. Vote from Signer B (Approval: 2 -> Auto-Execute)
+# 4. Vote from Signer B (Approval: 2 -> threshold)
 Write-Host "Step 3: Signer B co-signing & voting 'true' on proposal #$propId..." -ForegroundColor Cyan
 & $cast send $GovAddr "vote(uint256,bool)" $propId.ToString() true `
     --private-key $CoSignerKey --rpc-url $RpcUrl | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Signer B co-sign failed" }
-Write-Host "  -> Signer B approved (2/2 threshold reached -> EXECUTED!)" -ForegroundColor Green
+Write-Host "  -> Signer B approved (2/2 threshold reached)" -ForegroundColor DarkGray
 
 Start-Sleep -Seconds 3
 
-# 5. Check proposal status
-$propInfo = (& $cast call $GovAddr "getProposal(uint256)(address,string,uint256,uint8,uint256,uint256)" $propId.ToString() --rpc-url $RpcUrl 2>&1 | Out-String).Trim()
+# 5. Report what the approvals achieved
 Write-Host ""
-Write-Host "Proposal Execution Result:" -ForegroundColor Cyan
-Write-Host $propInfo
-Write-Host "[SUCCESS] Proposal #$propId successfully co-signed and executed under 2-of-3 threshold!" -ForegroundColor Green
+Write-GovernanceOutcome -Cast $cast -Governance $GovAddr -ProposalId $propId -RpcUrl $RpcUrl | Out-Null
