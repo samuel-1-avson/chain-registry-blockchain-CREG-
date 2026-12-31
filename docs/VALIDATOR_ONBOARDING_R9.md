@@ -23,6 +23,7 @@ Read it together with the two canonical references:
 | Signed chain spec | `https://spec.testnet.cregnet.dev/r9/chain-spec.json` |
 | Public API / explorer | `https://api.testnet.cregnet.dev` / `https://explorer.testnet.cregnet.dev` |
 | Node image (pinned digest) | `ghcr.io/samuel-1-avson/creg-node@sha256:18b3f59b9c852cbc56bbf38cc24877a541e7f1a0036ee63d10b29fc9b54f5d6d` (R9.1 build, tag `r9.1-8ff7851`) |
+| Kubo image (pinned digest) | `ipfs/kubo:v0.43.2@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b` |
 | Current validator set | 5 validators (4 in the signed genesis spec + `r9-val-5` admitted by certified transition) |
 | Signature scheme | Hybrid **Ed25519 + ML-DSA-44**; the signed spec sets `hybrid_signature_activation_height = 1`, so hybrid signatures are mandatory at every height |
 | Spec trust anchor | Pinned in the node build; the genesis hash must match the value above. Do not edit or re-sign the published chain spec. |
@@ -87,7 +88,7 @@ of an R7 endpoint.
 
 | Requirement | Guidance |
 | --- | --- |
-| OS / runtime | Linux x86_64; Docker Engine; persistent data directory. Pin the node image by digest, not a mutable tag (Kubo `ipfs/kubo:latest` in the pilot should be pinned by digest too). |
+| OS / runtime | Linux x86_64; Docker Engine; persistent data directory. Pin the node and Kubo images by digest, as listed above, never by a mutable tag such as `latest`. |
 | CPU / RAM / disk | The live GCP fleet uses `e2-standard-2` instances (2 vCPU, 8 GB RAM). The legacy checklist recommends 4 vCPU / 8 GB for headroom. Use a 50 GB+ SSD and leave space for snapshots and scanner databases. |
 | Network | Stable public IP; inbound **TCP 9001** for libp2p (the R9.1 P2P listen is `/ip4/0.0.0.0/tcp/9001`). Keep node RPC/gRPC/operator ports private: bind `CREG_LISTEN` to loopback or private interface, use a firewall, and never expose the operator API or port **8081** to the public internet. The public edge TLS proxy is operator-managed. |
 | Time sync | NTP/chrony active and healthy; consensus deadlines and certificate timestamps depend on it. |

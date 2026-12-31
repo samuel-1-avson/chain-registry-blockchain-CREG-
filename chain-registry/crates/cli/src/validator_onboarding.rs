@@ -194,6 +194,10 @@ pub struct NetworkAdmissionSummary {
     pub validator_set_epoch: Option<u64>,
     #[serde(default)]
     pub rpc_error: Option<String>,
+    /// Set when the node could not read its certified validator set. Membership,
+    /// approval and quorum fields are then unknown, not false.
+    #[serde(default)]
+    pub authority_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -278,6 +282,37 @@ pub struct AdmissionStatusReport {
     pub network: NetworkAdmissionSummary,
     #[serde(default)]
     pub applicants: Vec<AdmissionProgressView>,
+}
+
+impl AdmissionStatusReport {
+    /// Why this report says nothing about membership, if it doesn't.
+    pub(crate) fn authority_issue(&self) -> Option<String> {
+        self.network.authority_error.as_ref().map(|error| {
+            format!(
+                "the node cannot read its certified validator set, so membership and approvals are unknown: {error}"
+            )
+        })
+    }
+
+    /// The progress of one validator identity, if the node lists it. Fails when
+    /// the node cannot tell who is a member.
+    fn progress_of(
+        &self,
+        node_id: &str,
+        ed25519_pubkey: &str,
+    ) -> std::result::Result<Option<AdmissionProgressView>, String> {
+        if let Some(issue) = self.authority_issue() {
+            return Err(issue);
+        }
+        Ok(self
+            .applicants
+            .iter()
+            .find(|entry| {
+                entry.node_id == node_id
+                    && entry.ed25519_pubkey.eq_ignore_ascii_case(ed25519_pubkey)
+            })
+            .cloned())
+    }
 }
 
 #[derive(Deserialize)]
@@ -1061,15 +1096,11 @@ async fn status(
                 }
             }
             report
-                .applicants
-                .iter()
-                .find(|entry| {
-                    entry.node_id == identity.node_id
-                        && entry
-                            .ed25519_pubkey
-                            .eq_ignore_ascii_case(&identity.ed25519_pubkey)
+                .progress_of(&identity.node_id, &identity.ed25519_pubkey)
+                .unwrap_or_else(|reason| {
+                    admission_unavailable_reason = Some(reason);
+                    None
                 })
-                .cloned()
         }
         Err(Some(StatusCode::NOT_FOUND)) => {
             admission_unavailable_reason = Some(
@@ -1082,15 +1113,8 @@ async fn status(
     };
     let local_view = match &local_admission_res {
         Some(Ok(report)) => report
-            .applicants
-            .iter()
-            .find(|entry| {
-                entry.node_id == identity.node_id
-                    && entry
-                        .ed25519_pubkey
-                        .eq_ignore_ascii_case(&identity.ed25519_pubkey)
-            })
-            .cloned(),
+            .progress_of(&identity.node_id, &identity.ed25519_pubkey)
+            .unwrap_or_default(),
         _ => None,
     };
     let admission = merge_admission_progress(net_view, local_view);
@@ -1621,6 +1645,7 @@ pub async fn show_status(
     }
 
     let report: AdmissionStatusReport = resp.error_for_status()?.json().await?;
+    let authority_issue = report.authority_issue();
     if json {
         let out = serde_json::json!({
             "node_url": network.as_str(),
@@ -1629,6 +1654,11 @@ pub async fn show_status(
             "local_health": local_health_json,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
+    }
+    if let Some(issue) = authority_issue {
+        bail!("{}: {issue}", network.as_str().trim_end_matches('/'));
+    }
+    if json {
         return Ok(());
     }
 
@@ -2203,6 +2233,72 @@ mod tests {
 
         enrollment.abort();
         server.abort();
+    }
+
+    /// Serve a report from a node that cannot read its certified validator set.
+    /// It lists the applicant as an outsider only because membership is unknown.
+    async fn serve_report_without_authority(node_id: &str, pubkey: &str) -> Url {
+        let report = json!({
+            "local_node": { "node_id": "v1", "is_validator": true, "admission_signer_configured": true },
+            "network": {
+                "chain_id": "creg-r9-testnet-2026-12-21",
+                "tip_height": 5,
+                "finalized_height": 5,
+                "active_validators": 4,
+                "authority_error": "cannot parse validator-set-history.json"
+            },
+            "applicants": [{
+                "applicant": "0x1111111111111111111111111111111111111111",
+                "node_id": node_id,
+                "ed25519_pubkey": pubkey,
+                "stage": "awaiting_l1_approvals",
+                "stage_reason": "Not certified"
+            }]
+        });
+        let node = Router::new().route(
+            "/v1/public/validator/admission-status",
+            get(move || {
+                let report = report.clone();
+                async move { Json(report) }
+            }),
+        );
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", mock.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(mock, node).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn status_fails_when_the_node_cannot_read_its_certified_set() {
+        let url = serve_report_without_authority("fixture-validator", "aa").await;
+        for json in [false, true] {
+            let error = show_status(Some(url.as_str()), None, None, None, json)
+                .await
+                .expect_err("unknown membership must not look like a successful check");
+            assert!(
+                error.to_string().contains("validator-set-history.json"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn admission_progress_is_unknown_without_certified_authority() {
+        let mut report = AdmissionStatusReport {
+            applicants: vec![AdmissionProgressView {
+                node_id: "fixture-validator".into(),
+                ed25519_pubkey: "AA".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let found = report.progress_of("fixture-validator", "aa").unwrap();
+        assert_eq!(found.unwrap().node_id, "fixture-validator");
+        assert!(report.progress_of("someone-else", "aa").unwrap().is_none());
+
+        report.network.authority_error = Some("cannot parse validator-set-history.json".into());
+        let reason = report.progress_of("fixture-validator", "aa").unwrap_err();
+        assert!(reason.contains("validator-set-history.json"), "{reason}");
     }
 
     #[tokio::test]
