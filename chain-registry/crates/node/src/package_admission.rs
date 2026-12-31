@@ -101,6 +101,8 @@ impl std::fmt::Display for PublisherAdmissionError {
 impl std::error::Error for PublisherAdmissionError {}
 
 /// Compute the hybrid analysis committee at admission time for consistent mandatory set across nodes.
+/// `validator_set` must be the set blocks at the next height are checked against
+/// (`verification_set_at`): a block whose committee names another set is refused.
 pub fn compute_analysis_committee_at_admission(
     validator_set: &common::ValidatorSet,
     canonical: &str,
@@ -297,11 +299,9 @@ pub fn verify_analysis_committee_assignment(
 /// Update validator performance scores based on contributions to a finalized package.
 /// Called from the pipeline after a package reaches Verified.
 ///
-/// This is the mechanism that makes "resources-based" selection work in practice:
-/// nodes that consistently deliver timely, correct, high-quality analysis (i.e. have
-/// the actual compute/bandwidth/resources to run the full pipeline) get higher
-/// performance_score and therefore higher probability of being selected into future
-/// mandatory committees.
+/// Nodes that consistently deliver timely, correct, high-quality analysis get a
+/// higher performance_score. The change is local and lasts until the next
+/// validator-set sync; committee selection uses the scores in the signed set.
 ///
 /// The calculation is deterministic because it is derived from on-chain data
 /// (final signatures, committee membership, outcome).
@@ -621,11 +621,7 @@ pub async fn admit_publish_request(
                 tracing::error!("Weak-subjectivity checkpoint configuration rejected: {error}");
                 None
             }
-        }
-        .filter(|snapshot| {
-            snapshot.validator_set_hash
-                == common::canonical_validator_set_hash(&state.validator_set)
-        });
+        };
         let committee = match certified {
             Some(snapshot) => {
                 // Verification derives the expected selection randomness from
@@ -659,13 +655,30 @@ pub async fn admit_publish_request(
                     anchor_randomness,
                 )
             }
-            None => compute_analysis_committee_at_admission(
-                &state.validator_set,
-                &canonical,
-                &request.content_hash,
-                tip,
-                recent_vrf,
-            ),
+            None => {
+                // Blocks are checked against this set, not the in-memory one,
+                // whose scores change with every package block.
+                let authority = match crate::validator_set_history::verification_set_at(
+                    &state.config.data_dir,
+                    next_height,
+                    &state.validator_set_bootstrap,
+                ) {
+                    Ok(authority) => authority,
+                    Err(error) => {
+                        state.pending_pool.remove(&canonical);
+                        return Err(AdmissionError::Storage(format!(
+                            "Validator set for block {next_height} is unavailable: {error}"
+                        )));
+                    }
+                };
+                compute_analysis_committee_at_admission(
+                    &authority,
+                    &canonical,
+                    &request.content_hash,
+                    tip,
+                    recent_vrf,
+                )
+            }
         };
         if crate::validator_set_history::certified_committees_required()
             && committee.validator_snapshot_certificate_hash.is_empty()
@@ -1938,6 +1951,272 @@ rule TestMaliciousPayload {{
             1,
             "for 1 validator test, committee size should be 1"
         );
+        Ok(())
+    }
+
+    /// Four active validators, as the shipped build needs for a block quorum.
+    fn four_validators() -> (Vec<SigningKey>, common::ValidatorSet) {
+        let keys: Vec<_> = (0..4).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let validators = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| common::Validator {
+                id: format!("v{index}"),
+                alias: format!("v{index}"),
+                pubkey: hex::encode(key.verifying_key().as_bytes()),
+                eth_address: format!("0x{index:040x}"),
+                stake: 100,
+                reputation: 100,
+                status: "active".into(),
+                performance_score: 500,
+                contribution_count: 0,
+                pq_pubkey: None,
+            })
+            .collect();
+        (keys, common::ValidatorSet::new(validators))
+    }
+
+    async fn use_validator_set(state: &SharedState, set: &common::ValidatorSet) {
+        let mut s = state.write().await;
+        s.validator_set_bootstrap = set.clone();
+        s.set_validator_set(set.clone());
+    }
+
+    /// What `on_block_committed` does to the in-memory set when a block holds
+    /// a package, until the next validator-set sync restores it.
+    async fn change_scores_like_a_block(state: &SharedState) {
+        let mut s = state.write().await;
+        let before = common::canonical_validator_set_hash(&s.validator_set);
+        let votes: Vec<_> = (0..3)
+            .map(|index| common::ValidatorSignature {
+                validator_id: format!("v{index}"),
+                vote: common::ValidatorVote::Approve,
+                ..Default::default()
+            })
+            .collect();
+        update_performance_scores(
+            &mut s.validator_set,
+            &votes,
+            &common::AnalysisCommittee::default(),
+            true,
+            0,
+        );
+        assert_ne!(
+            common::canonical_validator_set_hash(&s.validator_set),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_after_a_package_block_uses_the_set_blocks_are_checked_against(
+    ) -> anyhow::Result<()> {
+        let _guard = env_lock().lock().await;
+        let rules = tempfile::tempdir()?;
+        write_rules(rules.path(), 5)?;
+        let _rules = EnvRestore::set("CREG_YARA_RULES_DIR", rules.path().display().to_string());
+        let payload = make_tarball("index.js", "module.exports = () => 'safe';")?;
+        let ipfs_url = spawn_mock_ipfs(payload.clone(), StatusCode::OK).await;
+        let (state, _tempdir) = make_test_state(1, ipfs_url).await?;
+        let (_keys, set) = four_validators();
+        use_validator_set(&state, &set).await;
+        change_scores_like_a_block(&state).await;
+
+        let request = signed_request(&payload, common::sha256_hex(&payload), "bafyscores");
+        admit_for_test(&state, request).await?;
+
+        let s = state.read().await;
+        let committee = s.pending_pool.get_committee("npm:test@1.0.0").unwrap();
+        assert_eq!(
+            committee.validator_snapshot_hash,
+            common::canonical_validator_set_hash(&set),
+            "a block holding this package would be refused"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admission_after_a_package_block_keeps_the_certified_snapshot() -> anyhow::Result<()> {
+        let _guard = env_lock().lock().await;
+        let rules = tempfile::tempdir()?;
+        write_rules(rules.path(), 5)?;
+        let _rules = EnvRestore::set("CREG_YARA_RULES_DIR", rules.path().display().to_string());
+        let _required = EnvRestore::set("CREG_REQUIRE_CERTIFIED_COMMITTEES", "true");
+        let payload = make_tarball("index.js", "module.exports = () => 'safe';")?;
+        let ipfs_url = spawn_mock_ipfs(payload.clone(), StatusCode::OK).await;
+        let (state, tempdir) = make_test_state(1, ipfs_url).await?;
+        let (keys, set) = four_validators();
+        use_validator_set(&state, &set).await;
+        let set_hash = common::canonical_validator_set_hash(&set);
+        let mut snapshot = common::AuthenticatedValidatorSetSnapshot {
+            schema_version: common::VALIDATOR_SNAPSHOT_SCHEMA_VERSION,
+            effective_from_height: 1,
+            previous_block_hash: state.read().await.chain.tip_hash()?,
+            previous_validator_set_hash: set_hash.clone(),
+            validators: set.clone(),
+            validator_set_hash: set_hash.clone(),
+            transition_signatures: vec![],
+        };
+        let message = common::validator_set_transition_message(&snapshot);
+        for (index, key) in keys.iter().enumerate() {
+            snapshot
+                .transition_signatures
+                .push(common::ValidatorSetTransitionSignature {
+                    validator_id: format!("v{index}"),
+                    validator_pubkey: hex::encode(key.verifying_key().as_bytes()),
+                    signature: hex::encode(key.sign(message.as_bytes()).to_bytes()),
+                    pq_signature: None,
+                });
+        }
+        crate::validator_set_history::record_authenticated(tempdir.path(), snapshot, &set, None)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        change_scores_like_a_block(&state).await;
+
+        let request = signed_request(&payload, common::sha256_hex(&payload), "bafycertified");
+        admit_for_test(&state, request).await?;
+
+        let s = state.read().await;
+        let committee = s.pending_pool.get_committee("npm:test@1.0.0").unwrap();
+        assert!(!committee.validator_snapshot_certificate_hash.is_empty());
+        assert_eq!(committee.validator_snapshot_hash, set_hash);
+        Ok(())
+    }
+
+    /// Store block 1 with this package, signed by three of the four validators.
+    async fn commit_in_block(
+        state: &SharedState,
+        request: &PublishRequest,
+        keys: &[SigningKey],
+        set: &common::ValidatorSet,
+    ) -> anyhow::Result<()> {
+        let mut s = state.write().await;
+        let parent = s.chain.get_block_by_height(0)?.unwrap();
+        let tx = common::Transaction::Publish(common::ChainRecord {
+            id: request.id.clone(),
+            content_hash: request.content_hash.clone(),
+            ipfs_cid: request.ipfs_cid.clone(),
+            publisher_pubkey: request.publisher_pubkey.clone(),
+            status: PackageStatus::Verified,
+            ..Default::default()
+        });
+        let active: Vec<_> = set
+            .validators
+            .iter()
+            .map(|validator| consensus::vrf::VrfValidator {
+                id: validator.id.clone(),
+                pubkey: validator.pubkey.clone(),
+                vrf_output: None,
+                vrf_proof: None,
+            })
+            .collect();
+        let mut block = common::Block {
+            header: common::BlockHeader {
+                height: 1,
+                prev_hash: parent.hash(),
+                merkle_root: common::merkle_root(std::slice::from_ref(&tx)),
+                proposer_id: consensus::vrf::select_proposer_deterministic(&active, &parent.hash())
+                    .unwrap(),
+                timestamp: chrono::Utc::now(),
+                validator_set_hash: common::canonical_validator_set_hash(set),
+                vrf_output: None,
+                vrf_proof: None,
+                view_number: 0,
+                view_change_certificate: vec![],
+                status_root: None,
+            },
+            transactions: vec![tx],
+            pbft_signatures: vec![],
+        };
+        let message = consensus::pbft::pbft_signature_message("commit", &block.hash());
+        block.pbft_signatures = keys
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(index, key)| common::BlockSignature {
+                validator_id: format!("v{index}"),
+                pubkey: hex::encode(key.verifying_key().as_bytes()),
+                signature: hex::encode(key.sign(message.as_bytes()).to_bytes()),
+                pq_signature: None,
+            })
+            .collect();
+        s.chain.insert_block(&block)?;
+        s.on_block_committed(&block);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pipeline_stops_waiting_for_votes_once_the_package_is_in_a_block() -> anyhow::Result<()>
+    {
+        const CANONICAL: &str = "npm:test@1.0.0";
+        let _guard = env_lock().lock().await;
+        let rules = tempfile::tempdir()?;
+        write_rules(rules.path(), 5)?;
+        let _rules = EnvRestore::set("CREG_YARA_RULES_DIR", rules.path().display().to_string());
+        let _sandbox = EnvRestore::set("CREG_DEV_SANDBOX", "true");
+        let _testnet = EnvRestore::set("CREG_TESTNET", "true");
+        let _osv = EnvRestore::set("CREG_OSV_LIVE_FALLBACK", "false");
+        let payload = make_tarball("index.js", "module.exports = () => 'safe';")?;
+        let ipfs_url = spawn_mock_ipfs(payload.clone(), StatusCode::OK).await;
+        let (state, _tempdir) = make_test_state(1, ipfs_url).await?;
+        let (keys, set) = four_validators();
+        use_validator_set(&state, &set).await;
+        {
+            let mut s = state.write().await;
+            s.config.is_validator = true;
+            s.config.node_id = "v0".into();
+            s.config.validator_privkey = Some(hex::encode(keys[0].to_bytes()).into());
+            s.config.vote_timeout_secs = 60;
+        }
+        let request = signed_request(&payload, common::sha256_hex(&payload), "bafywaiting");
+        admit_for_test(&state, request.clone()).await?;
+
+        let (tx_out, mut finalized) = tokio::sync::mpsc::channel(4);
+        let (sender, _commands) = tokio::sync::mpsc::channel(64);
+        let pipeline = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let p2p = crate::p2p::P2PHandle { sender };
+                crate::validator_pipeline::tick(state, &tx_out, p2p, None).await
+            }
+        });
+        // This validator has voted and now waits for the other three.
+        tokio::time::timeout(std::time::Duration::from_secs(40), async {
+            while state.read().await.package_round(CANONICAL).is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        commit_in_block(&state, &request, &keys, &set).await?;
+        assert!(
+            state.read().await.package_round(CANONICAL).is_none(),
+            "storing the block clears the votes"
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), pipeline)
+            .await
+            .expect("the validator must not wait for votes that no longer matter")??;
+        assert!(finalized.try_recv().is_err(), "nothing left to publish");
+        Ok(())
+    }
+
+    /// A quarantined package keeps its chain record when it is submitted
+    /// again. Its new vote round must not end because of that record.
+    #[tokio::test]
+    async fn a_package_submitted_again_still_waits_for_votes() -> anyhow::Result<()> {
+        use crate::validator_pipeline::retired_by_a_block;
+        const CANONICAL: &str = "npm:test@1.0.0";
+        let (state, _tempdir) = make_test_state(1, "http://127.0.0.1:1".into()).await?;
+        let (keys, set) = four_validators();
+        use_validator_set(&state, &set).await;
+        let hash = common::sha256_hex(b"payload");
+        let request = signed_request(b"payload", hash.clone(), "bafyagain");
+        assert!(!retired_by_a_block(&*state.read().await, CANONICAL, &hash));
+
+        commit_in_block(&state, &request, &keys, &set).await?;
+        let mut s = state.write().await;
+        assert!(retired_by_a_block(&s, CANONICAL, &hash));
+        assert!(!retired_by_a_block(&s, CANONICAL, "other content"));
+        s.pending_pool.insert_durable(request)?;
+        assert!(!retired_by_a_block(&s, CANONICAL, &hash));
         Ok(())
     }
 

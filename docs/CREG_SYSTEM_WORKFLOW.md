@@ -1210,7 +1210,7 @@ The **target-scale** design (classroom example: 10,000 validators) replaces full
 - At finalization (after `update_performance_scores` credits the package's contributions), the full `AnalysisCommittee` object — including `performance_bias` and a `member_performance_at_finalization` map (validator_id → performance_score at that exact moment) — is captured and stored inside `ChainRecord.analysis_committee`.
 - The legacy scalar fields (`analysis_committee_size`, `analysis_selection_seed`, etc.) are still written for compatibility. `ChainRecord.get_analysis_committee()` reconstructs a (partial) object from scalars for old records.
 - **Stake + Reputation + Performance weighting**: `score / stake / reputation / performance_score`. Higher observed success/timeliness/evidence quality (i.e. nodes with sufficient resources) produce smaller weighted values → earlier position in the mandatory list.
-  - `performance_score` is updated on every verified package (simple moving average + small bonus for mandatory work + timeliness + quality).
+  - `performance_score` is updated on every verified package (simple moving average + small bonus for mandatory work + timeliness + quality). The update is local to each node and lasts until its next validator-set sync. Committee selection uses the scores in the signed validator set, which every node shares.
   - Old contributions decay (×0.985 after >5 contributions) so recent behavior dominates.
   - Successful L1 reward emission gives an additional small boost.
 - **Cap** limits any single eth_address to at most 4 slots in the mandatory list.
