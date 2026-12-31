@@ -113,7 +113,7 @@ fn http_vote_fanout_peers(peers: &[String], enabled: bool) -> Option<Vec<String>
     Some(urls)
 }
 
-async fn tick(
+pub(crate) async fn tick(
     state: Arc<RwLock<NodeState>>,
     tx_out: &FinalizedTxSender,
     p2p_handle: crate::p2p::P2PHandle,
@@ -155,6 +155,19 @@ async fn tick(
         }
     }
     Ok(())
+}
+
+/// Whether a stored block already holds this package, so its vote round has
+/// nothing left to decide. Storing the block retires the pending entry and
+/// clears the votes. Both signs are needed: a quarantined package keeps its
+/// chain record when it is submitted again, but is pending then.
+pub(crate) fn retired_by_a_block(state: &NodeState, canonical: &str, content_hash: &str) -> bool {
+    !state.pending_pool.contains(canonical)
+        && matches!(
+            state.chain.get_package(canonical),
+            Ok(Some(record)) if record.content_hash == content_hash
+                && record.status != common::PackageStatus::Pending
+        )
 }
 
 /// How long a vote round stays open. With a separate sandbox container each
@@ -358,15 +371,14 @@ async fn process_package(
     // the recorded committee but ineligible for the expensive analysis.
     let committee = match admitted_committee {
         Some(committee) => committee,
-        None => {
-            compute_hybrid_committee(
-                &state,
-                &canonical,
-                &req.content_hash,
-                assigned_validator_count,
-            )
-            .await
-        }
+        None => match compute_hybrid_committee(&state, &canonical, &req.content_hash).await {
+            Ok(committee) => committee,
+            Err(error) => {
+                tracing::error!("No validator set to assign {}: {}", canonical, error);
+                cleanup(&state, &canonical).await;
+                return;
+            }
+        },
     };
     // A committee that claims a transition certificate must be reproducible
     // from that exact persisted certificate. Do not fall back to the mutable
@@ -778,6 +790,7 @@ async fn process_package(
     let mut hold_reason: Option<String> = None;
     // Why an approved round is still waiting for its approval certificate.
     let mut approval_wait: Option<String> = None;
+    let mut already_in_a_block = false;
 
     // Get committee for hybrid quorum
     let mut committee = {
@@ -795,6 +808,10 @@ async fn process_package(
         let mut sign_hold = false;
         {
             let sr = state.read().await;
+            if retired_by_a_block(&sr, &canonical, &req.content_hash) {
+                already_in_a_block = true;
+                break;
+            }
             // Only ever extended: peers may still have a package queued that
             // has already left this node's pool.
             let other_pending = sr.pending_pool.len().saturating_sub(1);
@@ -980,6 +997,12 @@ async fn process_package(
 
         tokio::time::sleep(tokio::time::Duration::from_millis(VOTE_POLL_MS)).await;
         i += 1;
+    }
+
+    if already_in_a_block {
+        tracing::info!("{canonical} is already in a block; no longer waiting for votes");
+        cleanup(&state, &canonical).await;
+        return;
     }
 
     let Some(decision) = decision else {
@@ -1420,8 +1443,7 @@ async fn compute_hybrid_committee(
     state: &Arc<RwLock<NodeState>>,
     canonical: &str,
     content_hash: &str,
-    _total_validators: usize,
-) -> common::AnalysisCommittee {
+) -> Result<common::AnalysisCommittee, String> {
     let s = state.read().await;
     let tip = s.chain.tip_hash().unwrap_or_default();
     let recent_vrf = s
@@ -1430,13 +1452,21 @@ async fn compute_hybrid_committee(
         .ok()
         .flatten()
         .and_then(|b| b.header.vrf_output.clone());
+    // The set blocks are checked against, as at admission.
+    let authority = crate::validator_set_history::verification_set_at(
+        &s.config.data_dir,
+        s.chain.tip_height().unwrap_or(0).saturating_add(1),
+        &s.validator_set_bootstrap,
+    )?;
     // Delegate to the canonical admission-time implementation (which now includes stake-weighting + cap + VRF seed)
-    crate::package_admission::compute_analysis_committee_at_admission(
-        &s.validator_set,
-        canonical,
-        content_hash,
-        tip,
-        recent_vrf,
+    Ok(
+        crate::package_admission::compute_analysis_committee_at_admission(
+            &authority,
+            canonical,
+            content_hash,
+            tip,
+            recent_vrf,
+        ),
     )
 }
 
