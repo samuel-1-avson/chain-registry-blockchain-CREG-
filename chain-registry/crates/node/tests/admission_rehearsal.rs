@@ -387,6 +387,7 @@ async fn spawn_rehearsal_node(
         is_validator,
         admission_auto_activate,
         is_testnet: true,
+        ipfs_url: "http://127.0.0.1:5001".into(),
         block_interval_secs: 1,
         validator_set: bootstrap.clone(),
         ..Default::default()
@@ -534,9 +535,11 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
         .with_env_filter("info,node::consensus_admission=info,consensus::pbft=info")
         .try_init();
 
-    // Testnet lab rehearsal: explicit SBX-01 opt-out so candidate activation is
-    // not blocked on hosts whose mount namespace exposes the Docker socket.
+    // Testnet lab rehearsal: explicit SBX-01 and MAL-001 opt-outs so candidate
+    // activation is not blocked on hosts whose mount namespace exposes the
+    // Docker socket or that have no isolated sandbox engine.
     std::env::set_var("CREG_ALLOW_DOCKER_SOCKET", "true");
+    std::env::set_var("CREG_DEV_SANDBOX", "true");
 
     // 1. Start real Anvil & deploy compiled CregToken + Staking contracts
     let anvil = spawn_anvil().await;
@@ -690,6 +693,12 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
         staking_addr,
     )
     .await;
+    {
+        // The pre-vote gate refuses a candidate without seeds and sync peers.
+        let mut applicant = applicant_node.state.write().await;
+        applicant.config.p2p_seeds = vec![validators[0].p2p_multiaddr.clone()];
+        applicant.config.peers = vec![validators[0].http_url.clone()];
+    }
 
     // Form connected P2P mesh
     let v1_addr: libp2p::Multiaddr = validators[0].p2p_multiaddr.parse().unwrap();

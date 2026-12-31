@@ -50,7 +50,7 @@
     },
     {
       "path": "docker-compose.validator.yml",
-      "sha256": "4f38bd1db8a80691972967bd4f5496cf558de6e893adfa608d1c08e24b351e60"
+      "sha256": "c3819494e56ca397ef31c67866bca13498a1bbbadc8a6e45bf886be2a3d6bd67"
     },
     {
       "path": "docker-compose.yml",

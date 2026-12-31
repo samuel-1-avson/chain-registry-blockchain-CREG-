@@ -151,7 +151,7 @@ An operator can collect Sepolia approvals from the wallets that already hold act
 | `CREG_NODE_ID` | Your registered node ID |
 | `CREG_CHAIN_ID` | `creg-r9-testnet-2026-12-21` (adopted from the signed spec) |
 | `CREG_TESTNET` | `true` |
-| `CREG_DEV_SANDBOX` | **unset or `false`** — never `true` on a public validator |
+| `CREG_DEV_SANDBOX` | **unset or `false`** — never `true` on a public validator. The published image refuses to sign without an isolated sandbox |
 | `CREG_CHAIN_SPEC_URL` | Signed spec, e.g. `https://spec.testnet.cregnet.dev/r9/chain-spec.json` |
 | `CREG_SPEC_SIGNING_PUBKEY` | **Build-time pin only** (`build.rs` / `option_env`). Runtime env is ignored. Confirm the binary was built with `3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01` |
 | `CREG_P2P_SEEDS` | At least one dialable multiaddr (`CREG_VALIDATOR_P2P_SEEDS` is the fallback name) |

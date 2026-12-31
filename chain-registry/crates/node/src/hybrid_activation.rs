@@ -221,6 +221,46 @@ pub enum LocalKeyStatus {
     NotEnrolled,
 }
 
+/// [`check_local_pq_key`] for the seeds in `config` and the validator set
+/// certified for `next_height`. Startup and in-process activation both run it
+/// before a node signs.
+pub(crate) fn check_configured_pq_key(
+    config: &crate::config::NodeConfig,
+    next_height: u64,
+    bootstrap: &common::ValidatorSet,
+) -> anyhow::Result<LocalKeyStatus> {
+    // During a rotation the certified set decides which seed signs. Select it
+    // on a copy; the runtime set refresh does the same for the live config.
+    let mut config = config.clone();
+    let Some(ed25519) = config
+        .validator_signing_keys()
+        .map_err(anyhow::Error::msg)?
+        .map(|keys| keys.ed25519.public_key().to_hex())
+    else {
+        return Ok(LocalKeyStatus::NotInAuthority);
+    };
+    let authority =
+        crate::validator_set_history::verification_set_at(&config.data_dir, next_height, bootstrap)
+            .map_err(anyhow::Error::msg)?;
+    let certified = authority
+        .validators
+        .iter()
+        .find(|validator| validator.pubkey.eq_ignore_ascii_case(&ed25519))
+        .and_then(|validator| validator.pq_pubkey.as_deref());
+    config
+        .select_validator_pq_seed(certified)
+        .map_err(anyhow::Error::msg)?;
+    let derived = config
+        .validator_signing_keys()
+        .map_err(anyhow::Error::msg)?
+        .and_then(|keys| keys.hybrid)
+        .as_ref()
+        .and_then(common::validator_signature::validator_mldsa44_pubkey_hex);
+    check_local_pq_key(&authority, &ed25519, derived.as_deref())
+        .map_err(anyhow::Error::msg)
+        .context("ADR-017 ML-DSA-44 key check against certified validator-set history")
+}
+
 /// Compare this validator's ML-DSA-44 key with the one certified for it in
 /// `authority` (the validator set at `tip + 1` from certified history).
 pub fn check_local_pq_key(

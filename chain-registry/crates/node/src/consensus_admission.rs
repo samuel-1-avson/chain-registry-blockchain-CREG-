@@ -1457,15 +1457,16 @@ fn certified_candidate(s: &crate::NodeState) -> anyhow::Result<Option<(String, u
 /// active PBFT validator once its certified transition is anchored to the local
 /// canonical chain.
 pub async fn try_activate_candidate_validator(state: &SharedState) -> anyhow::Result<bool> {
-    {
+    let is_testnet = {
         let s = state.read().await;
         if certified_candidate(&s)?.is_none() {
             return Ok(false);
         }
-    }
+        s.config.is_testnet
+    };
     // Asking the sandbox container can take seconds, so collect the gate's
     // facts before taking the write lock, then check the candidate again.
-    let facts = crate::signing_gate::host_pre_vote_facts().await;
+    let facts = crate::signing_gate::host_pre_vote_facts(is_testnet).await;
     let mut s = state.write().await;
     let Some((validator_pubkey, tip_height)) = certified_candidate(&s)? else {
         return Ok(false);
@@ -1481,6 +1482,15 @@ pub async fn try_activate_candidate_validator(state: &SharedState) -> anyhow::Re
             "candidate validator activation refused by pre-vote security gate: {}",
             gate_errors.join("; ")
         );
+    }
+
+    if s.config.vote_v4_activation_height.is_some() {
+        crate::hybrid_activation::check_configured_pq_key(
+            &s.config,
+            tip_height.saturating_add(1),
+            &s.validator_set_bootstrap,
+        )
+        .context("candidate validator activation refused")?;
     }
 
     let activation_height = crate::validator_set_history::load_checked(&s.config.data_dir)?
@@ -4582,7 +4592,7 @@ mod tests {
         let keys: Vec<_> = (1u8..=5)
             .map(|seed| SigningKey::from_bytes(&[seed; 32]))
             .collect();
-        let all_validators: Vec<_> = keys
+        let mut all_validators: Vec<_> = keys
             .iter()
             .enumerate()
             .map(|(i, k)| {
@@ -4593,6 +4603,10 @@ mod tests {
                 )
             })
             .collect();
+        let certified_pq_seed = [0xcc; 32];
+        all_validators[4].pq_pubkey = common::validator_signature::validator_mldsa44_pubkey_hex(
+            &common::crypto::SigningKey::hybrid_from_seeds(&keys[4].to_bytes(), &certified_pq_seed),
+        );
         let bootstrap = common::ValidatorSet::new(all_validators[..4].to_vec());
         let candidate = &all_validators[4];
         let candidate_priv = hex::encode(keys[4].to_bytes());
@@ -4642,7 +4656,9 @@ mod tests {
                 is_validator: false,
                 admission_auto_activate: true,
                 validator_privkey: Some(candidate_priv.into()),
-                ..Default::default()
+                vote_v4_activation_height: Some(100),
+                validator_pq_seed: Some("bb".repeat(32).into()),
+                ..crate::signing_gate::candidate_test_config()
             },
             p2p_status: crate::P2PStatus::default(),
             bridge_status: crate::BridgeStatus::default(),
@@ -4705,7 +4721,7 @@ mod tests {
         // gate. With a failing public-validator sandbox posture, activation is
         // refused and the node stays a non-signing observer.
         let mut denied_facts = crate::signing_gate::PreVoteGateFacts::isolated_test_default();
-        denied_facts.public_validator = true;
+        denied_facts.env.public_validator = true;
         denied_facts.sandbox = Some(validator::sandbox::SandboxStatus {
             engine: "nsjail".into(),
             isolated: false,
@@ -4725,6 +4741,22 @@ mod tests {
             assert!(!s.config.is_validator);
             assert!(s.chain.pbft_safety_journal().is_err());
             assert_eq!(s.validator_set.validators.len(), 4);
+        }
+
+        // The certified set names another ML-DSA-44 key for this candidate, so
+        // its peers would reject every hybrid vote it signs.
+        let refused = try_activate_candidate_validator(&state).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| format!("{error:#}").contains("ML-DSA-44")),
+            "a candidate with the wrong ML-DSA-44 key must not activate: {refused:?}"
+        );
+        {
+            let mut s = state.write().await;
+            assert!(!s.config.is_validator);
+            assert!(s.chain.pbft_safety_journal().is_err());
+            s.config.validator_pq_seed = Some(hex::encode(certified_pq_seed).into());
         }
 
         // With the gate clean, the certified candidate activates exactly once.
