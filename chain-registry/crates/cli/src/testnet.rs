@@ -142,6 +142,11 @@ pub async fn status(node_url: Option<&str>) -> Result<()> {
                         "telemetry endpoint /v1/public/validator/admission-status not yet deployed (HTTP 404)"
                             .yellow()
                     );
+                } else if adm_resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                    println!(
+                        "  Admission: {}",
+                        crate::validator_onboarding::MEMBERSHIP_UNKNOWN.yellow()
+                    );
                 }
             }
         }

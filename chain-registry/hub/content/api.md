@@ -35,7 +35,17 @@ Public health (no auth): `GET /v1/health` and `GET /v1/public/health`.
 | GET | `/v1/public/packages/:canonical` | Package metadata |
 | GET | `/v1/public/blocks` | Paginated blocks |
 | GET | `/v1/public/blocks/:height` | Block by height |
+| GET | `/v1/public/transactions/:canonical` | Latest transaction about a package, namespace or validator id |
+| GET | `/v1/public/addresses/:address` | Validator identity and activity counts of an EVM address |
+| GET | `/v1/public/addresses/:address/transactions` | Its transactions and proposed blocks, newest first (`limit` up to 500; `scan` narrows to the newest blocks) |
+| GET | `/v1/public/validators/:address` | Validator profile, by EVM address or node id |
+| GET | `/v1/public/validator/admission-status` | Admission progress (`applicant` and `node_id` filter it) |
+| GET | `/v1/public/search` | Search by height, hash, address or package name (`q`) |
 | GET | `/v1/public/consensus/hybrid-activation` | Scheduled hybrid-signature activation height, and whether 2f+1 active validators have an ML-DSA-44 key (ADR-017) |
+
+Transaction, address and validator lookups cover the whole chain. They read an index that is updated with every block, and `indexed_height` in address and profile responses is the block it is complete to. If the index does not reach the tip, transaction and address lookups answer `503` with code `chain_index_unavailable`. A validator profile then has `"indexed_height": null` and no proposals. Search answers `"truncated": true` when it gave up before it found enough matches or had checked every package name, and when the index does not reach the tip.
+
+A validator counts as active (`in_active_set`) only when the certified validator set names it. When a node cannot read that set, the validator profile and admission-status routes answer `503` with code `membership_authority_unavailable`. Treat membership as **unknown** then, not as "not a member".
 
 Publisher and validator routes require the appropriate credentials — see Swagger for auth headers and request bodies.
 

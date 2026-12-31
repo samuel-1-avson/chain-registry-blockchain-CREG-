@@ -14,6 +14,7 @@
 // closed. `set_at` / `authenticated_at` remain observational only and must
 // not be used for sync, committee, or admission decisions.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -620,6 +621,40 @@ pub fn latest_certified_transition(
         .max_by_key(|cert| cert.effective_from_height))
 }
 
+/// A validator identity in the form certified activations are compared in.
+pub fn activation_key(node_id: &str, pubkey: &str, evm_address: &str) -> (String, String, String) {
+    (
+        node_id.to_string(),
+        pubkey.trim().trim_start_matches("0x").to_ascii_lowercase(),
+        evm_address.trim().to_ascii_lowercase(),
+    )
+}
+
+/// Return the earliest certified transition height of every identity that was
+/// an active member, by [`activation_key`].
+pub fn certified_activation_heights(
+    data_dir: &Path,
+) -> anyhow::Result<HashMap<(String, String, String), u64>> {
+    let mut heights = HashMap::new();
+    for certificate in load_checked(data_dir)?
+        .into_iter()
+        .filter_map(|entry| entry.certificate)
+    {
+        for validator in &certificate.validators.validators {
+            if common::validator_status_is_active(&validator.status) {
+                heights
+                    .entry(activation_key(
+                        &validator.id,
+                        &validator.pubkey,
+                        &validator.eth_address,
+                    ))
+                    .or_insert(certificate.effective_from_height);
+            }
+        }
+    }
+    Ok(heights)
+}
+
 /// Return the earliest certified transition height at which `(node_id, pubkey, evm_address)`
 /// appears as an active member.
 pub fn certified_activation_height_for(
@@ -628,21 +663,10 @@ pub fn certified_activation_height_for(
     pubkey: &str,
     evm_address: &str,
 ) -> anyhow::Result<Option<u64>> {
-    let snapshots = load_checked(data_dir)?;
-    let normalized_pk = pubkey.trim().trim_start_matches("0x").to_ascii_lowercase();
-    let normalized_evm = evm_address.trim().to_ascii_lowercase();
-    Ok(snapshots
-        .into_iter()
-        .filter_map(|entry| entry.certificate)
-        .find(|cert| {
-            cert.validators.validators.iter().any(|validator| {
-                validator.id == node_id
-                    && validator.pubkey.to_ascii_lowercase() == normalized_pk
-                    && validator.eth_address.to_ascii_lowercase() == normalized_evm
-                    && common::validator_status_is_active(&validator.status)
-            })
-        })
-        .map(|cert| cert.effective_from_height))
+    let heights = certified_activation_heights(data_dir)?;
+    Ok(heights
+        .get(&activation_key(node_id, pubkey, evm_address))
+        .copied())
 }
 
 /// Return the certified transition targeting `tip_height + 1` anchored to `tip_hash`, if any.

@@ -13,7 +13,7 @@ use axum::{
 };
 use common::{
     sign_tree_head, validator_identity_registration_message, PackageStatus, PublishRequest,
-    Transaction, ValidatorIdentity, ValidatorVote,
+    ValidatorIdentity, ValidatorVote,
 };
 use futures::{future::join_all, StreamExt};
 use k256::ecdsa::{RecoveryId, Signature as K256Signature, VerifyingKey as K256VerifyingKey};

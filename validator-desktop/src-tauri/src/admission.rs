@@ -1141,4 +1141,32 @@ mod tests {
             "https://api.testnet.cregnet.dev/v1/public/validator/admission-status?node_id=a+b%26c"
         );
     }
+
+    #[test]
+    fn a_node_without_membership_authority_is_never_read_as_no_application() {
+        // The node answers 503 while it cannot read its certified validator set.
+        let unavailable = || Ok((503, Vec::new()));
+        let local = obs(AdmissionSource::LocalNode, 1, unavailable());
+        assert!(matches!(
+            local.outcome,
+            ObservationOutcome::Unavailable { .. }
+        ));
+        let public = obs(AdmissionSource::PublicObserver, 2, unavailable());
+        let view = reconcile(target(), local.clone(), public, None, Vec::new());
+        assert_eq!(view.state, AdmissionState::Unavailable);
+        assert!(view.selected.is_none());
+
+        // The other source still decides when it can.
+        let public = obs(
+            AdmissionSource::PublicObserver,
+            2,
+            Ok((
+                200,
+                report(23, vec![applicant("active_voting", KEY, WALLET)]),
+            )),
+        );
+        let view = reconcile(target(), local, public, None, Vec::new());
+        assert_eq!(view.selected_source, Some(AdmissionSource::PublicObserver));
+        assert_eq!(view.state, AdmissionState::Applicant);
+    }
 }

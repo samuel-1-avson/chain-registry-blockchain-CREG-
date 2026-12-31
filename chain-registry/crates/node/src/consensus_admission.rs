@@ -262,7 +262,7 @@ pub struct L1TxRecord {
     pub last_error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, utoipa::ToSchema)]
 pub struct StageTimings {
     pub started_at_ms: Option<i64>,
     pub l1_quorum_reached_at_ms: Option<i64>,
@@ -336,7 +336,7 @@ struct CachedL1Applicant {
     l1_issue: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct NetworkAdmissionSummary {
     pub chain_id: String,
     pub tip_height: u64,
@@ -348,11 +348,12 @@ pub struct NetworkAdmissionSummary {
     pub rpc_error: Option<String>,
     /// Present when the certified validator-set authority could not be read;
     /// certified membership and quorum fields are then unavailable, not false.
+    /// The HTTP routes answer 503 instead of such a report.
     #[serde(default)]
     pub authority_error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LocalNodeAdmissionSummary {
     pub node_id: String,
     pub is_validator: bool,
@@ -365,7 +366,7 @@ pub struct LocalNodeAdmissionSummary {
     pub admission_signer_issue: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AdmissionProgressView {
     pub applicant: String,
     pub node_id: String,
@@ -395,7 +396,7 @@ pub struct AdmissionProgressView {
     pub timings: StageTimings,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AdmissionStatusReport {
     pub local_node: LocalNodeAdmissionSummary,
     pub network: NetworkAdmissionSummary,
@@ -427,6 +428,20 @@ struct PersistedAdmissionState {
     timings: HashMap<String, StageTimings>,
     #[serde(default)]
     first_finalized_votes: HashMap<String, u64>,
+    #[serde(default)]
+    first_vote_index: FirstVoteIndex,
+}
+
+/// How far canonical blocks were searched for first finalized votes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct FirstVoteIndex {
+    /// Every block up to this height was searched, on the chain that has
+    /// `last_indexed_block_hash` there.
+    last_indexed_vote_height: u64,
+    /// Empty when nothing was searched yet.
+    last_indexed_block_hash: String,
+    /// The certified validators the search was for and found no vote of.
+    awaiting: Vec<FinalizedVoteIndexTarget>,
 }
 
 #[derive(Default)]
@@ -438,6 +453,7 @@ struct StoreData {
     tx_records: HashMap<String, L1TxRecord>,
     timings: HashMap<String, StageTimings>,
     first_finalized_votes: HashMap<String, u64>,
+    first_vote_index: FirstVoteIndex,
     local_signer_status: LocalAdmissionSignerStatus,
     cached_l1: CachedL1Snapshot,
     signer_override: Option<Option<chain_registry_secrets::SecretString>>,
@@ -489,6 +505,7 @@ impl AttestationStore {
                         data.tx_records = persisted.tx_records;
                         data.timings = persisted.timings;
                         data.first_finalized_votes = persisted.first_finalized_votes;
+                        data.first_vote_index = persisted.first_vote_index;
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -556,6 +573,7 @@ impl AttestationStore {
             tx_records: data.tx_records.clone(),
             timings: data.timings.clone(),
             first_finalized_votes: data.first_finalized_votes.clone(),
+            first_vote_index: data.first_vote_index.clone(),
         };
         match serde_json::to_vec_pretty(&persisted) {
             Ok(bytes) => {
@@ -757,24 +775,25 @@ impl AttestationStore {
         }
     }
 
-    async fn record_first_vote(&self, applicant: &str, height: u64) {
-        let key = applicant.to_ascii_lowercase();
+    /// Save the outcome of one first-vote search.
+    async fn save_first_votes(&self, votes: HashMap<String, u64>, index: FirstVoteIndex) {
         let mut g = self.inner.lock().await;
-        let changed = match g.first_finalized_votes.get(&key) {
-            Some(&prev) if prev <= height => false,
-            _ => {
-                g.first_finalized_votes.insert(key, height);
-                true
+        if g.first_finalized_votes == votes && g.first_vote_index == index {
+            return;
+        }
+        for applicant in votes.keys() {
+            if g.first_finalized_votes.contains_key(applicant) {
+                continue;
             }
-        };
-        if changed {
-            let entry = g.timings.entry(applicant.to_ascii_lowercase()).or_default();
+            let entry = g.timings.entry(applicant.clone()).or_default();
             if entry.first_vote_observed_at_ms.is_none() {
                 entry.first_vote_observed_at_ms = Some(now_ms());
                 entry.recompute_durations();
             }
-            self.persist_locked(&g);
         }
+        g.first_finalized_votes = votes;
+        g.first_vote_index = index;
+        self.persist_locked(&g);
     }
 
     async fn set_local_signer_status(&self, status: LocalAdmissionSignerStatus) {
@@ -2437,6 +2456,7 @@ async fn auto_tick(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FinalizedVoteIndexTarget {
     applicant: String,
     node_id: String,
@@ -2444,41 +2464,68 @@ struct FinalizedVoteIndexTarget {
     from_height: u64,
 }
 
-/// Background-only first-vote indexer. Scans canonical blocks for currently
-/// certified validators and records the earliest finalized PBFT vote in the
-/// attestation store so admission-status GETs only read the cache.
-pub(crate) async fn index_finalized_votes(state: &SharedState, store: &AttestationStore) {
-    let (data_dir, bootstrap, tip_height) = {
+/// Background-only first-vote indexer. Searches canonical blocks for the
+/// earliest finalized PBFT vote of each currently certified validator and
+/// keeps it in the attestation store, so admission-status GETs only read the
+/// cache.
+///
+/// A block is read once: the store remembers how far it searched and for whom,
+/// so a validator that never votes costs only the new blocks. Earlier blocks
+/// are read again for a validator certified behind that point, and after a
+/// reorganization below it. Returns the number of blocks read.
+pub(crate) async fn index_finalized_votes(state: &SharedState, store: &AttestationStore) -> u64 {
+    let (mut votes, mut index) = {
+        let g = store.inner.lock().await;
+        (g.first_finalized_votes.clone(), g.first_vote_index.clone())
+    };
+    let (data_dir, bootstrap, tip_height, tip_hash, searched_hash) = {
         let s = state.read().await;
         let Ok(tip_height) = s.chain.tip_height() else {
-            return;
+            return 0;
+        };
+        let (Ok(Some(tip_hash)), Ok(searched_hash)) = (
+            s.chain.block_hash_at(tip_height),
+            s.chain.block_hash_at(index.last_indexed_vote_height),
+        ) else {
+            return 0;
         };
         (
             s.config.data_dir.clone(),
             s.validator_set_bootstrap.clone(),
             tip_height,
+            tip_hash,
+            searched_hash,
         )
     };
     if tip_height == 0 {
-        return;
+        return 0;
     }
-    let authority = match crate::validator_set_history::verification_set_at(
+    if searched_hash.as_ref() != Some(&index.last_indexed_block_hash) {
+        // Another branch won, or this store predates the index.
+        votes.clear();
+        index = FirstVoteIndex::default();
+    }
+    let loaded = crate::validator_set_history::verification_set_at(
         &data_dir,
         tip_height.saturating_add(1),
         &bootstrap,
-    ) {
-        Ok(authority) => authority,
+    )
+    .and_then(|authority| {
+        let activations = crate::validator_set_history::certified_activation_heights(&data_dir)
+            .map_err(|error| error.to_string())?;
+        Ok((authority, activations))
+    });
+    let (authority, activations) = match loaded {
+        Ok(loaded) => loaded,
         Err(error) => {
             tracing::debug!(%error, "first-vote index skipped: membership authority unavailable");
-            return;
+            return 0;
         }
     };
-    let cached_votes = {
-        let g = store.inner.lock().await;
-        g.first_finalized_votes.clone()
-    };
+
+    // Certified validators without a known vote, and where to resume for each.
     let mut seen = std::collections::HashSet::new();
-    let mut targets: Vec<FinalizedVoteIndexTarget> = Vec::new();
+    let mut awaiting: Vec<(FinalizedVoteIndexTarget, u64)> = Vec::new();
     for validator in authority
         .validators
         .iter()
@@ -2492,67 +2539,92 @@ pub(crate) async fn index_finalized_votes(state: &SharedState, store: &Attestati
         .normalized();
         if !identity.is_complete()
             || identity.evm_address.parse::<Address>().is_err()
-            || cached_votes.contains_key(&identity.evm_address)
             || !seen.insert(identity.evm_address.clone())
         {
             continue;
         }
-        let from_height = crate::validator_set_history::certified_activation_height_for(
-            &data_dir,
-            &identity.node_id,
-            &identity.ed25519_pubkey,
-            &identity.evm_address,
-        )
-        .ok()
-        .flatten()
-        .unwrap_or(0);
-        targets.push(FinalizedVoteIndexTarget {
+        let from_height = activations
+            .get(&crate::validator_set_history::activation_key(
+                &identity.node_id,
+                &identity.ed25519_pubkey,
+                &identity.evm_address,
+            ))
+            .copied()
+            .unwrap_or(0);
+        // A vote below the activation height was cast under an earlier
+        // certificate; the status report does not count it.
+        if votes
+            .get(&identity.evm_address)
+            .is_some_and(|height| *height >= from_height)
+        {
+            continue;
+        }
+        let target = FinalizedVoteIndexTarget {
             applicant: identity.evm_address,
             node_id: identity.node_id,
             ed25519_pubkey: identity.ed25519_pubkey,
             from_height,
-        });
-    }
-    if targets.is_empty() {
-        return;
-    }
-    let min_height = targets
-        .iter()
-        .map(|target| target.from_height)
-        .min()
-        .unwrap_or(1)
-        .max(1);
-    if min_height > tip_height {
-        return;
-    }
-
-    let mut discovered: HashMap<String, u64> = HashMap::new();
-    for height in min_height..=tip_height {
-        let signatures = {
-            let s = state.read().await;
-            match s.chain.get_block_by_height(height) {
-                Ok(Some(block)) => block.pbft_signatures,
-                _ => continue,
-            }
         };
-        for target in &targets {
-            if height < target.from_height || discovered.contains_key(&target.applicant) {
-                continue;
-            }
-            if signatures.iter().any(|sig| {
-                sig.validator_id == target.node_id
-                    && sig.pubkey.eq_ignore_ascii_case(&target.ed25519_pubkey)
-            }) {
-                discovered.insert(target.applicant.clone(), height);
-            }
-        }
-        if discovered.len() == targets.len() {
+        let resume_at = if index.awaiting.contains(&target) {
+            index.last_indexed_vote_height.saturating_add(1)
+        } else {
+            from_height.max(1)
+        };
+        awaiting.push((target, resume_at));
+    }
+    let Some(first) = awaiting.iter().map(|(_, resume_at)| *resume_at).min() else {
+        return 0;
+    };
+
+    let mut blocks_read = 0;
+    let mut searched_to = tip_height;
+    for height in first..=tip_height {
+        if awaiting.is_empty() {
             break;
         }
+        let block = state.read().await.chain.get_block_by_height(height);
+        let signatures = match block {
+            Ok(Some(block)) => block.pbft_signatures,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(height, %error, "first-vote index stopped at an unreadable block");
+                searched_to = height - 1;
+                break;
+            }
+        };
+        blocks_read += 1;
+        awaiting.retain(|(target, resume_at)| {
+            let voted = height >= *resume_at
+                && signatures.iter().any(|sig| {
+                    sig.validator_id == target.node_id
+                        && sig.pubkey.eq_ignore_ascii_case(&target.ed25519_pubkey)
+                });
+            if voted {
+                votes.insert(target.applicant.clone(), height);
+            }
+            !voted
+        });
     }
-    for (applicant, height) in discovered {
-        store.record_first_vote(&applicant, height).await;
-    }
+
+    // The tip commits to every block below it. If it was replaced during the
+    // search, the next tick starts over.
+    let searched_hash = {
+        let s = state.read().await;
+        match (
+            s.chain.block_hash_at(tip_height),
+            s.chain.block_hash_at(searched_to),
+        ) {
+            (Ok(Some(tip)), Ok(Some(searched))) if tip == tip_hash => searched,
+            _ => return blocks_read,
+        }
+    };
+    let index = FirstVoteIndex {
+        last_indexed_vote_height: searched_to,
+        last_indexed_block_hash: searched_hash,
+        awaiting: awaiting.into_iter().map(|(target, _)| target).collect(),
+    };
+    store.save_first_votes(votes, index).await;
+    blocks_read
 }
 
 async fn broadcast_tx_notice(
@@ -3962,6 +4034,198 @@ mod tests {
         );
     }
 
+    /// First finalized vote and stage the status report shows for `validator`.
+    async fn reported_vote(
+        state: &crate::state::SharedState,
+        store: &AttestationStore,
+        validator: &common::Validator,
+    ) -> (Option<u64>, String) {
+        let wallet = validator.eth_address.to_ascii_lowercase();
+        let report = build_admission_status_report(state, store, Some(&wallet), None).await;
+        let view = report.applicants.first().expect("certified validator");
+        (view.first_finalized_vote_height, view.stage.clone())
+    }
+
+    async fn append_votes(state: &crate::state::SharedState, signers: &[&common::Validator]) {
+        for signer in signers {
+            append_pbft_signed_block(state, &signer.id, &signer.pubkey)
+                .await
+                .expect("insert signed block");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_vote_index_reads_each_block_once_while_a_validator_never_votes() {
+        let keys = [admission_test_key(1), admission_test_key(2)];
+        let previous =
+            common::ValidatorSet::new(vec![member("v0", &keys[0], admission_test_address(1))]);
+        let voter = member("voter", &keys[1], admission_test_address(2));
+        let silent = member("silent", &admission_test_key(3), admission_test_address(3));
+        let next = common::ValidatorSet::new(vec![voter.clone(), silent.clone()]);
+        let (state, tempdir) = admission_report_state(vec![], previous, next, &keys[..1])
+            .await
+            .expect("fixture");
+        let open_store =
+            || AttestationStore::for_chain_in_dir(Some(31337), Some(tempdir.path().to_path_buf()));
+        let store = open_store();
+
+        append_votes(&state, &[&voter; 50]).await;
+        assert_eq!(index_finalized_votes(&state, &store).await, 50);
+        assert_eq!(
+            index_finalized_votes(&state, &store).await,
+            0,
+            "blocks that were already searched must not be read again"
+        );
+        append_votes(&state, &[&voter]).await;
+        assert_eq!(index_finalized_votes(&state, &store).await, 1);
+
+        // The position survives a restart.
+        drop(store);
+        let store = open_store();
+        assert_eq!(index_finalized_votes(&state, &store).await, 0);
+        let voting = ("active_voting".to_string(), "activated_awaiting_first_vote");
+        assert_eq!(
+            reported_vote(&state, &store, &voter).await,
+            (Some(1), voting.0.clone())
+        );
+        assert_eq!(
+            reported_vote(&state, &store, &silent).await,
+            (None, voting.1.to_string())
+        );
+
+        append_votes(&state, &[&voter, &silent, &voter]).await;
+        assert!(index_finalized_votes(&state, &store).await <= 3);
+        assert_eq!(
+            reported_vote(&state, &store, &silent).await,
+            (Some(53), voting.0)
+        );
+        append_votes(&state, &[&voter; 5]).await;
+        assert_eq!(
+            index_finalized_votes(&state, &store).await,
+            0,
+            "nothing is left to look for once every validator has voted"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_vote_index_goes_back_for_a_validator_certified_behind_it() {
+        let keys = [
+            admission_test_key(1),
+            admission_test_key(2),
+            admission_test_key(3),
+        ];
+        let previous =
+            common::ValidatorSet::new(vec![member("v0", &keys[0], admission_test_address(1))]);
+        let voter = member("voter", &keys[1], admission_test_address(2));
+        let silent = member("silent", &keys[2], admission_test_address(3));
+        let late = member("late", &admission_test_key(4), admission_test_address(4));
+        let first = common::ValidatorSet::new(vec![voter.clone(), silent.clone()]);
+        let second = common::ValidatorSet::new(vec![voter.clone(), silent.clone(), late.clone()]);
+        let (state, tempdir) = admission_report_state(vec![], previous, first.clone(), &keys[..1])
+            .await
+            .expect("fixture");
+        let store = AttestationStore::new();
+        append_votes(&state, &[&voter, &voter, &voter, &late, &voter]).await;
+        assert_eq!(index_finalized_votes(&state, &store).await, 5);
+
+        // The certificate for height 3 only reaches this node now.
+        crate::validator_set_history::record_authenticated(
+            tempdir.path(),
+            signed_admission_transition(3, &first, &second, &keys[1..]),
+            &first,
+            None,
+        )
+        .expect("record late transition");
+        index_finalized_votes(&state, &store).await;
+        assert_eq!(
+            reported_vote(&state, &store, &late).await,
+            (Some(4), "active_voting".to_string())
+        );
+        assert_eq!(index_finalized_votes(&state, &store).await, 0);
+    }
+
+    #[tokio::test]
+    async fn genesis_validators_keep_voting_status_after_the_first_admission() {
+        let key = admission_test_key(1);
+        let genesis = member("v0", &key, admission_test_address(1));
+        let added = member("added", &admission_test_key(2), admission_test_address(2));
+        let previous = common::ValidatorSet::new(vec![genesis.clone()]);
+        let next = common::ValidatorSet::new(vec![genesis.clone(), added.clone()]);
+        let (state, tempdir) = admission_report_state(
+            vec![],
+            previous.clone(),
+            next.clone(),
+            std::slice::from_ref(&key),
+        )
+        .await
+        .expect("fixture");
+        // Start without a certified transition: only the genesis set.
+        std::fs::remove_file(tempdir.path().join("validator-set-history.json"))
+            .expect("drop fixture history");
+        let store = AttestationStore::new();
+        append_votes(&state, &[&genesis, &genesis]).await;
+        index_finalized_votes(&state, &store).await;
+        let voting = "active_voting".to_string();
+        assert_eq!(
+            reported_vote(&state, &store, &genesis).await,
+            (Some(1), voting.clone())
+        );
+
+        crate::validator_set_history::record_authenticated(
+            tempdir.path(),
+            signed_admission_transition(3, &previous, &next, &[key]),
+            &previous,
+            None,
+        )
+        .expect("record first admission");
+        append_votes(&state, &[&genesis, &genesis]).await;
+        index_finalized_votes(&state, &store).await;
+        assert_eq!(
+            reported_vote(&state, &store, &genesis).await,
+            (Some(3), voting)
+        );
+        assert_eq!(
+            reported_vote(&state, &store, &added).await.1,
+            "activated_awaiting_first_vote"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_vote_index_starts_over_after_a_reorganization() {
+        let key = admission_test_key(1);
+        let previous =
+            common::ValidatorSet::new(vec![member("v0", &key, admission_test_address(1))]);
+        let voter = member("voter", &admission_test_key(2), admission_test_address(2));
+        let other = member("other", &admission_test_key(3), admission_test_address(3));
+        let silent = member("silent", &admission_test_key(4), admission_test_address(4));
+        let next = common::ValidatorSet::new(vec![voter.clone(), other.clone(), silent]);
+        let (state, _tempdir) = admission_report_state(vec![], previous, next, &[key])
+            .await
+            .expect("fixture");
+        let store = AttestationStore::new();
+        append_votes(&state, &[&voter, &voter, &other, &voter]).await;
+        index_finalized_votes(&state, &store).await;
+        assert_eq!(reported_vote(&state, &store, &other).await.0, Some(3));
+
+        // The same height, a longer branch and a shorter one.
+        for (branch, expected) in [
+            (vec![&voter, &other], Some(4)),
+            (vec![&voter, &voter, &other], Some(5)),
+            (vec![&voter], None),
+        ] {
+            {
+                let s = state.read().await;
+                s.chain.rollback_to_height(2).expect("rollback");
+                s.chain.rebuild_package_index().expect("rebuild");
+            }
+            append_votes(&state, &branch).await;
+            index_finalized_votes(&state, &store).await;
+            assert_eq!(reported_vote(&state, &store, &other).await.0, expected);
+            assert_eq!(reported_vote(&state, &store, &voter).await.0, Some(1));
+            assert_eq!(index_finalized_votes(&state, &store).await, 0);
+        }
+    }
+
     #[tokio::test]
     async fn admission_status_reports_unavailable_membership_authority() {
         let previous_key = admission_test_key(1);
@@ -4467,7 +4731,12 @@ mod tests {
                     t.transition_certified_at_ms = Some(3000);
                 })
                 .await;
-            store.record_first_vote(&applicant_hex, 23).await;
+            store
+                .save_first_votes(
+                    HashMap::from([(applicant_hex.clone(), 23)]),
+                    FirstVoteIndex::default(),
+                )
+                .await;
         }
 
         let reloaded =

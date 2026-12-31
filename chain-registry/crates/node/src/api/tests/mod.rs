@@ -15,7 +15,7 @@ use axum::{
     Json, Router,
 };
 use common::proto::{registry_service_server::RegistryService, SubmitRequest};
-use common::{ChainRecord, PackageId, PackageManifest, PackageStatus};
+use common::{ChainRecord, PackageId, PackageManifest, PackageStatus, Transaction};
 use ed25519_dalek::{Signer, SigningKey};
 use k256::ecdsa::SigningKey as K256SigningKey;
 use rand::rngs::OsRng;
@@ -579,3 +579,4 @@ fn make_submit_request(req: &PublishRequest) -> SubmitRequest {
 mod route_a;
 mod route_b;
 mod route_c;
+mod route_reads;
