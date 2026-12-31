@@ -3,7 +3,7 @@
 // PBFT consensus → writes finalised Transaction to the channel.
 
 use crate::vote_v4_round::RoundDecision;
-use crate::{finalized_tx::FinalizedTxSender, NodeState};
+use crate::{finalized_tx::FinalizedTxSender, state::PackageRound, NodeState};
 use chrono::Utc;
 use common::{ChainRecord, PackageStatus, PublishRequest, Transaction, ValidatorVote};
 use consensus::{aggregate_evidence_votes, EvidenceVoteOutcome};
@@ -20,8 +20,7 @@ const MAX_SANDBOX_ATTEMPTS: u32 = 4;
 const SANDBOX_RETRY_SECS: u64 = 30;
 /// Longest time `creg-sandboxd` spends on one package.
 const SANDBOX_PACKAGE_LIMIT_SECS: u64 = 180;
-/// Queued packages a vote round waits for. A round holds one of the
-/// `PIPELINE_SEMAPHORE` permits, so this bounds how long a failing one does.
+/// Queued packages a vote round waits for before it is reported as late.
 const MAX_QUEUED_PACKAGES_PER_ROUND: u64 = 3;
 
 pub async fn run(
@@ -179,15 +178,45 @@ pub(crate) fn retired_by_a_block(state: &NodeState, canonical: &str, content_has
         )
 }
 
-/// How long a vote round stays open. With a separate sandbox container each
-/// validator checks one package at a time, in its own order, so peers may be
-/// busy with the other pending packages before they vote on this one.
+/// When a vote round is reported as late. With a separate sandbox container
+/// each validator checks one package at a time, in its own order, so peers may
+/// be busy with the other pending packages before they vote on this one.
 fn vote_round_limit_secs(vote_timeout_secs: u64, other_pending: usize, one_at_a_time: bool) -> u64 {
     if !one_at_a_time {
         return vote_timeout_secs;
     }
     let queued = (other_pending as u64).min(MAX_QUEUED_PACKAGES_PER_ROUND);
     vote_timeout_secs.saturating_add(queued * SANDBOX_PACKAGE_LIMIT_SECS)
+}
+
+/// Unix time until which an undecided package is kept: when the publisher's
+/// authorization expires, because blocks refuse the package from then on. The
+/// cap is for legacy submissions, whose expiry admission does not check.
+fn keep_undecided_until(publisher_expires_at: u64, now: i64) -> i64 {
+    i64::try_from(publisher_expires_at)
+        .unwrap_or(i64::MAX)
+        .min(now.saturating_add(crate::package_admission::MAX_PUBLISHER_PROOF_LIFETIME_SECS))
+}
+
+/// The votes, chain tip and validator set that a round was last checked with.
+pub(crate) type CheckedRound = Option<(u64, u64, Arc<common::ValidatorSet>)>;
+
+/// Whether anything a round's outcome depends on changed since the last call.
+/// Checking a round verifies all its signatures, too costly to repeat for
+/// every waiting package twice a second.
+pub(crate) fn has_news(
+    state: &NodeState,
+    round: &PackageRound,
+    checked: &mut CheckedRound,
+) -> bool {
+    let revision = round.revision();
+    let tip = state.chain.tip_height().unwrap_or(0);
+    let validators = state.validator_set_snapshot.load_full();
+    let unchanged = checked.as_ref().is_some_and(|last| {
+        last.0 == revision && last.1 == tip && Arc::ptr_eq(&last.2, &validators)
+    });
+    *checked = Some((revision, tip, validators));
+    !unchanged
 }
 
 /// After a sandbox fault, keep the package for another attempt. Returns false
@@ -214,7 +243,9 @@ fn retry_after_sandbox_fault(
     true
 }
 
-static PIPELINE_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+/// Limits the packages that are downloaded and checked at once. One that waits
+/// for votes holds no permit.
+pub(crate) static PIPELINE_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| {
         let permits = std::env::var("CREG_MAX_CONCURRENT_VALIDATIONS")
             .ok()
@@ -238,7 +269,7 @@ async fn process_package(
     p2p_handle: crate::p2p::P2PHandle,
     http_vote_gossip: Option<&crate::gossip::Gossip>,
 ) {
-    let _permit = match PIPELINE_SEMAPHORE.acquire().await {
+    let permit = match PIPELINE_SEMAPHORE.acquire().await {
         Ok(permit) => permit,
         Err(e) => {
             tracing::error!("Failed to acquire pipeline semaphore permit: {}", e);
@@ -773,6 +804,10 @@ async fn process_package(
         }
     }
 
+    // Waiting takes long and needs neither.
+    drop(tarball);
+    drop(permit);
+
     // ── WAIT FOR QUORUM OUTCOME ───────────────────────────────────────────────
     let (assigned_validator_count, vote_timeout_secs) = {
         let s = state.read().await;
@@ -788,6 +823,8 @@ async fn process_package(
     // Why an approved round is still waiting for its approval certificate.
     let mut approval_wait: Option<String> = None;
     let mut already_in_a_block = false;
+    let mut replaced = false;
+    let mut checked: CheckedRound = None;
 
     // Get committee for hybrid quorum
     let mut committee = {
@@ -800,13 +837,41 @@ async fn process_package(
 
     let one_at_a_time = validator::sandbox_backend::runs_in_zone3();
     let mut round_limit_secs = vote_timeout_secs;
+    let keep_until = keep_undecided_until(req.publisher_expires_at, Utc::now().timestamp());
+    let mut reported_late = false;
     let mut i = 0;
-    while i < round_limit_secs.saturating_mul(1000).div_ceil(VOTE_POLL_MS) {
+    loop {
+        if i >= round_limit_secs.saturating_mul(1000).div_ceil(VOTE_POLL_MS) {
+            if !reported_late {
+                reported_late = true;
+                let s = state.read().await;
+                report_late_round(
+                    &s,
+                    &canonical,
+                    round_limit_secs,
+                    assigned_validator_count,
+                    hold_reason.as_deref(),
+                    approval_wait.as_deref(),
+                );
+            }
+            // Votes may still arrive, and only a validator that has them can
+            // propose the package.
+            if Utc::now().timestamp() >= keep_until {
+                break;
+            }
+        }
         let mut sign_hold = false;
         {
             let sr = state.read().await;
             if retired_by_a_block(&sr, &canonical, &req.content_hash) {
                 already_in_a_block = true;
+                break;
+            }
+            replaced = sr
+                .pending_pool
+                .get(&canonical)
+                .is_some_and(|entry| entry.request.content_hash != req.content_hash);
+            if replaced {
                 break;
             }
             // Only ever extended: peers may still have a package queued that
@@ -817,7 +882,10 @@ async fn process_package(
                 other_pending,
                 one_at_a_time,
             ));
-            if let Some(round) = sr.package_round(&canonical) {
+            if let Some(round) = sr
+                .package_round(&canonical)
+                .filter(|round| has_news(&sr, round, &mut checked))
+            {
                 // Use hybrid quorum logic (mandatory core first, volunteers for liveness)
                 let v3 = aggregate_evidence_votes(round.signatures(), &committee);
                 match &v4_params {
@@ -973,7 +1041,9 @@ async fn process_package(
         }
 
         // Hybrid expansion: after primary timeout, expand eligible committee
-        if i > (round_limit_secs * 1000 / VOTE_POLL_MS) / 2 {
+        if i > (round_limit_secs * 1000 / VOTE_POLL_MS) / 2
+            && (committee.effective_size as usize) < committee.members.len().min(256)
+        {
             let mut sw = state.write().await;
             let expanded_size = sw.package_committees.get_mut(&canonical).and_then(|c| {
                 if c.effective_size < (c.members.len() as u32).min(256) {
@@ -987,6 +1057,7 @@ async fn process_package(
             });
             if let Some(new_size) = expanded_size {
                 committee.effective_size = new_size;
+                checked = None;
                 sw.pending_pool
                     .update_effective_committee_size(&canonical, new_size);
             }
@@ -1002,43 +1073,15 @@ async fn process_package(
         return;
     }
 
+    if replaced {
+        // The entry belongs to the new content, the votes to the old one.
+        tracing::info!("{canonical} was submitted with other content; starting over");
+        state.write().await.clear_package_round(&canonical);
+        return;
+    }
+
     let Some(decision) = decision else {
-        let detail = {
-            let s = state.read().await;
-            s.package_round(&canonical)
-                .map(|round| summarize_vote_round(round.signatures(), assigned_validator_count))
-                .unwrap_or_else(|| "no votes recorded".to_string())
-        };
-        if let Some(reason) = hold_reason {
-            // Fail closed: a hold that never gathered its quarantine
-            // certificate is not published at all.
-            tracing::error!(
-                "Class C hold for {} did not gather a quarantine certificate within {}s ({}); not publishing: {}",
-                canonical,
-                round_limit_secs,
-                reason,
-                detail
-            );
-        } else if let Some(reason) = approval_wait {
-            // Fail closed: after activation an approval without its
-            // certificate is refused by every node and every client.
-            tracing::error!(
-                "{} was approved but its committee approval certificate did not form within {}s ({}); not publishing: {}",
-                canonical,
-                round_limit_secs,
-                reason,
-                detail
-            );
-        } else {
-            tracing::error!(
-                "Consensus timeout for package {} after {}s (quorum needs {} of {} validators): {}",
-                canonical,
-                round_limit_secs,
-                (assigned_validator_count * 2 / 3) + 1,
-                assigned_validator_count,
-                detail
-            );
-        }
+        tracing::warn!("No decision on {canonical} in time for a block; dropping it");
         cleanup(&state, &canonical).await;
         return;
     };
@@ -1313,6 +1356,51 @@ async fn process_package(
     }
 
     cleanup(&state, &canonical).await;
+}
+
+/// Say why a round has no outcome at its time limit. It stays open.
+fn report_late_round(
+    state: &NodeState,
+    canonical: &str,
+    round_limit_secs: u64,
+    assigned_validator_count: usize,
+    hold_reason: Option<&str>,
+    approval_wait: Option<&str>,
+) {
+    let detail = state
+        .package_round(canonical)
+        .map(|round| summarize_vote_round(round.signatures(), assigned_validator_count))
+        .unwrap_or_else(|| "no votes recorded".to_string());
+    if let Some(reason) = hold_reason {
+        // Fail closed: a hold without its quarantine certificate is not
+        // published at all.
+        tracing::error!(
+            "Class C hold for {} did not gather a quarantine certificate within {}s ({}); not published: {}",
+            canonical,
+            round_limit_secs,
+            reason,
+            detail
+        );
+    } else if let Some(reason) = approval_wait {
+        // Fail closed: after activation an approval without its certificate
+        // is refused by every node and every client.
+        tracing::error!(
+            "{} was approved but its committee approval certificate did not form within {}s ({}); not published: {}",
+            canonical,
+            round_limit_secs,
+            reason,
+            detail
+        );
+    } else {
+        tracing::error!(
+            "Consensus timeout for package {} after {}s (quorum needs {} of {} validators): {}",
+            canonical,
+            round_limit_secs,
+            (assigned_validator_count * 2 / 3) + 1,
+            assigned_validator_count,
+            detail
+        );
+    }
 }
 
 /// Gossip a vote; `false` only when it cannot be serialized (a closed P2P

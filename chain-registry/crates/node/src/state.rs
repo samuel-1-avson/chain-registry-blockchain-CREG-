@@ -148,6 +148,8 @@ pub struct PackageRound {
     qc_signatures: BTreeMap<(String, String), crate::committee_qc::QcVoteSignature>,
     /// Signed `creg-vote-v4` envelopes (ADR-019 3c), one per validator id.
     v4_votes: BTreeMap<String, common::VoteV4Envelope>,
+    /// Grows with everything recorded in this round.
+    revision: u64,
 }
 
 impl PackageRound {
@@ -159,9 +161,14 @@ impl PackageRound {
             signatures: vec![vote],
             qc_signatures: BTreeMap::new(),
             v4_votes: BTreeMap::new(),
+            revision: 0,
         };
         round.refresh_timestamps();
         round
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Keep a certificate signature for one of the round domains; others
@@ -170,6 +177,7 @@ impl PackageRound {
         if !crate::committee_qc::ROUND_QC_DOMAINS.contains(&entry.domain.as_str()) {
             return;
         }
+        self.revision += 1;
         self.qc_signatures.insert(
             (entry.domain.clone(), entry.signature.validator_id.clone()),
             entry,
@@ -181,6 +189,7 @@ impl PackageRound {
     }
 
     pub fn record_v4_vote(&mut self, envelope: common::VoteV4Envelope) {
+        self.revision += 1;
         self.v4_votes
             .insert(envelope.validator_id.clone(), envelope);
     }
@@ -191,6 +200,7 @@ impl PackageRound {
     }
 
     pub fn record_vote(&mut self, vote: common::ValidatorSignature) {
+        self.revision += 1;
         let unique_key = package_round_vote_key(&vote);
         if let Some(existing) = self
             .signatures
