@@ -41,6 +41,13 @@ This runbook is drawn from the first live execution on R9.1 (2026-12-22, adding
   the preceding set and `validator_set_hash` the canonical hash of
   `validators`; the node verifies the certificate against the prior set before
   persisting it.
+- **Removal applies to genesis validators too.** From `effective_from_height`
+  a validator that the new set leaves out cannot start as a validator or be
+  activated automatically, even if `chain-spec.json` names it. The same applies
+  when a configured `CREG_WEAK_SUBJECTIVITY_CHECKPOINT` leaves it out.
+- **L1 state never overrides a certificate.** Once a node has a certified
+  transition or a configured checkpoint, it neither applies nor records the
+  validator list it reads from the staking contract.
 - **Two digests.** `validator_snapshot_certificate_hash` identifies the
   transition independently of which valid signers were collected;
   `validator_snapshot_witness_hash` is an audit digest of the exact signature
@@ -200,6 +207,10 @@ report.
    the old members alone — e.g. 4 of 5). Confirm every node reports the same tip.
 6. **Public surface:** check the explorer/edge API list the new validator count
    and the transition history.
+7. **After a removal:** restart the removed node as an observer
+   (`CREG_IS_VALIDATOR=false`) or stop it. Until then it still reports
+   `is_validator: true`, although its votes no longer count. A restart as a
+   validator fails with `outside the certified validator set`.
 
 ## 5. Pitfalls from the R9.1 rollout
 

@@ -956,7 +956,9 @@ async fn main() -> Result<()> {
                 }
             }
         } else {
-            if cfg!(feature = "phase-c-real-fleet") {
+            if cfg!(feature = "phase-c-real-fleet")
+                || validator_set_history::has_certified_authority(&config.data_dir)?
+            {
                 membership?;
             }
             chain.initialize_pbft_safety_journal(
