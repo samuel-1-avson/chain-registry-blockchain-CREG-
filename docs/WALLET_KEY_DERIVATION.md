@@ -42,9 +42,9 @@ Validators register a **separate** `evm_address` (your real staking wallet) plus
 
 ## `creg stake` and Foundry `cast`
 
-`creg stake --key-file` runs `cast send` with the file contents as `--private-key`. That flag expects a **standard Ethereum private key** (64 hex chars of secp256k1 scalar, often with `0x` prefix).
+`creg stake --key-file` signs and sends the transactions itself; it does not run `cast`. The file must hold a **standard Ethereum private key** (64 hex chars of secp256k1 scalar, often with `0x` prefix).
 
-If the file is from `creg keygen`, the command **refuses** to run and points here.
+The command **refuses** an encrypted `creg keygen` file, and any key that is also stored in plain text as `~/.creg/*.key`. An Ed25519 secret and an Ethereum key have the same format, so a `creg keygen` key stored elsewhere cannot be recognised. The balance check still stops it before any transaction, unless its derived `0x` address holds tCREG.
 
 ## Recommended operator flow (Sepolia)
 

@@ -1170,7 +1170,7 @@ async fn async_main() -> Result<()> {
     let cli = Cli::parse();
 
     if let Err(e) = Box::pin(run(cli)).await {
-        error_help::print_error_with_help(&e.to_string());
+        error_help::print_error_with_help(&format!("{e:#}"));
         std::process::exit(1);
     }
     Ok(())

@@ -157,10 +157,10 @@ pub async fn run(
         let key = key.context(
             "a staking key is required: pass --key-file <path> or --key-ref env:VAR|file:PATH, or --print-commands to print the cast commands without sending",
         )?;
-        if crate::keygen::looks_like_creg_ed25519_secret_hex(key.trim()) {
+        if crate::keygen::is_stored_creg_secret(&key, &crate::profile::creg_dir()) {
             crate::keygen::print_ed25519_derived_eth_warning();
             bail!(
-                "The key looks like a CREG Ed25519 secret from `creg keygen`. Staking needs a standard Ethereum wallet private key (32-byte secp256k1), not your Ed25519 validator/publisher key. Fund and use a separate EOA. See docs/WALLET_KEY_DERIVATION.md."
+                "The key is a CREG identity key from `creg keygen`. Staking needs a standard Ethereum wallet private key (32-byte secp256k1), not your Ed25519 validator/publisher key. Fund and use a separate EOA. See docs/WALLET_KEY_DERIVATION.md."
             );
         }
         Some(key)
@@ -203,9 +203,17 @@ pub async fn run(
     let key = key.expect("a key is resolved above whenever commands are actually sent");
 
     println!("  [1/2] Checking RPC chain, contract code, token balance, and allowance...");
-    let result = execute_stake(&key, &rpc, &token, &staking, amount_wei, role)
-        .await
-        .context("staking preflight or transactions failed")?;
+    let result = execute_stake(
+        &key,
+        &rpc,
+        &token,
+        &staking,
+        amount_wei,
+        role,
+        |step, tx_hash| println!("        Sent {step} transaction: {tx_hash}"),
+    )
+    .await
+    .context("staking preflight or transactions failed")?;
     println!(
         "        EOA: {} | chain {} | token balance: {} | allowance: {} | current stake: {} | minimum: {}",
         result.owner,
@@ -224,18 +232,21 @@ pub async fn run(
         }
     }
     println!("  [2/2] Stake confirmed:   {}", result.stake_tx_hash);
+    println!("\n  ✓ {}", next_step(role));
+    Ok(())
+}
+
+/// What to do after the stake transaction is confirmed.
+fn next_step(role: StakeRole) -> &'static str {
     match role {
-        StakeRole::Publisher => {
-            println!("\n  ✓ You can now publish packages with: creg publish <tarball>");
-        }
+        StakeRole::Publisher => "You can now publish packages with: creg publish <tarball>",
         StakeRole::Validator => {
-            println!(
-                "\n  ✓ Validator application submitted; pending operator/consensus admission.\n\
-                 Set CREG_IS_VALIDATOR=true and start creg-node to join consensus."
-            );
+            "Validator application submitted. It does not make your node a validator yet.\n    \
+             A quorum of the current validators must certify your membership first.\n    \
+             Until then, run the node as a candidate with CREG_IS_VALIDATOR=false and\n    \
+             CREG_ADMISSION_AUTO_ACTIVATE=true, as described in docs/VALIDATOR_ONBOARDING_R9.md."
         }
     }
-    Ok(())
 }
 
 mod l1 {
@@ -406,6 +417,9 @@ pub async fn preflight_publisher_stake(
 
 /// Send the approve (when needed) and stake transactions in-process and wait
 /// for the receipts. Shared by `creg stake` and `creg testnet stake-*`.
+///
+/// `on_sent(step, tx_hash)` runs as soon as the RPC accepts each transaction, so
+/// the operator can look it up even if a later step fails or times out.
 pub async fn execute_stake(
     private_key_hex: &str,
     rpc_url: &str,
@@ -413,6 +427,7 @@ pub async fn execute_stake(
     staking_addr: &str,
     amount_wei: u128,
     role: StakeRole,
+    mut on_sent: impl FnMut(&str, &str),
 ) -> Result<StakeExecution> {
     use alloy::{
         network::{EthereumWallet, TransactionBuilder},
@@ -450,6 +465,7 @@ pub async fn execute_stake(
     let owner = signer.address();
     let owner_string = owner.to_string();
     let provider = ProviderBuilder::new()
+        .with_recommended_fillers()
         .wallet(EthereumWallet::from(signer))
         .on_http(rpc);
     let amount = U256::from(amount_wei);
@@ -547,29 +563,29 @@ pub async fn execute_stake(
         min_stake,
     )?;
 
-    let send = |to: Address, calldata: Vec<u8>| {
-        let provider = provider.clone();
-        async move {
-            let tx = TransactionRequest::default()
-                .with_to(to)
-                .with_input(calldata);
-            let receipt = provider
-                .send_transaction(tx)
-                .await
-                .context("broadcast transaction")?
-                .get_receipt()
-                .await
-                .context("wait for transaction receipt")?;
-            if !receipt.status() {
-                bail!("transaction {} reverted on-chain", receipt.transaction_hash);
-            }
-            Ok::<String, anyhow::Error>(format!("{:#x}", receipt.transaction_hash))
+    let mut send = async |step: &str, to: Address, calldata: Vec<u8>| {
+        let tx = TransactionRequest::default()
+            .with_to(to)
+            .with_input(calldata);
+        let pending = provider
+            .send_transaction(tx)
+            .await
+            .context("broadcast transaction")?;
+        on_sent(step, &format!("{:#x}", pending.tx_hash()));
+        let receipt = pending
+            .get_receipt()
+            .await
+            .context("wait for transaction receipt")?;
+        if !receipt.status() {
+            bail!("transaction {} reverted on-chain", receipt.transaction_hash);
         }
+        Ok::<String, anyhow::Error>(format!("{:#x}", receipt.transaction_hash))
     };
 
     let approve_hash = if approve_needed {
         Some(
             send(
+                "approve",
                 token,
                 l1::approveCall {
                     spender: staking,
@@ -588,9 +604,16 @@ pub async fn execute_stake(
         StakeRole::Publisher => l1::stakeAsPublisherCall { amount }.abi_encode(),
         StakeRole::Validator => l1::applyToBeValidatorCall { amount }.abi_encode(),
     };
-    let stake_hash = send(staking, stake_calldata)
+    let stake_hash = send("stake", staking, stake_calldata)
         .await
-        .context("stake transaction failed")?;
+        .with_context(|| match &approve_hash {
+            Some(hash) => format!(
+                "stake transaction failed. Your approve transaction {hash} is confirmed, so the \
+                 staking contract may still pull {} CREG; a retry of the same amount skips approve",
+                format_creg_amount(amount)
+            ),
+            None => "stake transaction failed".to_string(),
+        })?;
 
     Ok(StakeExecution {
         owner: owner_string,
@@ -698,9 +721,168 @@ mod tests {
                 R7_STAKING_ADDR,
                 1,
                 StakeRole::Publisher,
+                |_, _| {},
             ))
             .unwrap_err();
         assert!(err.to_string().contains("invalid RPC URL"), "{err:#}");
+    }
+
+    /// Anvil account #0 key: public test key, never funded on Sepolia.
+    const TEST_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    const APPROVE_TX: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const STAKE_TX: &str = "0x2222222222222222222222222222222222222222222222222222222222222222";
+
+    /// A JSON-RPC endpoint with a funded account and no allowance. With
+    /// `refuse_application`, the validator application reverts.
+    async fn serve_rpc(refuse_application: bool) -> String {
+        use alloy::sol_types::SolCall;
+        use axum::{routing::post, Json, Router};
+        use serde_json::{json, Value};
+
+        let word = |value: U256| format!("0x{value:064x}");
+        let answer = move |request: &Value, sent: &std::sync::atomic::AtomicUsize| -> Value {
+            let params = &request["params"];
+            let calldata = |call: &Value| {
+                let field = call["input"].as_str().or(call["data"].as_str());
+                field.unwrap_or_default().to_string()
+            };
+            let selector = |bytes: [u8; 4]| format!("0x{}", hex::encode(bytes));
+            let result = match request["method"].as_str().unwrap() {
+                "eth_chainId" => json!("0xaa36a7"),
+                "eth_blockNumber" => json!("0x10"),
+                "eth_getCode" => json!("0x01"),
+                "eth_getTransactionCount" => json!("0x0"),
+                "eth_call" => {
+                    let data = calldata(&params[0]);
+                    if data == selector(l1::IStakingView::cregTokenCall::SELECTOR) {
+                        json!(format!("0x{:0>64}", &R7_TOKEN_ADDR[2..]))
+                    } else if data == selector(l1::IStakingView::minValidatorStakeCall::SELECTOR) {
+                        json!(word(U256::from(1u8)))
+                    } else if data.starts_with(&selector(l1::IERC20View::allowanceCall::SELECTOR)) {
+                        json!(word(U256::ZERO))
+                    } else {
+                        json!(word(U256::from(10u8).pow(U256::from(21u8))))
+                    }
+                }
+                "eth_feeHistory" => json!({
+                    "oldestBlock": "0xf",
+                    "baseFeePerGas": ["0x1", "0x1"],
+                    "gasUsedRatio": [0.5],
+                    "reward": [["0x1"]]
+                }),
+                "eth_estimateGas"
+                    if refuse_application
+                        && calldata(&params[0])
+                            .starts_with(&selector(l1::applyToBeValidatorCall::SELECTOR)) =>
+                {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": { "code": 3, "message": "execution reverted: AlreadyApplied" }
+                    });
+                }
+                "eth_estimateGas" => json!("0xc350"),
+                "eth_sendRawTransaction" => {
+                    let nth = sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    json!([APPROVE_TX, STAKE_TX][nth])
+                }
+                "eth_getTransactionReceipt" => json!({
+                    "transactionHash": params[0],
+                    "transactionIndex": "0x0",
+                    "blockHash": format!("0x{}", "33".repeat(32)),
+                    "blockNumber": "0x10",
+                    "from": R7_STAKING_ADDR,
+                    "to": R7_TOKEN_ADDR,
+                    "cumulativeGasUsed": "0xc350",
+                    "gasUsed": "0xc350",
+                    "effectiveGasPrice": "0x1",
+                    "contractAddress": null,
+                    "logs": [],
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "status": "0x1",
+                    "type": "0x2"
+                }),
+                _ => Value::Null,
+            };
+            json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })
+        };
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rpc = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                let reply = answer(&request, &sent);
+                async move { Json(reply) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, rpc).await.unwrap() });
+        url
+    }
+
+    async fn apply_as_validator(rpc: &str) -> (Result<StakeExecution>, Vec<(String, String)>) {
+        let mut sent = Vec::new();
+        let result = execute_stake(
+            TEST_KEY,
+            rpc,
+            R7_TOKEN_ADDR,
+            R7_STAKING_ADDR,
+            100,
+            StakeRole::Validator,
+            |step, tx_hash| sent.push((step.to_string(), tx_hash.to_string())),
+        )
+        .await;
+        (result, sent)
+    }
+
+    #[tokio::test]
+    async fn stake_sends_both_transactions_and_reports_each_hash() {
+        let (result, sent) = apply_as_validator(&serve_rpc(false).await).await;
+        let result = result.expect("both transactions are accepted");
+        assert_eq!(result.approve_tx_hash.as_deref(), Some(APPROVE_TX));
+        assert_eq!(result.stake_tx_hash, STAKE_TX);
+        assert_eq!(
+            sent,
+            [
+                ("approve".to_string(), APPROVE_TX.to_string()),
+                ("stake".to_string(), STAKE_TX.to_string())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_stake_still_reports_the_confirmed_approve() {
+        let (result, sent) = apply_as_validator(&serve_rpc(true).await).await;
+        let error = format!("{:#}", result.expect_err("the application reverts"));
+        assert!(error.contains("AlreadyApplied"), "{error}");
+        assert_eq!(sent, [("approve".to_string(), APPROVE_TX.to_string())]);
+        assert!(error.contains(APPROVE_TX), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_standard_wallet_key_is_accepted() {
+        // Every Ethereum private key is 64 hex characters, like an Ed25519 seed.
+        let rpc = serve_rpc(false).await;
+        run(
+            StakeRole::Validator.min_wei(),
+            StakeRole::Validator,
+            Some(TEST_KEY.to_string()),
+            Some(&rpc),
+            Some(R7_STAKING_ADDR),
+            Some(R7_TOKEN_ADDR),
+            false,
+        )
+        .await
+        .expect("a funded wallet key can stake");
+    }
+
+    #[test]
+    fn validator_next_step_does_not_promise_voting() {
+        // R9.1 admits a validator only through a quorum-certified transition.
+        let text = next_step(StakeRole::Validator);
+        assert!(!text.contains("CREG_IS_VALIDATOR=true"), "{text}");
+        assert!(text.contains("CREG_ADMISSION_AUTO_ACTIVATE=true"), "{text}");
+        assert!(text.contains("VALIDATOR_ONBOARDING_R9.md"), "{text}");
     }
 
     #[test]

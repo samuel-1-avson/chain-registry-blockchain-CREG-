@@ -102,6 +102,32 @@ pub fn looks_like_creg_ed25519_secret_hex(hex_str: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// True when `key` is a CREG identity key: an encrypted `creg keygen` file, or
+/// the same secret as a plain-text `*.key` file in `dir` (normally `~/.creg`).
+///
+/// An Ed25519 seed and an Ethereum private key are both 32 random bytes, so the
+/// value alone cannot tell them apart.
+pub fn is_stored_creg_secret(key: &str, dir: &Path) -> bool {
+    fn bare(text: &str) -> &str {
+        let text = text.trim();
+        text.strip_prefix("0x").unwrap_or(text)
+    }
+    if key.trim().starts_with(ENC_HEADER) {
+        return true;
+    }
+    if !looks_like_creg_ed25519_secret_hex(key) {
+        return false;
+    }
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "key"))
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .any(|stored| bare(&stored).eq_ignore_ascii_case(bare(key)))
+}
+
 /// Prominent warning when showing an Ethereum address derived from a CREG Ed25519 secret.
 /// See docs/WALLET_KEY_DERIVATION.md (SEC-105).
 pub fn print_ed25519_derived_eth_warning() {
@@ -792,6 +818,24 @@ mod tests {
         assert!(!looks_like_creg_ed25519_secret_hex(
             "0x1234567890abcdef1234567890abcdef12345678"
         ));
+    }
+
+    #[test]
+    fn recognises_stored_creg_secrets_but_not_wallet_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = "a1".repeat(32);
+        let wallet = "b2".repeat(32);
+        std::fs::write(dir.path().join("validator.key"), format!("{identity}\n")).unwrap();
+        std::fs::write(dir.path().join("wallet.txt"), &wallet).unwrap();
+
+        assert!(is_stored_creg_secret(&identity, dir.path()));
+        let upper = format!("0x{}", identity.to_uppercase());
+        assert!(is_stored_creg_secret(&upper, dir.path()));
+        assert!(!is_stored_creg_secret(&wallet, dir.path()));
+        assert!(!is_stored_creg_secret(&identity, &dir.path().join("none")));
+
+        let encrypted = encrypt_key(&identity, "test passphrase").unwrap();
+        assert!(is_stored_creg_secret(&encrypted, dir.path()));
     }
 
     #[test]

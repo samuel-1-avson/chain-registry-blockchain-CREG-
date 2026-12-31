@@ -49,7 +49,7 @@ creg stake 1 --role publisher \
 # 3) Start your local Kubo daemon (once) and check it has peers.
 docker run -d --name creg-publisher-ipfs --restart unless-stopped \
   -p 127.0.0.1:5001:5001 -p 127.0.0.1:8080:8080 \
-  ipfs/kubo:latest
+  ipfs/kubo:v0.43.2@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b
 curl -s -X POST http://127.0.0.1:5001/api/v0/swarm/peers | jq '.Peers | length'
 
 # 4) Publish — the repeatable command. Package root must contain package.json.
@@ -241,7 +241,8 @@ contract pulls. It refuses an EOA whose token balance is below the requested
 stake (before `approve` is sent), and it skips the `approve` transaction when an
 existing allowance already covers the amount. It then runs `approve` only if
 needed, waits for its receipt, runs `stakeAsPublisher`, and checks that receipt
-too. If a step reverts (wrong token/staking address, wrong network, or an
+too. Each transaction hash is printed as soon as the RPC accepts it, so you can
+look it up even if a later step fails. If a step reverts (wrong token/staking address, wrong network, or an
 on-chain minimum mismatch), the command stops with the failed step named, so you
 never reach a half-staked state silently. A publisher with no on-chain stake (or
 whose EVM proof recovers to a different address) is rejected with HTTP 403 at
@@ -284,7 +285,7 @@ Run Kubo locally, with the API bound to loopback:
 ```bash
 docker run -d --name creg-publisher-ipfs --restart unless-stopped \
   -p 127.0.0.1:5001:5001 -p 127.0.0.1:8080:8080 \
-  ipfs/kubo:latest
+  ipfs/kubo:v0.43.2@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b
 
 # Wait until the daemon has DHT peers.
 curl -s -X POST http://127.0.0.1:5001/api/v0/swarm/peers | jq '.Peers | length'
