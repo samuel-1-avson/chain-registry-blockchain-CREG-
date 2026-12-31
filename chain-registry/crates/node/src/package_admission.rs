@@ -2149,57 +2149,157 @@ rule TestMaliciousPayload {{
         Ok(())
     }
 
+    /// Validator `v0` of four. Nobody else votes, so each round stays open.
+    struct LoneVoter {
+        state: SharedState,
+        keys: Vec<SigningKey>,
+        set: common::ValidatorSet,
+        payload: Vec<u8>,
+        _env: [EnvRestore; 4],
+        _dirs: [TempDir; 2],
+        // Last, so that the environment is restored under the lock.
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl LoneVoter {
+        async fn new() -> anyhow::Result<Self> {
+            let guard = env_lock().lock().await;
+            let rules = tempfile::tempdir()?;
+            write_rules(rules.path(), 5)?;
+            let env = [
+                EnvRestore::set("CREG_YARA_RULES_DIR", rules.path().display().to_string()),
+                EnvRestore::set("CREG_DEV_SANDBOX", "true"),
+                EnvRestore::set("CREG_TESTNET", "true"),
+                EnvRestore::set("CREG_OSV_LIVE_FALLBACK", "false"),
+            ];
+            let payload = make_tarball("index.js", "module.exports = () => 'safe';")?;
+            let ipfs_url = spawn_mock_ipfs(payload.clone(), StatusCode::OK).await;
+            let (state, data) = make_test_state(1, ipfs_url).await?;
+            let (keys, set) = four_validators();
+            use_validator_set(&state, &set).await;
+            {
+                let mut s = state.write().await;
+                s.config.is_validator = true;
+                s.config.node_id = "v0".into();
+                s.config.validator_privkey = Some(hex::encode(keys[0].to_bytes()).into());
+                s.config.vote_timeout_secs = 600;
+            }
+            Ok(Self {
+                state,
+                keys,
+                set,
+                payload,
+                _env: env,
+                _dirs: [rules, data],
+                _guard: guard,
+            })
+        }
+
+        async fn add_pending(&self, name: &str) {
+            let mut s = self.state.write().await;
+            assert!(s.pending_pool.insert(PublishRequest {
+                id: PackageId::new("npm", name, "1.0.0"),
+                content_hash: common::sha256_hex(&self.payload),
+                ipfs_cid: "bafypending".into(),
+                submitted_at: chrono::Utc::now(),
+                ..Default::default()
+            }));
+        }
+
+        /// Wait until this validator has checked the package and voted.
+        async fn voted_on(&self, canonical: &str) {
+            tokio::time::timeout(std::time::Duration::from_secs(40), async {
+                while self.state.read().await.package_round(canonical).is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no vote on {canonical}"));
+        }
+
+        fn start_pipeline(&self) -> tokio::sync::mpsc::Receiver<crate::p2p::P2PCommand> {
+            let (tx_out, _) = tokio::sync::mpsc::channel(4);
+            let (sender, commands) = tokio::sync::mpsc::channel(64);
+            tokio::spawn(crate::validator_pipeline::run(
+                self.state.clone(),
+                tx_out,
+                crate::p2p::P2PHandle { sender },
+            ));
+            commands
+        }
+    }
+
+    /// Other validators may be waiting for this one's vote on the new package.
+    #[tokio::test]
+    async fn a_new_package_is_checked_while_another_waits_for_votes() -> anyhow::Result<()> {
+        let node = LoneVoter::new().await?;
+        let _commands = node.start_pipeline();
+        node.add_pending("first").await;
+        node.voted_on("npm:first@1.0.0").await;
+
+        node.add_pending("second").await;
+        node.voted_on("npm:second@1.0.0").await;
+
+        let s = node.state.read().await;
+        assert!(s.pending_pool.contains("npm:first@1.0.0"));
+        assert!(s.package_round("npm:first@1.0.0").is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_package_in_progress_is_not_started_twice() -> anyhow::Result<()> {
+        const CANONICAL: &str = "npm:slow@1.0.0";
+        let node = LoneVoter::new().await?;
+        let _commands = node.start_pipeline();
+        node.add_pending("slow").await;
+        node.voted_on(CANONICAL).await;
+
+        // Past the age at which the pool offers a stuck entry again.
+        let age = chrono::Duration::minutes(10);
+        node.state
+            .write()
+            .await
+            .pending_pool
+            .backdate(CANONICAL, age);
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        let s = node.state.read().await;
+        assert_eq!(s.pending_pool.get(CANONICAL).unwrap().attempt_count, 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn pipeline_stops_waiting_for_votes_once_the_package_is_in_a_block() -> anyhow::Result<()>
     {
         const CANONICAL: &str = "npm:test@1.0.0";
-        let _guard = env_lock().lock().await;
-        let rules = tempfile::tempdir()?;
-        write_rules(rules.path(), 5)?;
-        let _rules = EnvRestore::set("CREG_YARA_RULES_DIR", rules.path().display().to_string());
-        let _sandbox = EnvRestore::set("CREG_DEV_SANDBOX", "true");
-        let _testnet = EnvRestore::set("CREG_TESTNET", "true");
-        let _osv = EnvRestore::set("CREG_OSV_LIVE_FALLBACK", "false");
-        let payload = make_tarball("index.js", "module.exports = () => 'safe';")?;
-        let ipfs_url = spawn_mock_ipfs(payload.clone(), StatusCode::OK).await;
-        let (state, _tempdir) = make_test_state(1, ipfs_url).await?;
-        let (keys, set) = four_validators();
-        use_validator_set(&state, &set).await;
-        {
-            let mut s = state.write().await;
-            s.config.is_validator = true;
-            s.config.node_id = "v0".into();
-            s.config.validator_privkey = Some(hex::encode(keys[0].to_bytes()).into());
-            s.config.vote_timeout_secs = 60;
-        }
-        let request = signed_request(&payload, common::sha256_hex(&payload), "bafywaiting");
-        admit_for_test(&state, request.clone()).await?;
+        let node = LoneVoter::new().await?;
+        let LoneVoter {
+            state,
+            keys,
+            set,
+            payload,
+            ..
+        } = &node;
+        let request = signed_request(payload, common::sha256_hex(payload), "bafywaiting");
+        admit_for_test(state, request.clone()).await?;
 
         let (tx_out, mut finalized) = tokio::sync::mpsc::channel(4);
         let (sender, _commands) = tokio::sync::mpsc::channel(64);
-        let pipeline = tokio::spawn({
-            let state = state.clone();
-            async move {
-                let p2p = crate::p2p::P2PHandle { sender };
-                crate::validator_pipeline::tick(state, &tx_out, p2p, None).await
-            }
-        });
+        let mut running = HashMap::new();
+        let p2p = crate::p2p::P2PHandle { sender };
+        crate::validator_pipeline::tick(state.clone(), &tx_out, p2p, None, &mut running).await?;
         // This validator has voted and now waits for the other three.
-        tokio::time::timeout(std::time::Duration::from_secs(40), async {
-            while state.read().await.package_round(CANONICAL).is_none() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await?;
-        commit_in_block(&state, &request, &keys, &set).await?;
+        node.voted_on(CANONICAL).await;
+        commit_in_block(state, &request, keys, set).await?;
         assert!(
             state.read().await.package_round(CANONICAL).is_none(),
             "storing the block clears the votes"
         );
 
-        tokio::time::timeout(std::time::Duration::from_secs(10), pipeline)
+        let round = running.remove(CANONICAL).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), round)
             .await
-            .expect("the validator must not wait for votes that no longer matter")??;
+            .expect("the validator must not wait for votes that no longer matter")?;
         assert!(finalized.try_recv().is_err(), "nothing left to publish");
         Ok(())
     }
