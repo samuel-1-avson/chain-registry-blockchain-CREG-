@@ -7,10 +7,12 @@
 # throwaway keys. Do not move a live validator to it yet: the shipped build has not
 # run as an admitted validator. Packages are checked one at a time.
 #
-# Move every validator of a network at the same time. Only this setup records the
-# host names a package looks up, and that counts in the vote (DF004). Next to
-# validators on the single-container files, votes on the same package can differ
-# and miss the quorum.
+# Only this setup records the host names a package looks up. An undeclared host is
+# reported (DF004) but does not count in the vote, so it does not get a package
+# rejected. See docs/protocol/EVIDENCE_SPECIFICATION.md.
+#
+# Move every validator of a network at the same time: a network with validators on
+# both this file and the single-container files has not been tested.
 #
 # See docs/testnet-heal-evidence/2026-12-30-two-container-ubuntu/README.md.
 #
