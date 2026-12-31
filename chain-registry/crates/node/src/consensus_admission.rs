@@ -1426,16 +1426,14 @@ fn tx_notice_message(
     )
 }
 
-/// Automatically activate a synced candidate node from observer mode into an
-/// active PBFT validator once its certified transition is anchored to the local
-/// canonical chain.
-pub async fn try_activate_candidate_validator(state: &SharedState) -> anyhow::Result<bool> {
-    let mut s = state.write().await;
+/// Public key and tip height of a synced candidate that is certified for the
+/// next block, or `None` while it must stay an observer.
+fn certified_candidate(s: &crate::NodeState) -> anyhow::Result<Option<(String, u64)>> {
     if !s.config.admission_auto_activate || s.config.is_validator {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(privkey_secret) = s.config.validator_privkey.as_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let signing_key = ed25519_signing_key_from_hex(privkey_secret.expose_secret())?;
     let validator_pubkey = signing_key.public_key().to_hex();
@@ -1450,14 +1448,34 @@ pub async fn try_activate_candidate_validator(state: &SharedState) -> anyhow::Re
         |height| Ok(s.chain.get_block_by_height(height)?.map(|b| b.hash())),
     );
     if membership.is_err() {
-        return Ok(false);
+        return Ok(None);
     }
+    Ok(Some((validator_pubkey, tip_height)))
+}
+
+/// Automatically activate a synced candidate node from observer mode into an
+/// active PBFT validator once its certified transition is anchored to the local
+/// canonical chain.
+pub async fn try_activate_candidate_validator(state: &SharedState) -> anyhow::Result<bool> {
+    {
+        let s = state.read().await;
+        if certified_candidate(&s)?.is_none() {
+            return Ok(false);
+        }
+    }
+    // Asking the sandbox container can take seconds, so collect the gate's
+    // facts before taking the write lock, then check the candidate again.
+    let facts = crate::signing_gate::host_pre_vote_facts().await;
+    let mut s = state.write().await;
+    let Some((validator_pubkey, tip_height)) = certified_candidate(&s)? else {
+        return Ok(false);
+    };
 
     // V05: certified membership is necessary but not sufficient. Re-run the
     // fail-closed pre-vote security gate as a validator immediately before
     // enabling signing; startup checks ran while this node was still an
     // observer and therefore skipped the validator-only policies.
-    let gate_errors = crate::signing_gate::pre_vote_gate_errors(&s.config).await;
+    let gate_errors = crate::signing_gate::pre_vote_gate_errors_with(&s.config, &facts);
     if !gate_errors.is_empty() {
         anyhow::bail!(
             "candidate validator activation refused by pre-vote security gate: {}",

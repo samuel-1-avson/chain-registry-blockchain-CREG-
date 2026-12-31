@@ -787,7 +787,9 @@ async fn main() -> Result<()> {
     }
 
     if config.is_validator && config::creg_public_validator() {
-        let sandbox = validator::sandbox::engine_status().await;
+        let sandbox =
+            validator::sandbox_backend::probe_engine_status(signing_gate::SANDBOX_STARTUP_WAIT)
+                .await;
         if sandbox.dev_bypass {
             anyhow::bail!(
                 "MAL-001: public validator detected sandbox dev bypass at runtime (engine={}). \
@@ -907,6 +909,14 @@ async fn main() -> Result<()> {
                     // V05: a certified candidate only enables signing after the
                     // fail-closed pre-vote security gate passes as a validator
                     // (sandbox policy/self-test and Docker-socket policy).
+                    if config::creg_public_validator() {
+                        // The gate asks the sandbox once. Give a separate
+                        // sandbox container time to finish its self-test first.
+                        validator::sandbox_backend::probe_engine_status(
+                            signing_gate::SANDBOX_STARTUP_WAIT,
+                        )
+                        .await;
+                    }
                     let gate_errors = signing_gate::pre_vote_gate_errors(&config).await;
                     if !gate_errors.is_empty() {
                         for error in &gate_errors {
@@ -1558,7 +1568,7 @@ async fn main() -> Result<()> {
                         s.sync_max_peer_tip,
                     )
                 };
-                let mut sandbox = validator::sandbox::engine_status().await;
+                let mut sandbox = validator::sandbox_backend::active_engine_status().await;
                 if !is_validator && sandbox.engine == "none" {
                     if let Some(peer_sandbox) =
                         validator::sandbox::fleet_sandbox_from_peers(&peers).await

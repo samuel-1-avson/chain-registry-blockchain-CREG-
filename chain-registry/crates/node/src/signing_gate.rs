@@ -8,7 +8,13 @@
 //! `consensus_admission::try_activate_candidate_validator`.
 
 use crate::config::NodeConfig;
+use std::time::Duration;
 use validator::sandbox::SandboxStatus;
+
+/// How long startup waits for a separate sandbox container to report its
+/// self-test. Its first self-test hashes the whole rootfs and runs two
+/// packages, so it can take a while on a small host.
+pub const SANDBOX_STARTUP_WAIT: Duration = Duration::from_secs(180);
 
 /// Host and runtime facts evaluated by the pre-vote gate. Kept as plain data
 /// so known-ready and denied postures can be unit-tested without probing the
@@ -72,14 +78,17 @@ pub(crate) async fn with_test_pre_vote_facts<F: std::future::Future>(
 /// Evaluate the fail-closed pre-vote security gate for a node about to assume
 /// the validator signing role.
 pub async fn pre_vote_gate_errors(config: &NodeConfig) -> Vec<String> {
-    pre_vote_gate_errors_with(config, &host_pre_vote_facts(config).await)
+    pre_vote_gate_errors_with(config, &host_pre_vote_facts().await)
 }
 
+/// Collect the facts the gate needs. This can take seconds when the sandbox
+/// container is stuck, so do not call it while holding the node state lock.
 #[cfg(not(test))]
-async fn host_pre_vote_facts(_config: &NodeConfig) -> PreVoteGateFacts {
+pub(crate) async fn host_pre_vote_facts() -> PreVoteGateFacts {
     let public_validator = crate::config::creg_public_validator();
     let sandbox = if public_validator {
-        Some(validator::sandbox::engine_status().await)
+        // A single attempt: refusing is safe because activation is retried.
+        Some(validator::sandbox_backend::probe_engine_status(Duration::ZERO).await)
     } else {
         None
     };
@@ -94,7 +103,7 @@ async fn host_pre_vote_facts(_config: &NodeConfig) -> PreVoteGateFacts {
 }
 
 #[cfg(test)]
-async fn host_pre_vote_facts(_config: &NodeConfig) -> PreVoteGateFacts {
+pub(crate) async fn host_pre_vote_facts() -> PreVoteGateFacts {
     TEST_PRE_VOTE_FACTS
         .try_with(Clone::clone)
         .unwrap_or_else(|_| PreVoteGateFacts::isolated_test_default())
@@ -225,6 +234,25 @@ mod tests {
                 .iter()
                 .any(|error| error.contains("requires an isolated sandbox engine")),
             "self-test failure must be reported as the primary reason: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn denied_when_the_sandbox_container_gives_no_status() {
+        let mut facts = public_ready_facts();
+        facts.sandbox = Some(SandboxStatus {
+            engine: "unavailable".into(),
+            isolated: false,
+            degraded: true,
+            self_test_error: Some("the separate sandbox container gave no usable status".into()),
+            ..ready_sandbox_status()
+        });
+        let errors = pre_vote_gate_errors_with(&NodeConfig::default(), &facts);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.starts_with("MAL-001") && error.contains("no usable status")),
+            "got {errors:?}"
         );
     }
 

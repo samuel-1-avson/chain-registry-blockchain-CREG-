@@ -1,0 +1,25 @@
+# Test-only: no internet for the node, and the offline stub instead of real services.
+services:
+  stub:
+    image: python:3.12-alpine
+    command: ["python", "-u", "/t/stub.py"]
+    volumes: ["${T:?}:/t:ro"]
+  validator:
+    volumes: ["${CREG_SCANNER_DIR}:/scanner:ro"]
+    restart: "no"
+    ports: !reset []
+    environment:
+      CREG_THREAT_DB_PATH: /scanner/known_malicious_hashes.json
+      CREG_OSV_CONSENSUS: "true"
+      CREG_OSV_BLOCK_CRITICAL: "true"
+      CREG_OSV_LIVE_FALLBACK: "false"
+      CREG_OSV_SNAPSHOT_PATH: /scanner/osv_snapshot.json
+      CREG_OSV_SNAPSHOT_EPOCH: osv-test
+      CREG_SCANNER_PROFILE_DIGEST: "${CREG_SCANNER_PROFILE_DIGEST}"
+      CREG_IS_VALIDATOR: "false"
+      CREG_CHAIN_SPEC_URL: http://stub:18545/chain-spec.json
+      CREG_SPEC_SIGNATURE_URL: http://stub:18545/chain-spec.json.sig
+      CREG_P2P_SEEDS: /dns4/stub/tcp/9999
+networks:
+  default:
+    internal: true

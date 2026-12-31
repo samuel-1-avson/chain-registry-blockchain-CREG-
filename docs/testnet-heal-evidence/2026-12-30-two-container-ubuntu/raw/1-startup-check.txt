@@ -1,0 +1,20 @@
+=== sandbox container self-test
+2026-12-30T18:14:16.465224Z  INFO validator::kernel_sandbox::nsjail: sandbox UID isolation active: sandboxd already runs as dedicated UID 200000; nsjail maps guest 99999 to it outside_uid=200000
+2026-12-30T18:14:16.466520Z  INFO creg_sandboxd: Zone 3 creg-sandboxd online (INV-01 enforced) ipc=unix:///run/creg-ipc/sandbox.sock
+2026-12-30T18:14:19.105913Z  INFO creg_sandboxd: sandbox engine status engine=nsjail isolated=true self_test_error="none"
+
+=== F. final compose file, shipped node, healthy sandbox
+after 2s: status=exited exit=1
+2026-12-30T21:44:39.291345Z  INFO creg_node: Spec signature verified
+2026-12-30T21:44:39.641473Z  INFO creg_node:   MAL-001: public validator sandbox engine=nsjail isolated=true (self-test passed)
+2026-12-30T21:44:39.828623Z  INFO creg_node:   validator:   true
+Error: local Phase C signing identity has no certified validator admission
+...
+=== G. shipped node as an observer
+status=running exit=0
+2026-12-30T21:44:52.523143Z  INFO creg_node:   validator:   false
+2026-12-30T21:44:52.584748Z  INFO creg_node: REST API listening on http://0.0.0.0:8080
+
+creg-validator Up 25 seconds (healthy)
+chain-registry-stub-1 Up 25 seconds
+chain-registry-creg-sandboxd-1 Up 25 seconds

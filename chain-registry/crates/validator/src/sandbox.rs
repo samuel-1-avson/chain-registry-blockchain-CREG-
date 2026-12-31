@@ -146,7 +146,10 @@ pub fn is_shadow_sandbox_finding(id: &str) -> bool {
         && !sandbox_findings_enforced()
 }
 
-/// Detect (once per process) which sandbox engine this node will use.
+/// Detect (once per process) which sandbox engine this process can run.
+///
+/// A node with `CREG_SANDBOX_BACKEND=zone3` runs packages in another
+/// container; use [`crate::sandbox_backend::active_engine_status`] there.
 pub async fn engine_status() -> SandboxStatus {
     SANDBOX_STATUS
         .get_or_init(detect_engine_status)
@@ -156,7 +159,8 @@ pub async fn engine_status() -> SandboxStatus {
 
 /// P0-06: one readiness view for health, metrics, sandboxd capabilities and
 /// tier selection. It reports what actually exists, not just the selected
-/// engine.
+/// engine. `ecosystems` is empty when packages run in a separate sandbox
+/// container, because this process cannot see that container's rootfs.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SandboxReadiness {
     pub engine: String,
@@ -168,10 +172,15 @@ pub struct SandboxReadiness {
 }
 
 pub async fn readiness() -> SandboxReadiness {
-    let status = engine_status().await;
+    let status = crate::sandbox_backend::active_engine_status().await;
     let config = SandboxConfig::default();
     let mut ecosystems = BTreeMap::new();
-    for ecosystem in ["npm", "pip", "cargo", "rubygems", "maven"] {
+    let local_ecosystems: &[&str] = if crate::sandbox_backend::runs_in_zone3() {
+        &[]
+    } else {
+        &["npm", "pip", "cargo", "rubygems", "maven"]
+    };
+    for ecosystem in local_ecosystems {
         let state = match config.rootfs_base_dir.as_deref() {
             None => "not_configured",
             Some(base) if !base.join(ecosystem).is_dir() => "missing_rootfs",

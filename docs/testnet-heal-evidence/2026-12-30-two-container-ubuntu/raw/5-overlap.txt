@@ -1,0 +1,54 @@
+Docker 29.9.2 on Windows (WSL2), 2026-12-30. old = 625b1ed, new = the fix.
+
+=== old service
+ INFO creg_sandboxd: sandbox engine status engine=nsjail isolated=true self_test_error="none"
+--- one package alone
+p1         answered after   2259 ms  ran, network evidence: ["p1.example.com"], run took 2243 ms
+--- four packages at once
+p1         answered after   2407 ms  ran, network evidence: ["p1.example.com"], run took 2391 ms
+p2         answered after  17612 ms  ran, network evidence: [], run took 17504 ms
+p3         answered after  17325 ms  ran, network evidence: [], run took 17304 ms
+p4         answered after  17757 ms  ran, network evidence: [], run took 17512 ms
+=== new service
+ INFO creg_sandboxd: sandbox engine status engine=nsjail isolated=true self_test_error="none"
+--- one package alone
+p1         answered after   2172 ms  ran, network evidence: ["p1.example.com"], run took 2150 ms
+--- four packages at once
+p1         answered after   5832 ms  ran, network evidence: ["p1.example.com"], run took 1853 ms
+p2         answered after   2125 ms  ran, network evidence: ["p2.example.com"], run took 2109 ms
+p3         answered after   7918 ms  ran, network evidence: ["p3.example.com"], run took 2075 ms
+p4         answered after   3966 ms  ran, network evidence: ["p4.example.com"], run took 1836 ms
+--- npm and pypi at once
+creg-ov-py answered after   8402 ms  ran, network evidence: ["py.example.com"], run took 6462 ms
+p5         answered after   1929 ms  ran, network evidence: ["p5.example.com"], run took 1910 ms
+--- twenty packages at once
+p1         answered after   3708 ms  ran, network evidence: ["p1.example.com"], run took 1756 ms
+p2         answered after   5580 ms  ran, network evidence: ["p2.example.com"], run took 1858 ms
+p3         answered after  23672 ms  ran, network evidence: ["p3.example.com"], run took 1766 ms
+p4         answered after  36422 ms  ran, network evidence: ["p4.example.com"], run took 1817 ms
+p5         answered after   1939 ms  ran, network evidence: ["p5.example.com"], run took 1922 ms
+p6         answered after  30809 ms  ran, network evidence: ["p6.example.com"], run took 1744 ms
+p7         answered after  18324 ms  ran, network evidence: ["p7.example.com"], run took 1799 ms
+p8         answered after   7450 ms  ran, network evidence: ["p8.example.com"], run took 1855 ms
+p9         answered after  27290 ms  ran, network evidence: ["p9.example.com"], run took 1791 ms
+p10        answered after   9281 ms  ran, network evidence: ["p10.example.com"], run took 1817 ms
+p11        answered after  20138 ms  ran, network evidence: ["p11.example.com"], run took 1802 ms
+p12        answered after  11093 ms  ran, network evidence: ["p12.example.com"], run took 1801 ms
+p13        answered after  21896 ms  ran, network evidence: ["p13.example.com"], run took 1745 ms
+p14        answered after  12913 ms  ran, network evidence: ["p14.example.com"], run took 1809 ms
+p15        answered after  29058 ms  ran, network evidence: ["p15.example.com"], run took 1757 ms
+p16        answered after  16514 ms  ran, network evidence: ["p16.example.com"], run took 1774 ms
+p17        answered after  14730 ms  ran, network evidence: ["p17.example.com"], run took 1805 ms
+p18        answered after  25485 ms  ran, network evidence: ["p18.example.com"], run took 1799 ms
+p19        answered after  32702 ms  ran, network evidence: ["p19.example.com"], run took 1883 ms
+p20        answered after  34597 ms  ran, network evidence: ["p20.example.com"], run took 1864 ms
+own evidence only: 20 of 20, total 38 s
+--- another program holds DNS port 53 during a run
+p6         answered after     16 ms  REFUSED 500: sandbox execution failed: network sinkhole could not start, so the package was not run: bind sinkhole DNS/udp 127.0.0.1:53: Address already in use (os error 98)
+p7         answered after     25 ms  REFUSED 500: sandbox execution failed: network sinkhole could not start, so the package was not run: bind sinkhole DNS/udp 127.0.0.1:53: Address already in use (os error 98)
+--- port free again
+p6         answered after   1795 ms  ran, network evidence: ["p6.example.com"], run took 1783 ms
+p7         answered after   3529 ms  ran, network evidence: ["p7.example.com"], run took 1720 ms
+--- port 53 already held when the service starts
+ INFO creg_sandboxd: sandbox engine status engine=nsjail isolated=false self_test_error="creg-self-test-benign self-test could not run: network sinkhole could not start, so the package was not run: bind sinkhole DNS/udp 127.0.0.1:53: Address already in use (os error 98)"
+--- inbox files left: 0

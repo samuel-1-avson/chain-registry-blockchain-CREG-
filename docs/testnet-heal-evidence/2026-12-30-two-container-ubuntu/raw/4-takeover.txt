@@ -1,0 +1,26 @@
+=== H. old single-container file (scanner files added), then this file from the same directory
+ Container chain-registry-stub-1  Started
+ Container creg-validator  Started
+old: status=running user=10002:10002 privileged=false
+2026-12-30T21:45:47.588890Z  INFO creg_node: REST API listening on http://0.0.0.0:8080
+uid=10002(creg-consensus) gid=10002(creg-consensus) groups=10002(creg-consensus)
+total 20
+-rw-r--r-- 1 10002 10002 3584 Dec 30 21:45 chain-spec.cached.json
+-rw-r--r-- 1 10002 10002  128 Dec 30 21:45 chain-spec.cached.json.sig
+drwxr-xr-x 2 10002 10002 4096 Dec 30 21:45 chain.rocksdb
+-rw-r--r-- 1 10002 10002 1747 Dec 30 21:45 validator-set-history.json
+ Container creg-validator  Recreate
+ Container creg-validator  Recreated
+ Container chain-registry-creg-sandboxd-1  Started
+ Container creg-validator  Started
+new: status=running user=10002:10002 privileged=false
+2026-12-30T21:46:07.719497Z  INFO creg_node: REST API listening on http://0.0.0.0:8080
+creg-validator Up 20 seconds (healthy)
+chain-registry-creg-sandboxd-1 Up 20 seconds
+chain-registry-stub-1 Up 41 seconds
+chain-registry_creg_sandbox_inbox
+chain-registry_creg_zone_ipc
+chain-registry_validator-data
+dev_creg_sandbox_inbox
+dev_creg_zone_ipc
+dev_validator-data

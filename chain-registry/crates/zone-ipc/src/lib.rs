@@ -40,7 +40,9 @@ use std::net::SocketAddr;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -500,6 +502,23 @@ impl ZoneKeyring {
             )
         })
     }
+}
+
+/// Next request ID for a call made by this process.
+///
+/// A server keeps one [`ReplayWindow`] per caller zone for its whole lifetime,
+/// so every client a process creates for a link must share one sequence, and a
+/// restarted caller must not reuse IDs the server has already seen. The
+/// sequence therefore starts at the current time in microseconds. It then
+/// grows by one per call, so concurrent requests stay inside the window.
+pub fn next_request_id() -> u64 {
+    static NEXT: LazyLock<AtomicU64> = LazyLock::new(|| {
+        let micros = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |elapsed| elapsed.as_micros());
+        AtomicU64::new(u64::try_from(micros).unwrap_or(1).max(1))
+    });
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// 128-slot sliding replay window tracking monotonic request IDs per caller link.
@@ -1484,6 +1503,22 @@ mod tests {
         assert_ne!(op_cons, op_gw);
         assert_eq!(format!("{gw_cons:?}"), "ZoneLinkKey([REDACTED])");
         assert_eq!(format!("{master:?}"), "ZoneIpcToken([REDACTED])");
+    }
+
+    #[test]
+    fn next_request_id_survives_a_caller_restart() {
+        let first = next_request_id();
+        let second = next_request_id();
+        assert!(second > first);
+        // A window that saw a caller's earlier run accepts the new run: 2026
+        // timestamps are far above any count of earlier calls.
+        assert!(first > 1_700_000_000_000_000);
+        let mut window = ReplayWindow::default();
+        for id in 1..=500 {
+            window.check_and_record(id).unwrap();
+        }
+        window.check_and_record(first).unwrap();
+        window.check_and_record(second).unwrap();
     }
 
     #[test]

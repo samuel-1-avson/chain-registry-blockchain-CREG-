@@ -1,0 +1,187 @@
+# docker-compose.validator-two-container.yml
+# One Chain Registry validator, with package code kept away from its keys:
+#   - `validator`     (`creg-node`, UID 10002): consensus, P2P, API, signing keys
+#   - `creg-sandboxd` (UID 200000): runs untrusted packages; no keys, no network
+#
+# Status: the startup check and package runs were tested on Ubuntu 24.04 with
+# throwaway keys. Do not move a live validator to it yet: the shipped build has not
+# run as an admitted validator. Packages are checked one at a time.
+#
+# Move every validator of a network at the same time. Only this setup records the
+# host names a package looks up, and that counts in the vote (DF004). Next to
+# validators on the single-container files, votes on the same package can differ
+# and miss the quorum.
+#
+# See docs/testnet-heal-evidence/2026-12-30-two-container-ubuntu/README.md.
+#
+# The two containers share only a Unix socket and an inbox for package files.
+# The node refuses to start until the sandbox container reports a passing
+# self-test (MAL-001).
+#
+#   sudo apparmor_parser -r -W config/sandbox/zone3-apparmor.profile
+#   docker compose --env-file validator.env -f docker-compose.validator-two-container.yml up -d --build
+#
+# Required env vars: the ones listed in docker-compose.validator.yml, plus
+#   CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX   # openssl rand -hex 32
+#   CREG_PEERS                     # HTTP address of at least one synced node
+#   CREG_SCANNER_DIR               # known_malicious_hashes.json, osv_snapshot.json
+#   CREG_SCANNER_PROFILE_DIGEST    # digest the network published for that bundle
+#   CREG_OSV_SNAPSHOT_EPOCH        # epoch of that bundle
+#
+# The service, container and data volume names match docker-compose.validator.yml
+# on purpose. Started from the same directory, this file replaces that validator
+# and keeps its chain data, so one key never signs from two containers.
+
+services:
+  validator:
+    image: chain-registry-node-secure:latest
+    build:
+      context: .
+      target: secure-node
+    container_name: "${CREG_CONTAINER_NAME:-creg-validator}"
+    # Fixed: the sandbox container accepts requests from this UID only.
+    user: "10002:10002"
+    # 200000 shares the package inbox, 10010 the zone IPC socket.
+    group_add:
+      - "200000"
+      - "10010"
+    read_only: true
+    cap_drop:
+      - ALL
+    # Keep Docker's default seccomp and AppArmor profiles here. Only
+    # creg-sandboxd needs the relaxed ones.
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    restart: unless-stopped
+    depends_on:
+      - creg-sandboxd
+    ports:
+      - "${CREG_API_HOST_PORT:-8080}:8080"
+      - "${CREG_P2P_HOST_PORT:-9000}:9000"
+    environment:
+      CREG_SANDBOX_BACKEND: zone3
+      CREG_SANDBOX_IPC_ADDR: unix:///run/creg-ipc/sandbox.sock
+      CREG_SANDBOX_INBOX_DIR: /var/lib/creg-sandbox/inbox
+      CREG_SANDBOX_LINK_KEY: ${CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX:?set it to the output of openssl rand -hex 32}
+      CREG_ZONE_IPC_SERVER_UIDS: "sandbox=${CREG_SANDBOX_UID:-200000}"
+      CREG_PUBLIC_VALIDATOR: "true"
+      CREG_IS_VALIDATOR: "${CREG_IS_VALIDATOR:-true}"
+      CREG_TESTNET: "true"
+      CREG_NODE_ID: "${CREG_NODE_ID:-node-1}"
+      CREG_DATA_DIR: /data
+      CREG_VALIDATOR_KEY: "${CREG_VALIDATOR_KEY:?set CREG_VALIDATOR_KEY in your env file}"
+      CREG_VALIDATOR_PQ_KEY: "${CREG_VALIDATOR_PQ_KEY:-}"
+      CREG_VALIDATOR_PQ_KEY_NEXT: "${CREG_VALIDATOR_PQ_KEY_NEXT:-}"
+      CREG_OPERATOR_API_KEY: "${CREG_OPERATOR_API_KEY:?set a high-entropy server-side operator API key}"
+      CREG_LISTEN: "0.0.0.0:8080"
+      CREG_P2P_LISTEN: "/ip4/0.0.0.0/tcp/9000"
+      CREG_P2P_SEEDS: "${CREG_P2P_SEEDS:-${CREG_VALIDATOR_P2P_SEEDS:-}}"
+      # HTTP sync peers. A validator without one refuses to start, because it
+      # could not fetch blocks it missed.
+      CREG_PEERS: "${CREG_PEERS:?set it to at least one HTTP sync peer of your network}"
+      CREG_VALIDATOR_P2P_SEEDS: "${CREG_VALIDATOR_P2P_SEEDS:-}"
+      CREG_CHAIN_SPEC_URL: "${CREG_CHAIN_SPEC_URL:-https://spec.testnet.cregnet.dev/chain-spec.json}"
+      CREG_VALIDATOR_SET: "${VALIDATOR_SET_JSON:-}"
+      CREG_BLOCK_INTERVAL: "${CREG_BLOCK_INTERVAL:-2}"
+      CREG_WEAK_SUBJECTIVITY_CHECKPOINT: "${CREG_WEAK_SUBJECTIVITY_CHECKPOINT:-}"
+      CREG_REQUIRE_CERTIFIED_COMMITTEES: "${CREG_REQUIRE_CERTIFIED_COMMITTEES:-false}"
+      CREG_ETH_RPC: "${CREG_ETH_RPC:?set CREG_ETH_RPC to the Sepolia RPC URL}"
+      CREG_TOKEN_ADDR: "${TESTNET_TOKEN_ADDR:?set TESTNET_TOKEN_ADDR from the signed spec}"
+      CREG_STAKING_ADDR: "${TESTNET_STAKING_ADDR:?set TESTNET_STAKING_ADDR from the signed spec}"
+      CREG_REGISTRY_ADDR: "${TESTNET_REGISTRY_ADDR:?set TESTNET_REGISTRY_ADDR from the signed spec}"
+      CREG_IPFS_URL: "${CREG_IPFS_URL:?set CREG_IPFS_URL to the shared IPFS API URL}"
+      CREG_PG_URL: "${CREG_PG_URL:-}"
+      CREG_NAMESPACE_AUTHORITY_NPM_VERIFIER_PATH: "${CREG_NAMESPACE_AUTHORITY_NPM_VERIFIER_PATH:-}"
+      CREG_NAMESPACE_AUTHORITY_PYPI_VERIFIER_PATH: "${CREG_NAMESPACE_AUTHORITY_PYPI_VERIFIER_PATH:-}"
+      CREG_NAMESPACE_AUTHORITY_VERIFIER_TIMEOUT_SECS: "${CREG_NAMESPACE_AUTHORITY_VERIFIER_TIMEOUT_SECS:-30}"
+      CREG_NAMESPACE_AUTHORITY_MAX_EVIDENCE_BYTES: "${CREG_NAMESPACE_AUTHORITY_MAX_EVIDENCE_BYTES:-2097152}"
+      CREG_NAMESPACE_AUTHORITY_MAX_ARTIFACT_BYTES: "${CREG_NAMESPACE_AUTHORITY_MAX_ARTIFACT_BYTES:-16777216}"
+      CREG_NAMESPACE_AUTHORITY_MAX_RESULT_BYTES: "${CREG_NAMESPACE_AUTHORITY_MAX_RESULT_BYTES:-65536}"
+      CREG_NAMESPACE_AUTHORITY_MAX_CONCURRENT_VERIFICATIONS: "${CREG_NAMESPACE_AUTHORITY_MAX_CONCURRENT_VERIFICATIONS:-2}"
+      CREG_NAMESPACE_AUTHORITY_ARCHIVE_MAX_BYTES: "${CREG_NAMESPACE_AUTHORITY_ARCHIVE_MAX_BYTES:-10737418240}"
+      CREG_NAMESPACE_AUTHORITY_ARCHIVE_MAX_ENTRIES: "${CREG_NAMESPACE_AUTHORITY_ARCHIVE_MAX_ENTRIES:-100000}"
+      CREG_NAMESPACE_AUTHORITY_ARCHIVE_MIN_RETENTION_SECS: "${CREG_NAMESPACE_AUTHORITY_ARCHIVE_MIN_RETENTION_SECS:-31536000}"
+      CREG_ZK_KEYS_DIR: "${CREG_ZK_KEYS_DIR:-/app/circuits}"
+      CREG_YARA_RULES_DIR: "${CREG_YARA_RULES_DIR:-/app/rules}"
+      # The shipped node build refuses to start without the network's scanner
+      # bundle. Every validator needs the same one, or their verdicts differ.
+      CREG_SCANNER_PROFILE_DIGEST: "${CREG_SCANNER_PROFILE_DIGEST:?set it to the scanner profile digest your network published}"
+      CREG_THREAT_DB_PATH: /scanner/known_malicious_hashes.json
+      CREG_OSV_CONSENSUS: "true"
+      CREG_OSV_BLOCK_CRITICAL: "true"
+      CREG_OSV_LIVE_FALLBACK: "false"
+      CREG_OSV_SNAPSHOT_PATH: /scanner/osv_snapshot.json
+      CREG_OSV_SNAPSHOT_EPOCH: "${CREG_OSV_SNAPSHOT_EPOCH:?set it to the OSV snapshot epoch your network published}"
+      CREG_ML_ENABLED: "${CREG_ML_ENABLED:-true}"
+      CREG_ML_MODEL_PATH: /app/models
+      CREG_TLS_CERT: "${CREG_TLS_CERT:-/app/certs/server.crt}"
+      CREG_TLS_KEY: "${CREG_TLS_KEY:-/app/certs/server.key}"
+      RUST_LOG: "${RUST_LOG:-info,chain_registry_node=debug,consensus=debug}"
+    volumes:
+      - validator-data:/data
+      - creg_zone_ipc:/run/creg-ipc:rw
+      - creg_sandbox_inbox:/var/lib/creg-sandbox/inbox:rw
+      - ./circuits:/app/circuits:ro
+      - ./models:/app/models:ro
+      - ./rules:/app/rules:ro
+      - ${CREG_SCANNER_DIR:?set it to the directory holding the scanner bundle}:/scanner:ro
+      - ./testnet/certs:/app/certs:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/v1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      # The node waits up to 180 s for the sandbox self-test.
+      start_period: 240s
+
+  # Same isolation settings as creg-sandboxd in docker-compose.validator-v2.yml;
+  # scripts/sandbox/verify-zone3-profiles.py checks both.
+  creg-sandboxd:
+    build:
+      context: .
+      target: creg-sandboxd
+    image: creg-validator-sandboxd:v2
+    user: "${CREG_SANDBOX_UID:-200000}:${CREG_SANDBOX_GID:-200000}"
+    group_add:
+      - "200000"
+      - "10010"
+    read_only: true
+    network_mode: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      # On hosts without AppArmor set CREG_SANDBOX_APPARMOR_PROFILE=unconfined.
+      - seccomp=${CREG_SANDBOX_DOCKER_SECCOMP:-./config/sandbox/zone3-docker-seccomp.json}
+      - apparmor=${CREG_SANDBOX_APPARMOR_PROFILE:-creg-zone3-sandbox}
+      # Lets nsjail mount the jail's own /proc. Never add this to `validator`.
+      - systempaths=unconfined
+    pids_limit: 512
+    mem_limit: 2g
+    cpus: "2.0"
+    restart: unless-stopped
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+    environment:
+      RUST_LOG: ${CREG_SANDBOX_RUST_LOG:-info}
+      CREG_SANDBOX_IPC_ADDR: unix:///run/creg-ipc/sandbox.sock
+      CREG_ZONE_IPC_PEER_UIDS: "consensus=10002"
+      CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX: ${CREG_ZONE_LINK_KEY_CONSENSUS_TO_SANDBOX:?set it to the output of openssl rand -hex 32}
+      CREG_SANDBOX_ENGINE: ${CREG_SANDBOX_ENGINE:-nsjail}
+      CREG_SANDBOX_UID_MAP: ${CREG_SANDBOX_UID_MAP:-auto}
+      CREG_SANDBOX_TRACER: ${CREG_SANDBOX_TRACER:-nsjail-log}
+      CREG_SANDBOX_SCRATCH_DIR: /tmp/creg-sandbox
+      CREG_SANDBOX_INBOX_DIR: /var/lib/creg-sandbox/inbox
+    # The rootfs comes from the image. A volume over it would keep an old copy
+    # after an image upgrade, and the self-test would fail.
+    volumes:
+      - creg_zone_ipc:/run/creg-ipc:rw
+      - creg_sandbox_inbox:/var/lib/creg-sandbox/inbox:rw
+
+volumes:
+  validator-data:
+  creg_zone_ipc:
+  creg_sandbox_inbox:

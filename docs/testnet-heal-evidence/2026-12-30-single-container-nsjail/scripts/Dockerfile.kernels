@@ -1,0 +1,11 @@
+FROM ubuntu:24.04@sha256:a853f94d226358a79c740cfc7bce0c289748f3fe3488d921d038ccd752c61b60 AS kern
+RUN apt-get update && mkdir /k && cd /k && for m in linux-image-generic linux-image-generic-hwe-24.04; do \
+      p=$(apt-cache depends "$m" | awk '/Depends: linux-image-[0-9]/{print $2; exit}'); echo "$m -> $p"; apt-get download "$p"; done && \
+    for d in *.deb; do dpkg-deb --fsys-tarfile "$d" | tar -x --wildcards './boot/vmlinuz-*' ; done && ls -la /k/boot
+FROM creg-nsjail-test:probe AS guest
+USER 0:0
+COPY guest-init.sh probe.sh /
+FROM ubuntu:24.04@sha256:a853f94d226358a79c740cfc7bce0c289748f3fe3488d921d038ccd752c61b60
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 e2fsprogs && rm -rf /var/lib/apt/lists/*
+COPY --from=kern /k/boot /boot-k
+RUN --mount=type=bind,from=guest,target=/guest mke2fs -q -t ext4 -d /guest /disk.img 900M

@@ -6,6 +6,7 @@
 use anyhow::{bail, Context, Result};
 use common::{PackageId, PackageManifest};
 use sha2::{Digest, Sha256};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use validator::kernel_sandbox::TriggerSpecV1;
@@ -75,6 +76,22 @@ fn read_inbox_artifact(artifact_ref: &str, content_hash: &str) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+/// How long an AI agent replay waits for its turn. The agent has 45 s in total
+/// by default, so it is better told that the sandbox is busy.
+const REPLAY_QUEUE_LIMIT: Duration = Duration::from_secs(5);
+
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Run one package at a time, because runs share the network sinkhole. The
+/// time limit starts when the package's turn comes, not while it waits.
+async fn run_in_turn<T>(
+    limit: Duration,
+    run: impl Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    let _turn = TURN.lock().await;
+    tokio::time::timeout(limit, run).await
+}
+
 pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneResponse {
     match req {
         ZoneRequest::Health {} => ZoneResponse::Health {
@@ -107,6 +124,7 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                     fallback_active: !status.isolated,
                     rootfs_configured,
                     max_timeout_secs: 10,
+                    self_test_error: status.self_test_error,
                 },
             };
             match serde_json::to_string(&report) {
@@ -184,6 +202,13 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                 bypass_cache: true,
                 ..SandboxConfig::default()
             };
+            let Ok(_turn) = tokio::time::timeout(REPLAY_QUEUE_LIMIT, TURN.lock()).await else {
+                return ZoneResponse::Error {
+                    code: 503,
+                    message: "the sandbox is busy with another package; continue without a replay"
+                        .into(),
+                };
+            };
             let res = tokio::time::timeout(
                 capped.saturating_add(Duration::from_secs(2)),
                 run_with_config(&pkg_id, &tarball, &manifest, config),
@@ -211,7 +236,7 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                 },
                 Ok(Err(e)) => ZoneResponse::Error {
                     code: 500,
-                    message: format!("sandbox replay failed: {e}"),
+                    message: format!("sandbox replay failed: {e:#}"),
                 },
                 Err(_) => ZoneResponse::Error {
                     code: 504,
@@ -292,7 +317,7 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                 bypass_cache: true,
                 ..SandboxConfig::default()
             };
-            let res = tokio::time::timeout(
+            let res = run_in_turn(
                 Duration::from_secs(120 + 60),
                 run_with_config(&pkg_id, &tarball, &manifest, config),
             )
@@ -313,7 +338,7 @@ pub async fn handle_sandbox_request(sender: ZoneId, req: ZoneRequest) -> ZoneRes
                 },
                 Ok(Err(e)) => ZoneResponse::Error {
                     code: 500,
-                    message: format!("sandbox execution failed: {e}"),
+                    message: format!("sandbox execution failed: {e:#}"),
                 },
                 Err(_) => ZoneResponse::Error {
                     code: 504,
@@ -354,6 +379,17 @@ async fn main() -> Result<()> {
     .await?;
 
     tracing::info!(ipc = %bind_addr, "Zone 3 creg-sandboxd online (INV-01 enforced)");
+    // Run the engine self-test now, so its result is in the log and ready
+    // before the validator asks for it.
+    tokio::spawn(async {
+        let status = validator::sandbox::engine_status().await;
+        tracing::info!(
+            engine = %status.engine,
+            isolated = status.isolated,
+            self_test_error = status.self_test_error.as_deref().unwrap_or("none"),
+            "sandbox engine status"
+        );
+    });
     server
         .serve(|sender, req| Box::pin(handle_sandbox_request(sender, req)))
         .await
@@ -414,6 +450,43 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn packages_run_one_at_a_time_and_waiting_is_not_timed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        let run = || {
+            run_in_turn(Duration::from_millis(900), async {
+                assert_eq!(RUNNING.fetch_add(1, Ordering::SeqCst), 0, "runs overlap");
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                RUNNING.fetch_sub(1, Ordering::SeqCst);
+            })
+        };
+        // The fourth run starts after 1.2 s, later than its own limit.
+        let (a, b, c, d) = tokio::join!(run(), run(), run(), run());
+        assert!([a, b, c, d].iter().all(Result::is_ok));
+    }
+
+    #[tokio::test]
+    async fn an_agent_replay_does_not_wait_behind_a_long_run() {
+        let _running = TURN.lock().await;
+        let tarball = b"package";
+        let replay = handle_sandbox_request(
+            ZoneId::AgentRunner,
+            ZoneRequest::RunSandboxReplay {
+                package_canonical: "npm:foo@1.0.0".into(),
+                content_hash: hex::encode(Sha256::digest(tarball)),
+                tarball_b64: zone_ipc::encode_b64(tarball),
+                manifest_json: serde_json::to_string(&PackageManifest::default()).unwrap(),
+                trigger_spec_json: serde_json::to_string(&TriggerSpecV1::default()).unwrap(),
+                timeout_secs: 10,
+            },
+        );
+        let response = tokio::time::timeout(Duration::from_secs(10), replay)
+            .await
+            .expect("the replay is refused well before the running package ends");
+        assert!(matches!(response, ZoneResponse::Error { code: 503, .. }));
+    }
+
     #[test]
     fn inbox_rejects_path_traversal() {
         assert!(read_inbox_artifact("../artifact", &"00".repeat(32)).is_err());
@@ -471,13 +544,18 @@ mod tests {
             ZoneResponse::Capabilities { report_json } => {
                 let parsed: ZoneCapabilityReportV1 = serde_json::from_str(&report_json).unwrap();
                 assert_eq!(parsed.zone, ZoneId::Sandbox);
-                assert!(matches!(
-                    parsed.capabilities,
-                    ZoneCapabilitiesV1::Sandbox {
-                        max_timeout_secs: 10,
-                        ..
-                    }
-                ));
+                let expected = validator::sandbox::engine_status().await;
+                let ZoneCapabilitiesV1::Sandbox {
+                    fallback_active,
+                    max_timeout_secs: 10,
+                    self_test_error,
+                    ..
+                } = parsed.capabilities
+                else {
+                    panic!("unexpected capabilities: {:?}", parsed.capabilities);
+                };
+                assert_eq!(fallback_active, !expected.isolated);
+                assert_eq!(self_test_error, expected.self_test_error);
             }
             other => panic!("unexpected response: {other:?}"),
         }

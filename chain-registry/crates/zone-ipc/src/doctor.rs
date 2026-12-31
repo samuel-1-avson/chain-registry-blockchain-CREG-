@@ -400,6 +400,7 @@ mod tests {
                 fallback_active: false,
                 rootfs_configured: true,
                 max_timeout_secs: 30,
+                self_test_error: None,
             },
             ZoneId::AgentRunner => ZoneCapabilitiesV1::AgentRunner {
                 ai_mode: "hybrid_escalate".to_string(),

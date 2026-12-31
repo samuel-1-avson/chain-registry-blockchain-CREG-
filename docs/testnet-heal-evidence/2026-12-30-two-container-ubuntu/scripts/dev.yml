@@ -1,0 +1,14 @@
+# Test-only: a one-validator dev chain, so a package can go through the whole node.
+services:
+  ipfs:
+    image: ipfs/kubo:v0.39.0
+    environment: {IPFS_PROFILE: "server,test"}
+  validator:
+    image: creg-node-dev:test
+    environment:
+      CREG_CHAIN_SPEC_URL: !reset null
+      CREG_SPEC_SIGNATURE_URL: !reset null
+      CREG_CHAIN_ID: creg-two-container-test
+      CREG_NODE_ID: node-1
+      CREG_VALIDATOR_SET: '{"validators":[{"id":"node-1","alias":"v1","pubkey":"${DEV_PUB:?}","eth_address":"0x1000000000000000000000000000000000000009","stake":100,"reputation":100,"status":"online"}]}'
+      CREG_IPFS_URL: http://ipfs:5001

@@ -1,0 +1,10 @@
+#  TEST ONLY: nsjail + shipped config + npm rootfs, without the Rust build 
+FROM ubuntu:24.04@sha256:a853f94d226358a79c740cfc7bce0c289748f3fe3488d921d038ccd752c61b60 AS nsjail-probe
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    libnl-route-3-200 libprotobuf32t64 && rm -rf /var/lib/apt/lists/* && \
+    groupadd -g 10002 creg-consensus && useradd -r -u 10002 -g 10002 -s /usr/sbin/nologin creg-consensus && \
+    mkdir -p /data && chown 10002:10002 /data
+COPY --from=nsjail-builder /build/nsjail/nsjail /usr/bin/nsjail
+COPY --chown=10002:10002 config/sandbox /app/config/sandbox
+COPY --from=rootfs-npm --chown=0:0 --chmod=a-w,a+rX / /app/config/sandbox/rootfs/npm
+USER 10002:10002

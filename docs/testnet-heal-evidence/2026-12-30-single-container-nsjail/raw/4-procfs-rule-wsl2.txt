@@ -1,0 +1,35 @@
+##### default masks
+6.18.58.1-microsoft-standard-WSL2
+id=10002 capeff=0000000000000000
+--- container mounts at or under /proc
+/ -> /proc rw,nosuid,nodev,noexec,relatime
+/bus -> /proc/bus ro,nosuid,nodev,noexec,relatime
+/fs -> /proc/fs ro,nosuid,nodev,noexec,relatime
+/irq -> /proc/irq ro,nosuid,nodev,noexec,relatime
+/sys -> /proc/sys ro,nosuid,nodev,noexec,relatime
+/sysrq-trigger -> /proc/sysrq-trigger ro,nosuid,nodev,noexec,relatime
+/ -> /proc/acpi ro,relatime
+/null -> /proc/interrupts rw,nosuid
+/null -> /proc/kcore rw,nosuid
+/null -> /proc/keys rw,nosuid
+/ -> /proc/scsi ro,relatime
+/null -> /proc/timer_list rw,nosuid
+--- all procfs instances in this mount namespace
+/ -> /proc
+/bus -> /proc/bus
+/fs -> /proc/fs
+/irq -> /proc/irq
+/sys -> /proc/sys
+/sysrq-trigger -> /proc/sysrq-trigger
+--- plain kernel test: new userns+mountns+pidns, mount a fresh procfs
+RESULT fresh procfs mount: ALLOWED, pids: 4
+
+##### systempaths=unconfined
+6.18.58.1-microsoft-standard-WSL2
+id=10002 capeff=0000000000000000
+--- container mounts at or under /proc
+/ -> /proc rw,nosuid,nodev,noexec,relatime
+--- all procfs instances in this mount namespace
+/ -> /proc
+--- plain kernel test: new userns+mountns+pidns, mount a fresh procfs
+RESULT fresh procfs mount: ALLOWED, pids: 4

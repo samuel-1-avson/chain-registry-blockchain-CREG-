@@ -5,10 +5,9 @@ use common::{PackageId, PackageManifest};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use zone_ipc::{
-    encode_b64, ServerUidPolicy, ZoneEndpoint, ZoneId, ZoneIpcClient, ZoneIpcToken, ZoneLinkKey,
-    ZoneRequest, ZoneResponse,
+    encode_b64, next_request_id, ServerUidPolicy, ZoneEndpoint, ZoneId, ZoneIpcClient,
+    ZoneIpcToken, ZoneLinkKey, ZoneRequest, ZoneResponse,
 };
 
 use super::tools::SandboxReplayExecutor;
@@ -17,15 +16,11 @@ use crate::sandbox::{SandboxConfig, SandboxResult};
 
 pub struct ZoneIpcReplayExecutor {
     client: ZoneIpcClient,
-    next_request_id: AtomicU64,
 }
 
 impl ZoneIpcReplayExecutor {
     pub fn new(client: ZoneIpcClient) -> Self {
-        Self {
-            client,
-            next_request_id: AtomicU64::new(1),
-        }
+        Self { client }
     }
 }
 
@@ -56,8 +51,7 @@ impl SandboxReplayExecutor for ZoneIpcReplayExecutor {
                 trigger_spec_json,
                 timeout_secs: timeout_secs.clamp(1, 10),
             };
-            let req_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-            match self.client.call(req_id, &req).await? {
+            match self.client.call(next_request_id(), &req).await? {
                 ZoneResponse::SandboxReplayResult {
                     sandbox_result_json,
                     content_hash: echoed_content_hash,

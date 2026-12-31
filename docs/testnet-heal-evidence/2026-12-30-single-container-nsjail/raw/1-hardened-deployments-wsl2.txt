@@ -1,0 +1,92 @@
+
+=================== validator-yml (docker-compose.validator.yml)
+user=10002:10002 readonly=true capdrop=[ALL] capadd=[] masked_paths=12 readonly_paths=5
+  security_opt: no-new-privileges:true
+  security_opt: seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":
+  security_opt: apparmor=unconfined
+  tmpfs: /run rw,nosuid,nodev,size=64m
+  tmpfs: /tmp rw,noexec,nosuid,size=512m
+  tmpfs: /var/lib/creg-sandbox-scratch size=1g,mode=0700,exec,uid=10002,gid=10002
+id=10002:10002 seccomp=2 nnp=1 capeff=0000000000000000 proc_overmounts=11
+scratch_base=/var/lib/creg-sandbox-scratch owner=10002:10002 700
+nsjail_exit=0
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T13:53:48+0000][1] mountPt():187 open('/tmp/nsjail.10002.root//proc/kcore', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-30T13:53:48+0000][1] mountPt():187 open('/tmp/nsjail.10002.root//proc/latency_stats', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:53:48+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/latency_stats' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.10002.root//proc/latency_stats' failed: No such file or directory
+[W][2026-12-30T13:53:48+0000][1] mountPt():187 open('/tmp/nsjail.10002.root//proc/sched_debug', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:53:48+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/sched_debug' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.10002.root//proc/sched_debug' failed: No such file or directory
+[W][2026-12-30T13:53:48+0000][1] mountPt():187 open('/tmp/nsjail.10002.root//proc/timer_list', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-30T13:53:48+0000][1] mountPt():187 open('/tmp/nsjail.10002.root//proc/timer_stats', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:53:48+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/timer_stats' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.10002.root//proc/timer_stats' failed: No such file or directory
+[W][2026-12-30T13:53:48+0000][1] mountPt():180 mkdir('/tmp/nsjail.10002.root//proc/asound'): No such file or directory
+[W][2026-12-30T13:53:48+0000][1] mountPt():221 mount(''/proc/asound' flags:MS_RDONLY type:'tmpfs' options:'size=4k' dir:true mandatory:false') src:'none' dstpath:'/tmp/nsjail.10002.root//proc/asound' failed: No such file or directory
+VERDICT: jail started, /bin/true ran
+
+=================== start-script-sh-uid1000
+user=1000:1000 readonly=true capdrop=[ALL] capadd=[] masked_paths=12 readonly_paths=5
+  security_opt: no-new-privileges:true
+  security_opt: seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":
+  tmpfs: /run rw,nosuid,nodev,size=64m
+  tmpfs: /tmp rw,noexec,nosuid,size=512m
+  tmpfs: /var/lib/creg-sandbox-scratch rw,nosuid,nodev,size=1g
+id=1000:1000 seccomp=2 nnp=1 capeff=0000000000000000 proc_overmounts=11
+scratch_base=/var/lib/creg-sandbox-scratch owner=0:0 1777
+nsjail_exit=0
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T13:53:57+0000][1] mountPt():187 open('/tmp/nsjail.1000.root//proc/kcore', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-30T13:53:57+0000][1] mountPt():187 open('/tmp/nsjail.1000.root//proc/latency_stats', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:53:57+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/latency_stats' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.1000.root//proc/latency_stats' failed: No such file or directory
+[W][2026-12-30T13:53:57+0000][1] mountPt():187 open('/tmp/nsjail.1000.root//proc/sched_debug', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:53:57+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/sched_debug' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.1000.root//proc/sched_debug' failed: No such file or directory
+[W][2026-12-30T13:53:57+0000][1] mountPt():187 open('/tmp/nsjail.1000.root//proc/timer_list', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-30T13:53:57+0000][1] mountPt():187 open('/tmp/nsjail.1000.root//proc/timer_stats', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:53:57+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/timer_stats' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.1000.root//proc/timer_stats' failed: No such file or directory
+[W][2026-12-30T13:53:57+0000][1] mountPt():180 mkdir('/tmp/nsjail.1000.root//proc/asound'): No such file or directory
+[W][2026-12-30T13:53:57+0000][1] mountPt():221 mount(''/proc/asound' flags:MS_RDONLY type:'tmpfs' options:'size=4k' dir:true mandatory:false') src:'none' dstpath:'/tmp/nsjail.1000.root//proc/asound' failed: No such file or directory
+VERDICT: jail started, /bin/true ran
+
+=================== start-script-ps1-uid10002
+user=10002:10002 readonly=true capdrop=[ALL] capadd=[] masked_paths=12 readonly_paths=5
+  security_opt: no-new-privileges:true
+  security_opt: seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":
+  tmpfs: /run rw,nosuid,nodev,size=64m
+  tmpfs: /tmp rw,noexec,nosuid,size=512m
+  tmpfs: /var/lib/creg-sandbox-scratch rw,nosuid,nodev,size=1g
+id=10002:10002 seccomp=2 nnp=1 capeff=0000000000000000 proc_overmounts=11
+scratch_base=/var/lib/creg-sandbox-scratch owner=0:0 1777
+nsjail_exit=0
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T13:54:03+0000][1] mountPt():187 open('/tmp/nsjail.10002.root//proc/kcore', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-30T13:54:03+0000][1] mountPt():187 open('/tmp/nsjail.10002.root//proc/latency_stats', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:54:03+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/latency_stats' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.10002.root//proc/latency_stats' failed: No such file or directory
+[W][2026-12-30T13:54:03+0000][1] mountPt():187 open('/tmp/nsjail.10002.root//proc/sched_debug', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:54:03+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/sched_debug' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.10002.root//proc/sched_debug' failed: No such file or directory
+[W][2026-12-30T13:54:03+0000][1] mountPt():187 open('/tmp/nsjail.10002.root//proc/timer_list', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-30T13:54:03+0000][1] mountPt():187 open('/tmp/nsjail.10002.root//proc/timer_stats', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:54:03+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/timer_stats' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.10002.root//proc/timer_stats' failed: No such file or directory
+[W][2026-12-30T13:54:03+0000][1] mountPt():180 mkdir('/tmp/nsjail.10002.root//proc/asound'): No such file or directory
+[W][2026-12-30T13:54:03+0000][1] mountPt():221 mount(''/proc/asound' flags:MS_RDONLY type:'tmpfs' options:'size=4k' dir:true mandatory:false') src:'none' dstpath:'/tmp/nsjail.10002.root//proc/asound' failed: No such file or directory
+VERDICT: jail started, /bin/true ran
+
+=================== control-v2-sandboxd
+user=200000:200000 readonly=true capdrop=[ALL] capadd=[] masked_paths=0 readonly_paths=0
+  security_opt: no-new-privileges:true
+  security_opt: seccomp={"defaultAction":"SCMP_ACT_ERRNO","defaultErrnoRet":
+  tmpfs: /tmp rw,nosuid,nodev,size=512m
+  tmpfs: /var/lib/creg-sandbox-scratch rw,nosuid,nodev,size=1g
+id=200000:200000 seccomp=2 nnp=1 capeff=0000000000000000 proc_overmounts=0
+scratch_base=/var/lib/creg-sandbox-scratch owner=0:0 1777
+nsjail_exit=0
+--- nsjail log (warnings, errors, fatal)
+[W][2026-12-30T13:54:11+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/kcore', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-30T13:54:11+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/latency_stats', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:54:11+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/latency_stats' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.200000.root//proc/latency_stats' failed: No such file or directory
+[W][2026-12-30T13:54:11+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/sched_debug', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:54:11+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/sched_debug' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.200000.root//proc/sched_debug' failed: No such file or directory
+[W][2026-12-30T13:54:11+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/timer_list', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): Permission denied
+[W][2026-12-30T13:54:11+0000][1] mountPt():187 open('/tmp/nsjail.200000.root//proc/timer_stats', O_CREAT|O_RDONLY|O_CLOEXEC, 0644): No such file or directory
+[W][2026-12-30T13:54:11+0000][1] mountPt():221 mount(''/dev/null' -> '/proc/timer_stats' flags:MS_RDONLY|MS_BIND|MS_REC|MS_PRIVATE type:'' options:'' dir:false mandatory:false') src:'/dev/null' dstpath:'/tmp/nsjail.200000.root//proc/timer_stats' failed: No such file or directory
+[W][2026-12-30T13:54:11+0000][1] mountPt():180 mkdir('/tmp/nsjail.200000.root//proc/asound'): No such file or directory
+[W][2026-12-30T13:54:11+0000][1] mountPt():221 mount(''/proc/asound' flags:MS_RDONLY type:'tmpfs' options:'size=4k' dir:true mandatory:false') src:'none' dstpath:'/tmp/nsjail.200000.root//proc/asound' failed: No such file or directory
+VERDICT: jail started, /bin/true ran
