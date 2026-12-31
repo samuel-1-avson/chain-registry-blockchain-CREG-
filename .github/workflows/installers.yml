@@ -1,0 +1,57 @@
+name: Release installers
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - ".github/workflows/installers.yml"
+      - ".github/workflows/release-binaries.yml"
+      - ".github/workflows/release-desktop.yml"
+      - "chain-registry/crates/cli/src/update.rs"
+      - "chain-registry/scripts/install-creg*"
+      - "chain-registry/scripts/release-inputs.test.mjs"
+      - "chain-registry/testnet/docker-compose*.yml"
+      - "chain-registry/testnet/phase-c/r7/**"
+      - "chain-registry/testnet/phase-c/r9/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/installers.yml"
+      - ".github/workflows/release-binaries.yml"
+      - ".github/workflows/release-desktop.yml"
+      - "chain-registry/crates/cli/src/update.rs"
+      - "chain-registry/scripts/install-creg*"
+      - "chain-registry/scripts/release-inputs.test.mjs"
+      - "chain-registry/testnet/docker-compose*.yml"
+      - "chain-registry/testnet/phase-c/r7/**"
+      - "chain-registry/testnet/phase-c/r9/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Signed downloads (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: chain-registry
+    steps:
+      # actions/checkout v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # actions/setup-node v4.4.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "22"
+
+      - name: Installers refuse unsigned and forged releases
+        run: node --test scripts/install-creg.test.mjs
+
+      - name: Release workflows and verifiers agree
+        run: node --test scripts/release-inputs.test.mjs

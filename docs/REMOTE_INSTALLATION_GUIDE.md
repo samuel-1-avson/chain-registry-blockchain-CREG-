@@ -27,7 +27,7 @@ When an external developer, node operator, or user attempts to install CREG on a
 - **What Has Been Done & Is Live Now:**
   1. **Public CDN Hosting:** The CREG Testnet Spec Server (`https://spec.testnet.cregnet.dev`) now actively hosts both universal install scripts (`/install.sh` and `/install.ps1`) and precompiled release archives under `/dist/`.
   2. **Automated Platform Detection:** The scripts automatically detect the user's OS and CPU architecture (Linux x86_64, macOS, Windows amd64).
-  3. **Cryptographic SHA-256 Verification:** Installers automatically fetch `SHA256SUMS` and verify the cryptographic checksum of downloaded binaries before unpacking.
+  3. **Signature and SHA-256 verification:** The installers check with [`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/) (3 or newer, installed separately) that `SHA256SUMS` was signed by the CREG release workflow for the requested version, then compare the archive with it, before unpacking. They refuse unsigned releases.
   4. **Auto-Configuration of Testnet Spec & PATH:** The scripts automatically download the signed testnet chain spec (`chain-spec.sepolia.json` and `.sig`) to `~/.creg/` and register `~/.creg/bin` into the user's shell profile (`.bashrc`/`.zshrc`) or Windows Registry `PATH`.
   5. **Docker Fallback Shim:** If an unsupported platform or environment is detected, the installer offers an instant Docker-based CLI shim with zero host compilation.
 
@@ -74,7 +74,7 @@ curl -fsSL https://spec.testnet.cregnet.dev/install.sh | bash
 #### What this command does:
 1. Detects OS (`Linux` / `Darwin`) and Architecture (`x86_64` / `arm64`).
 2. Downloads `chain-registry-v0.4.4-testnet-linux-amd64.tar.gz` directly from `https://spec.testnet.cregnet.dev/dist/`.
-3. Downloads `SHA256SUMS` and verifies that the archive matches the exact cryptographic hash.
+3. Downloads `SHA256SUMS` and `SHA256SUMS.bundle`, verifies the release signature with `cosign`, and checks that the archive matches the signed hash.
 4. Extracts `creg` (CLI) and `creg-node` (Daemon) into `~/.creg/bin`.
 5. Downloads the active signed Sepolia testnet chain spec (`chain-spec.sepolia.json` and `.sig`) to `~/.creg/`.
 6. Appends `export PATH="$HOME/.creg/bin:$PATH"` to your `~/.bashrc` or `~/.zshrc`.
@@ -104,7 +104,7 @@ irm https://spec.testnet.cregnet.dev/install.ps1 | iex
 
 #### What this command does:
 1. Downloads `chain-registry-v0.4.4-testnet-windows-amd64.zip` from `https://spec.testnet.cregnet.dev/dist/`.
-2. Downloads `SHA256SUMS` and verifies the SHA-256 hash using `Get-FileHash`.
+2. Downloads `SHA256SUMS` and `SHA256SUMS.bundle`, verifies the release signature with `cosign` (`winget install Sigstore.Cosign`), and checks the archive with `Get-FileHash`.
 3. Extracts `creg.exe` to `$env:USERPROFILE\.creg\bin\creg.exe`.
 4. Syncs the signed testnet specification to `$env:USERPROFILE\.creg\chain-spec.sepolia.json`.
 5. Permanently registers `$env:USERPROFILE\.creg\bin` into the Windows User Environment `Path` registry so all future PowerShell and CMD terminals can run `creg` globally.
@@ -150,8 +150,13 @@ If your remote environment has restricted egress or strict compliance policies, 
 # 1. Download archive and checksums
 curl -fsSL https://spec.testnet.cregnet.dev/dist/chain-registry-v0.4.4-testnet-linux-amd64.tar.gz -o creg.tar.gz
 curl -fsSL https://spec.testnet.cregnet.dev/dist/SHA256SUMS -o SHA256SUMS
+curl -fsSL https://spec.testnet.cregnet.dev/dist/SHA256SUMS.bundle -o SHA256SUMS.bundle
 
-# 2. Verify SHA-256
+# 2. Verify the signature first, then the archive. Stop if either check fails.
+cosign verify-blob --bundle SHA256SUMS.bundle \
+  --certificate-identity "https://github.com/samuel-1-avson/chain-registry-blockchain-CREG-/.github/workflows/release-binaries.yml@refs/tags/v0.4.4-testnet" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  SHA256SUMS
 sha256sum creg.tar.gz
 grep "chain-registry-v0.4.4-testnet-linux-amd64.tar.gz" SHA256SUMS
 

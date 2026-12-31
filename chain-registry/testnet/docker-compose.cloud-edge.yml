@@ -11,7 +11,7 @@ x-cloud-edge-network: &cloud-edge-network
 
 services:
   ipfs-perms:
-    image: ipfs/kubo:latest
+    image: ipfs/kubo:v0.43.2@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b
     container_name: creg-cloud-ipfs-perms
     user: "0:0"
     volumes:
@@ -31,7 +31,7 @@ services:
       - creg-cloud-edge
 
   ipfs:
-    image: ipfs/kubo:latest
+    image: ipfs/kubo:v0.43.2@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b
     container_name: creg-cloud-ipfs
     volumes:
       - cloud-ipfs-data:/data/ipfs

@@ -106,7 +106,7 @@
     },
     {
       "path": "testnet/docker-compose.validator.yml",
-      "sha256": "feed97b3889ee5a8779521fc5d2dc3ca76d4f55e709503c1fa1d70b8efc50719"
+      "sha256": "52a24ae1db5ed91a07c96d832ffd978bb6a97e3c2e754daf9d1d71a0b0f64b4b"
     },
     {
       "path": "testnet/genesis.json",
