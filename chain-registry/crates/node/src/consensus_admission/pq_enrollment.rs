@@ -474,7 +474,7 @@ async fn tick_with_quiet_period(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use common::crypto::SigningKey;
     use std::sync::Arc;
@@ -487,7 +487,7 @@ mod tests {
         SigningKey::from_ed25519_seed(&[seed; 32])
     }
 
-    fn member(index: u8) -> common::Validator {
+    pub(crate) fn member(index: u8) -> common::Validator {
         common::Validator {
             id: format!("validator-{index}"),
             alias: format!("validator-{index}"),
@@ -500,7 +500,7 @@ mod tests {
         }
     }
 
-    fn registration(
+    pub(crate) fn registration(
         validator: &common::Validator,
         pq_pubkey: Option<String>,
     ) -> crate::ValidatorRegistrationStatus {
@@ -516,7 +516,7 @@ mod tests {
         }
     }
 
-    fn registrations(
+    pub(crate) fn registrations(
         entries: impl IntoIterator<Item = crate::ValidatorRegistrationStatus>,
     ) -> HashMap<String, crate::ValidatorRegistrationStatus> {
         entries
@@ -681,19 +681,27 @@ mod tests {
         assert!(rejects(&shrunk));
     }
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         _dir: tempfile::TempDir,
-        state: SharedState,
-        store: Arc<AttestationStore>,
-        p2p: crate::p2p::P2PHandle,
-        rx: tokio::sync::mpsc::Receiver<crate::p2p::P2PCommand>,
+        pub(crate) state: SharedState,
+        pub(crate) store: Arc<AttestationStore>,
+        pub(crate) p2p: crate::p2p::P2PHandle,
+        pub(crate) rx: tokio::sync::mpsc::Receiver<crate::p2p::P2PCommand>,
         bootstrap: common::ValidatorSet,
         tip_hash: String,
     }
 
     fn fixture(registrations: HashMap<String, crate::ValidatorRegistrationStatus>) -> Fixture {
+        fixture_with_members((1..=4).map(member).collect(), registrations)
+    }
+
+    /// Validator-1 at block #1 of a chain whose certified set is `members`.
+    pub(crate) fn fixture_with_members(
+        members: Vec<common::Validator>,
+        registrations: HashMap<String, crate::ValidatorRegistrationStatus>,
+    ) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let bootstrap = common::ValidatorSet::new((1..=4).map(member).collect());
+        let bootstrap = common::ValidatorSet::new(members);
         let chain = crate::chain_store::ChainStore::open(dir.path()).unwrap();
         let genesis_hash = chain.tip_hash().unwrap();
         let genesis_ts = chain
@@ -798,7 +806,7 @@ mod tests {
         }
     }
 
-    fn broadcast_topics(
+    pub(crate) fn broadcast_topics(
         rx: &mut tokio::sync::mpsc::Receiver<crate::p2p::P2PCommand>,
     ) -> Vec<String> {
         let mut topics = Vec::new();

@@ -1139,9 +1139,10 @@ Rate limiting (`p2p_rate_limit.rs`) applies on ingress.
 | Mechanism | Purpose |
 |-----------|---------|
 | **`validator_set_sync`** | Keeps runtime validator set aligned with `Staking.sol` (Active / Unbonding / Ejected) |
-| **`consensus_admission`** | Active validators sign and submit admission bundles for new applicants |
+| **`consensus_admission`** | Active validators sign and submit admission bundles for new applicants. Each validator reads the block that approved an applicant from the `ValidatorApprovedByConsensus` event itself and counts the finality lag from it; a peer's transaction notice only says where to look |
 | **`CREG_ETH_RPC`** | Archive-capable Sepolia RPC (Infura/Alchemy recommended; optional internal Geth for GCP observers/faucet) |
-| **`CREG_VALIDATOR_SET_FINALITY_LAG`** | L1 blocks to wait before applying staking events (default 2 on testnet) |
+| **`CREG_VALIDATOR_SET_FINALITY_LAG`** | L1 blocks to wait before applying staking events or admitting an approved applicant (default 2 on testnet) |
+| **`CREG_ETH_LOG_CHUNK_BLOCKS`** | Most L1 blocks one `eth_getLogs` request covers (default 10000); lower it if the RPC provider rejects that range |
 | **`CREG_ETH_RPC_FALLBACKS`** | Multi-RPC quorum so one bad RPC cannot skew membership |
 | **Bridge worker** | Disabled research-only legacy checkpoint path. `Registry.sol` reverts `submitRollupBatch`; not a validator-vote or settlement path |
 
