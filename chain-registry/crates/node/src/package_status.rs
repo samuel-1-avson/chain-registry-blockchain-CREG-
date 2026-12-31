@@ -1238,6 +1238,57 @@ mod tests {
         assert_eq!(fx.leaf(&canonical), leaf);
     }
 
+    /// HI-12: whether a version is the baseline for the next publication
+    /// follows its quarantine and release at the heights they happened.
+    #[test]
+    fn baseline_history_follows_quarantine_and_release() {
+        let fx = fixture(Some(1));
+        let (rec, publish) = fx.certified_publish("delta", &publisher(24), "n-delta");
+        let canonical = rec.id.canonical();
+        fx.commit(fx.block(10, vec![publish])).expect("publish");
+        let hold = fx.qc(QUARANTINE_QC_DOMAIN, &canonical, &rec.content_hash, None, 3);
+        fx.commit(fx.block(
+            20,
+            vec![Transaction::QuarantineV1 {
+                record: rec.clone(),
+                reason_code: CregFindingCategoryV1::Backdoor,
+                quorum_certificate: hold,
+            }],
+        ))
+        .expect("quarantine");
+        let release = fx.qc(
+            QUARANTINE_RESOLUTION_QC_DOMAIN,
+            &canonical,
+            &rec.content_hash,
+            Some(QuarantineOutcomeV1::Release),
+            3,
+        );
+        fx.commit(fx.block(
+            30,
+            vec![Transaction::QuarantineResolutionV1 {
+                package_canonical: canonical.clone(),
+                content_hash: rec.content_hash.clone(),
+                outcome: QuarantineOutcomeV1::Release,
+                quorum_certificate: release,
+            }],
+        ))
+        .expect("release");
+
+        let baseline = || {
+            (0..=3)
+                .map(|height| {
+                    fx.store
+                        .verified_manifest_as_of("npm", "delta", height)
+                        .expect("history")
+                        .is_some()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(baseline(), [false, true, false, true]);
+        fx.store.rebuild_package_index().expect("rebuild");
+        assert_eq!(baseline(), [false, true, false, true]);
+    }
+
     #[test]
     fn resolution_and_validator_revocation_need_matching_certificates() {
         let fx = fixture(Some(1));

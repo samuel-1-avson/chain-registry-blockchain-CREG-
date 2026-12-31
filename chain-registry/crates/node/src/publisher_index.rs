@@ -1,8 +1,8 @@
 // crates/node/src/publisher_index.rs
 // An in-memory index of per-publisher statistics, rebuilt from the chain
 // at startup and updated as new blocks arrive.
-// This is what backs GET /v1/publishers/:pubkey in the REST API,
-// which the validator reputation stage queries.
+// This is what backs GET /v1/publishers/:pubkey in the REST API. It follows
+// this node's own tip, so votes do not read it; see `evidence_inputs`.
 
 use chrono::{DateTime, Utc};
 use common::{Block, Transaction};

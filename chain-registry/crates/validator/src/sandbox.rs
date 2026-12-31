@@ -121,7 +121,8 @@ fn spawn_nsjail_self_test_loop(
 pub const SANDBOX_ENFORCING_POLICY_BUNDLES: &[&str] = &[];
 
 /// Engine-level sandbox finding ids that are advisory while sandbox findings
-/// are not enforced. All `KB-*` and `SB-*` findings are covered as well.
+/// are not enforced. All `KB-*` and `SB-*` findings are covered as well, and
+/// so is `DF004`, which the diff stage derives from the hosts a run contacted.
 pub const SHADOW_SANDBOX_FINDING_IDS: &[&str] = &[
     SB_ENGINE_FAILED,
     SB_OUTPUT_FLOOD,
@@ -130,6 +131,7 @@ pub const SHADOW_SANDBOX_FINDING_IDS: &[&str] = &[
     "SB-TIMEOUT",
     "SB-TELEMETRY-TRUNCATED",
     "SB-COVERAGE-GAP",
+    "DF004",
 ];
 
 /// True when the active policy bundle enforces sandbox findings.
@@ -142,8 +144,13 @@ pub fn sandbox_findings_enforced() -> bool {
 /// reported, but excluded from the deterministic score, the evidence digest and
 /// rejection reasons.
 pub fn is_shadow_sandbox_finding(id: &str) -> bool {
-    (id.starts_with("KB-") || SHADOW_SANDBOX_FINDING_IDS.contains(&id))
-        && !sandbox_findings_enforced()
+    is_sandbox_evidence(id) && !sandbox_findings_enforced()
+}
+
+/// True for findings that report what a sandbox run observed. They count
+/// toward the vote only under an enforcing policy bundle.
+pub fn is_sandbox_evidence(id: &str) -> bool {
+    id.starts_with("KB-") || SHADOW_SANDBOX_FINDING_IDS.contains(&id)
 }
 
 /// Detect (once per process) which sandbox engine this process can run.

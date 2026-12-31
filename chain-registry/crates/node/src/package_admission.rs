@@ -100,6 +100,12 @@ impl std::fmt::Display for PublisherAdmissionError {
 
 impl std::error::Error for PublisherAdmissionError {}
 
+/// How far in the future a publisher proof may be issued.
+pub const MAX_PUBLISHER_PROOF_CLOCK_SKEW_SECS: i64 = 300;
+
+/// How far in the future a publisher proof may expire (24 hours).
+pub const MAX_PUBLISHER_PROOF_LIFETIME_SECS: i64 = 86_400;
+
 /// Compute the hybrid analysis committee at admission time for consistent mandatory set across nodes.
 /// `validator_set` must be the set blocks at the next height are checked against
 /// (`verification_set_at`): a block whose committee names another set is refused.
@@ -1325,13 +1331,13 @@ async fn verify_publisher_dual_proof(
     }
     let now = chrono::Utc::now().timestamp();
     let issued_at = request.submitted_at.timestamp();
-    if issued_at > now.saturating_add(300) {
+    if issued_at > now.saturating_add(MAX_PUBLISHER_PROOF_CLOCK_SKEW_SECS) {
         anyhow::bail!("Publisher proof issued-at time is too far in the future");
     }
     if request.publisher_expires_at <= now as u64 {
         anyhow::bail!("Publisher proof has expired");
     }
-    if request.publisher_expires_at > now.saturating_add(86_400) as u64 {
+    if request.publisher_expires_at > now.saturating_add(MAX_PUBLISHER_PROOF_LIFETIME_SECS) as u64 {
         anyhow::bail!("Publisher proof expiry exceeds the 24-hour maximum");
     }
     let expected_claim = format!("{}:{}", request.id.ecosystem, request.id.name);

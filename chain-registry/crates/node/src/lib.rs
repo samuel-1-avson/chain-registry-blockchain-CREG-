@@ -16,6 +16,7 @@ pub mod config;
 pub mod consensus_admission;
 pub mod equivocation_monitor;
 pub mod events;
+pub mod evidence_inputs;
 pub mod finalized_tx;
 pub mod gossip;
 pub mod hybrid_activation;
