@@ -342,13 +342,19 @@ impl PendingPool {
     }
 
     /// Returns entries ready for validation (not in progress, or stuck > 5 min)
-    /// that are not waiting for a retry.
-    pub fn ready_for_validation(&mut self) -> Vec<PublishRequest> {
+    /// that are not waiting for a retry. An entry that `is_running` is not
+    /// stuck, however old it is.
+    pub fn ready_for_validation(
+        &mut self,
+        is_running: impl Fn(&str) -> bool,
+    ) -> Vec<PublishRequest> {
         let now = Utc::now();
         let cutoff = now - Duration::minutes(5);
         let eligible: Vec<_> = self
             .entries
-            .values_mut()
+            .iter_mut()
+            .filter(|(canonical, _)| !is_running(canonical))
+            .map(|(_, entry)| entry)
             .filter(|e| !e.in_progress || e.received_at < cutoff)
             .filter(|e| e.retry_at.is_none_or(|at| at <= now))
             .collect();
@@ -375,6 +381,12 @@ impl PendingPool {
         }
 
         requests
+    }
+
+    /// Make an entry look older than it is.
+    #[cfg(test)]
+    pub(crate) fn backdate(&mut self, canonical: &str, age: Duration) {
+        self.entries.get_mut(canonical).unwrap().received_at = Utc::now() - age;
     }
 
     pub fn len(&self) -> usize {
@@ -440,26 +452,46 @@ mod tests {
         let mut pool = PendingPool::new();
         pool.insert(sample_request("pkg", "hash-a"));
 
-        assert_eq!(pool.ready_for_validation().len(), 1);
+        assert_eq!(pool.ready_for_validation(|_| false).len(), 1);
         assert_eq!(
             pool.retry_later(canonical, 2, Duration::minutes(1)),
             Some(1)
         );
         assert!(pool.contains(canonical));
-        assert!(pool.ready_for_validation().is_empty(), "retry is not due");
+        assert!(
+            pool.ready_for_validation(|_| false).is_empty(),
+            "retry is not due"
+        );
 
         // An entry older than the stuck-entry cutoff must still wait.
-        let entry = pool.entries.get_mut(canonical).unwrap();
-        entry.received_at = Utc::now() - Duration::minutes(10);
-        assert!(pool.ready_for_validation().is_empty(), "retry is not due");
+        pool.backdate(canonical, Duration::minutes(10));
+        assert!(
+            pool.ready_for_validation(|_| false).is_empty(),
+            "retry is not due"
+        );
 
         pool.entries.get_mut(canonical).unwrap().retry_at = Some(Utc::now());
-        assert_eq!(pool.ready_for_validation().len(), 1);
+        assert_eq!(pool.ready_for_validation(|_| false).len(), 1);
         assert_eq!(pool.retry_later(canonical, 2, Duration::minutes(1)), None);
         assert_eq!(
             pool.retry_later("npm:gone@1.0.0", 2, Duration::zero()),
             None
         );
+    }
+
+    /// A task that died without cleaning up leaves its entry in progress.
+    #[test]
+    fn an_old_entry_in_progress_is_offered_again_only_when_nothing_runs_it() {
+        let canonical = "npm:pkg@1.0.0";
+        let mut pool = PendingPool::new();
+        pool.insert(sample_request("pkg", "hash-a"));
+        assert_eq!(pool.ready_for_validation(|_| false).len(), 1);
+        assert!(pool.ready_for_validation(|_| false).is_empty(), "too young");
+
+        pool.backdate(canonical, Duration::minutes(10));
+        assert!(pool.ready_for_validation(|key| key == canonical).is_empty());
+        assert_eq!(pool.get(canonical).unwrap().attempt_count, 1);
+        assert_eq!(pool.ready_for_validation(|_| false).len(), 1);
     }
 
     #[test]

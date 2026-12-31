@@ -20,8 +20,8 @@ const MAX_SANDBOX_ATTEMPTS: u32 = 4;
 const SANDBOX_RETRY_SECS: u64 = 30;
 /// Longest time `creg-sandboxd` spends on one package.
 const SANDBOX_PACKAGE_LIMIT_SECS: u64 = 180;
-/// Queued packages a vote round waits for. The pipeline starts no new batch
-/// while a round is open, so this bounds how long a failing round delays others.
+/// Queued packages a vote round waits for. A round holds one of the
+/// `PIPELINE_SEMAPHORE` permits, so this bounds how long a failing one does.
 const MAX_QUEUED_PACKAGES_PER_ROUND: u64 = 3;
 
 pub async fn run(
@@ -61,6 +61,7 @@ pub async fn run(
         }
     };
 
+    let mut running = RunningPackages::new();
     loop {
         ticker.tick().await;
         if let Err(e) = tick(
@@ -68,6 +69,7 @@ pub async fn run(
             &tx_out,
             p2p_handle.clone(),
             http_vote_gossip.clone(),
+            &mut running,
         )
         .await
         {
@@ -113,12 +115,25 @@ fn http_vote_fanout_peers(peers: &[String], enabled: bool) -> Option<Vec<String>
     Some(urls)
 }
 
+/// Tasks of the packages being processed, by canonical name.
+pub(crate) type RunningPackages = HashMap<String, tokio::task::JoinHandle<()>>;
+
+/// Start every package that is ready, without waiting for any of them: a vote
+/// round can stay open for minutes, and peers may need this validator's vote on
+/// the next package meanwhile.
 pub(crate) async fn tick(
     state: Arc<RwLock<NodeState>>,
     tx_out: &FinalizedTxSender,
     p2p_handle: crate::p2p::P2PHandle,
     http_vote_gossip: Option<Arc<crate::gossip::Gossip>>,
+    running: &mut RunningPackages,
 ) -> anyhow::Result<()> {
+    for (canonical, task) in running.extract_if(|_, task| task.is_finished()) {
+        if let Err(e) = task.await {
+            tracing::error!("Package task for {canonical} panicked: {e}");
+        }
+    }
+
     // Observer nodes sync validator-set state from L1 but do not run local
     // validation. Draining the pending pool here would remove submissions with
     // no chain record, so `GET /v1/packages/:canonical` would 404 immediately.
@@ -128,7 +143,8 @@ pub(crate) async fn tick(
 
     let pending: Vec<PublishRequest> = {
         let mut s = state.write().await;
-        s.pending_pool.ready_for_validation()
+        s.pending_pool
+            .ready_for_validation(|canonical| running.contains_key(canonical))
     };
 
     if pending.is_empty() {
@@ -136,23 +152,16 @@ pub(crate) async fn tick(
     }
     tracing::info!("Pipeline processing {} package(s)", pending.len());
 
-    let handles: Vec<_> = pending
-        .into_iter()
-        .map(|req| {
-            let state = Arc::clone(&state);
-            let sender = tx_out.clone();
-            let p2p_handle = p2p_handle.clone();
-            let http_vote_gossip = http_vote_gossip.clone();
-            tokio::spawn(async move {
-                process_package(state, req, sender, p2p_handle, http_vote_gossip.as_deref()).await;
-            })
-        })
-        .collect();
-
-    for h in handles {
-        if let Err(e) = h.await {
-            tracing::error!("Package task panicked: {}", e);
-        }
+    for req in pending {
+        let canonical = req.id.canonical();
+        let state = Arc::clone(&state);
+        let sender = tx_out.clone();
+        let p2p_handle = p2p_handle.clone();
+        let http_vote_gossip = http_vote_gossip.clone();
+        let task = tokio::spawn(async move {
+            process_package(state, req, sender, p2p_handle, http_vote_gossip.as_deref()).await;
+        });
+        running.insert(canonical, task);
     }
     Ok(())
 }
@@ -1600,7 +1609,7 @@ mod sandbox_queue_tests {
         let canonical = request.id.canonical();
         let mut pool = crate::pending_pool::PendingPool::new();
         pool.insert(request);
-        pool.ready_for_validation();
+        pool.ready_for_validation(|_| false);
 
         let refused = anyhow::anyhow!("Zone 3 content binding mismatch");
         assert!(!retry_after_sandbox_fault(&mut pool, &canonical, &refused));
