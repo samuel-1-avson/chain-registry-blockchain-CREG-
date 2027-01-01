@@ -1590,6 +1590,36 @@ rule TestMaliciousPayload {{
         Ok(())
     }
 
+    /// The snapshots that `phase-c-real-fleet` builds need before they
+    /// approve anything. They match no package.
+    fn write_scanner_snapshots(dir: &std::path::Path) -> anyhow::Result<()> {
+        let known_malicious: serde_json::Map<String, Value> = (0..1_000)
+            .map(|index| {
+                let entry = serde_json::json!({
+                    "label": "test", "threat_level": 5, "source": "test"
+                });
+                (format!("{index:064x}"), entry)
+            })
+            .collect();
+        let threats = serde_json::json!({
+            "schema": "creg-threat-db-v1",
+            "source": "https://mb-api.abuse.ch/api/v1/",
+            "source_response_sha256": "0".repeat(64),
+            "built_at": "test",
+            "entries": known_malicious,
+        });
+        let advisories = serde_json::json!({
+            "epoch": "test",
+            "schema": "creg-osv-snapshot-v1",
+            "source": "https://api.osv.dev/v1/query",
+            "built_at": "test",
+            "entries": { "npm:other@1.0.0": [] },
+        });
+        std::fs::write(dir.join("threats.json"), threats.to_string())?;
+        std::fs::write(dir.join("osv.json"), advisories.to_string())?;
+        Ok(())
+    }
+
     async fn spawn_mock_staking_rpc(staked_balance: u64) -> String {
         async fn handle_rpc(Json(payload): Json<Value>, staked_result: String) -> Json<Value> {
             Json(serde_json::json!({
@@ -2151,7 +2181,7 @@ rule TestMaliciousPayload {{
         keys: Vec<SigningKey>,
         set: common::ValidatorSet,
         payload: Vec<u8>,
-        _env: [EnvRestore; 4],
+        _env: Vec<EnvRestore>,
         _dirs: [TempDir; 2],
         // Last, so that the environment is restored under the lock.
         _guard: tokio::sync::MutexGuard<'static, ()>,
@@ -2162,12 +2192,20 @@ rule TestMaliciousPayload {{
             let guard = env_lock().lock().await;
             let rules = tempfile::tempdir()?;
             write_rules(rules.path(), 5)?;
-            let env = [
+            write_scanner_snapshots(rules.path())?;
+            let snapshot = |name| rules.path().join(name).display().to_string();
+            let mut env = vec![
                 EnvRestore::set("CREG_YARA_RULES_DIR", rules.path().display().to_string()),
+                EnvRestore::set("CREG_THREAT_DB_PATH", snapshot("threats.json")),
+                EnvRestore::set("CREG_OSV_SNAPSHOT_PATH", snapshot("osv.json")),
+                EnvRestore::set("CREG_OSV_SNAPSHOT_EPOCH", "test"),
+                EnvRestore::set("CREG_OSV_CONSENSUS", "true"),
                 EnvRestore::set("CREG_DEV_SANDBOX", "true"),
                 EnvRestore::set("CREG_TESTNET", "true"),
                 EnvRestore::set("CREG_OSV_LIVE_FALLBACK", "false"),
             ];
+            let profile = ml_validator::scanner_profile::current().digest;
+            env.push(EnvRestore::set("CREG_SCANNER_PROFILE_DIGEST", profile));
             let payload = make_tarball("index.js", "module.exports = () => 'safe';")?;
             let ipfs_url = spawn_mock_ipfs(payload.clone(), StatusCode::OK).await;
             let (state, data) = make_test_state(1, ipfs_url).await?;
