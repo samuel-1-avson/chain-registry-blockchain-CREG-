@@ -401,12 +401,37 @@ async fn connect_mesh(nodes: &[&NodeHarness], expected_peers: usize) {
     tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
+/// Finalize one block per height.
+///
+/// Only the proposer of a height gets its transaction. Given to every node, it
+/// would stay queued on the others after the block and make them propose more
+/// heights on their own, also while the crashed validator is down. That
+/// validator would then need block sync, which this rehearsal does not run.
 async fn drive_to(nodes: &[&NodeHarness], from: u64, to: u64, signers: &[&ValidatorKeys]) {
+    let candidates: Vec<consensus::vrf::VrfValidator> = signers
+        .iter()
+        .map(|keys| consensus::vrf::VrfValidator {
+            id: keys.id.clone(),
+            pubkey: hex::encode(keys.ed.verifying_key().as_bytes()),
+            vrf_output: None,
+            vrf_proof: None,
+        })
+        .collect();
     for height in from..=to {
-        let tx = signed_publish_tx(&format!("commit-replay-{height}"), signers);
-        for node in nodes {
-            node.tx_sender.send(tx.clone()).await.unwrap();
-        }
+        let tip = nodes[0].state.read().await.chain.tip_hash().unwrap();
+        let proposer = &consensus::vrf::rank_proposers(&candidates, &tip)[0];
+        let position = signers
+            .iter()
+            .position(|keys| &keys.id == proposer)
+            .expect("the proposer is one of the validators");
+        nodes[position]
+            .tx_sender
+            .send(signed_publish_tx(
+                &format!("commit-replay-{height}"),
+                signers,
+            ))
+            .await
+            .unwrap();
         wait_for_height(nodes, height, Duration::from_secs(30)).await;
     }
 }

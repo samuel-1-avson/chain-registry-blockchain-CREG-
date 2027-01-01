@@ -67,6 +67,29 @@ the authenticated validator set; it refuses a prepared value or COMMIT that
 conflicts with finalized history. This code still needs real fleet acceptance
 before the candidate feature build can replace the live image.
 
+## Messages that arrive out of order
+
+Gossip delivers each message once and does not order messages against each
+other, so a validator can receive them earlier than it can use them. The same
+bytes are also not delivered again within the gossip duplicate window, so what
+is dropped here is lost.
+
+- **A COMMIT before the local PREPARE quorum** is verified and kept. It counts
+  once the round is prepared on this node; a round never finalizes before that.
+- **A PREPARE or COMMIT before its proposal** is kept until the proposal
+  arrives, and then verified against that proposal. At most 8 votes per
+  validator and phase are kept, the newest ones, and 1,024 in total. They are
+  held in memory only.
+- **A proposal for a certified view before the single view-change votes** is
+  accepted when the 2f+1 votes it carries verify. It then ends the open round
+  of the earlier view, and the certified view becomes the durable view floor,
+  exactly as when the votes arrive one by one. The rules for a prepared value
+  do not change: the proposal must carry the highest one in the certificate,
+  and the journal still refuses a vote against an own COMMIT.
+
+Restart recovery stays strict: a recovered COMMIT without its prepared round
+stops the start.
+
 ## Required implementation before deployment
 
 1. Separate the immutable proposed block value from the view/leader envelope.
