@@ -114,6 +114,57 @@ of an R7 endpoint.
 
 ## Phase 1 — Generate the hybrid validator identity
 
+### Offline candidate profile
+
+If your build includes `creg validator candidate`, you can prepare and
+verify an applicant identity offline. Agree on a unique node ID first.
+Use local copies of the R9.1 spec and detached signature. The CLI checks
+them against its R9.1 pins before opening any credentials.
+
+Use a fresh, separate EVM wallet file containing the 32-byte secp256k1
+secret as hex. The CLI checks its address locally and retains only the
+file reference and public address. It cannot establish prior use or
+funding. Keep the wallet and passphrase in separate, owner-only files
+outside any checkout. On Unix use mode `0600` for files and `0700` for
+profile directories. On Windows restrict access to your account, SYSTEM
+and local administrators. Omit `--passphrase-file` to use a hidden prompt.
+
+```bash
+creg validator candidate init --profile operator-one \
+  --node-id "$AGREED_NODE_ID" --evm-key-file "$WALLET_FILE" \
+  --spec chain-spec.json --signature chain-spec.json.sig \
+  --passphrase-file "$PASSPHRASE_FILE"
+creg validator candidate verify --profile operator-one --passphrase-file "$PASSPHRASE_FILE"
+creg validator candidate show --profile operator-one --passphrase-file "$PASSPHRASE_FILE" --json
+creg validator candidate export --profile operator-one --passphrase-file "$PASSPHRASE_FILE" \
+  --out candidate.json
+```
+
+The default directory is `~/.creg/validators/operator-one/`. Use the same
+`--profiles-dir` on every command if you choose a different parent.
+Back up `profile.enc`, `identity.enc` and the external wallet securely.
+Keep the passphrase separately. Preserve the profile name, wallet path
+and the associated `data/` directory on restore. Initialization refuses
+an existing profile. If verification fails, check the original files
+and credentials before proceeding. Never generate replacement keys for
+an existing application.
+
+Each command supports `--json`. A successful check confirms local identity
+continuity only. It makes no claim about admission or voting. Only
+`export` writes public keys and the binding proof. It refuses to replace
+an existing file. Include the agreed `--stake` and an explicit
+`--public-p2p-endpoint` (public IP and port) if needed. Verify those
+values and the wallet address separately with the operators. The hybrid
+proof binds the signing keys, node ID and chain ID. The enrollment file
+is input for operator review, not a complete `--add-validator` roster entry.
+
+**Stop here for an encrypted profile.** This CLI step does not launch a
+node, expose runtime seeds, stake or submit a registration. The launcher
+integration is pending. Do not mount either encrypted file as a raw seed
+or generate a second identity for the same applicant.
+
+### Existing two-seed runtime procedure
+
 Use the `validator_pq_keytool` helper (source:
 `chain-registry/crates/cli/examples/validator_pq_keytool.rs`; build it from the
 matching R9.1 source or obtain it from the operator release bundle). It

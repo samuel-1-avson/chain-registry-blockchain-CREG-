@@ -349,7 +349,7 @@ fn api_error(status: StatusCode, error: impl Into<String>) -> ApiError {
     (status, Json(serde_json::json!({ "error": error.into() })))
 }
 
-fn validate_node_id(node_id: &str) -> Result<()> {
+pub(crate) fn validate_node_id(node_id: &str) -> Result<()> {
     if node_id.is_empty()
         || node_id.len() > 64
         || !node_id

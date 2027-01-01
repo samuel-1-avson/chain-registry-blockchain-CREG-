@@ -69,8 +69,14 @@ pub fn decrypt_key_file(path: &Path, passphrase: &str) -> Result<String> {
         return Ok(lines[0].to_string());
     }
 
+    decrypt_encrypted(&content, passphrase)
+}
+
+/// Strict envelope decoder for callers that must never accept legacy plaintext.
+pub(crate) fn decrypt_encrypted(content: &str, passphrase: &str) -> Result<String> {
+    let lines: Vec<&str> = content.trim().lines().collect();
     if lines.len() != 4 || lines[0] != ENC_HEADER {
-        anyhow::bail!("Invalid encrypted key file format at {}", path.display());
+        anyhow::bail!("Invalid encrypted key file format");
     }
 
     let salt: [u8; 32] = hex::decode(lines[1])
