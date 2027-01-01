@@ -1894,6 +1894,7 @@ dependencies = [
  "registry-view",
  "reqwest",
  "resolver",
+ "rustix 0.38.44",
  "scrypt",
  "semver 1.0.28",
  "serde",
@@ -1911,6 +1912,7 @@ dependencies = [
  "which",
  "whoami",
  "x25519-dalek",
+ "zeroize",
  "zip 9.1.2",
  "zone-ipc",
 ]

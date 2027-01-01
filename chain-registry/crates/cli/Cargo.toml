@@ -78,5 +78,10 @@ base64       = "0.22"
 tempfile = "3"
 alloy        = { workspace = true }
 
+zeroize = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "0.38", features = ["process"] }
+
 [lints]
 workspace = true

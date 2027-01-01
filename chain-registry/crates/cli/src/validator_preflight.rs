@@ -7,9 +7,10 @@ use std::{process::Stdio, time::Duration};
 const API: &str = "https://api.testnet.cregnet.dev";
 const SPEC: &str = "https://spec.testnet.cregnet.dev/r9/chain-spec.json";
 const SIGNATURE: &str = "https://spec.testnet.cregnet.dev/r9/chain-spec.json.sig";
-const CHAIN_ID: &str = "creg-r9-testnet-2026-12-21";
+pub(crate) const CHAIN_ID: &str = "creg-r9-testnet-2026-12-21";
 const SPEC_SIGNER: &str = "3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01";
-const SPEC_GENESIS: &str = "0xc17ee2114b73bfa74f66a92383cd9227df6e1b68b9c377a9f7a2b9bae14925ad";
+pub(crate) const SPEC_GENESIS: &str =
+    "0xc17ee2114b73bfa74f66a92383cd9227df6e1b68b9c377a9f7a2b9bae14925ad";
 // `/v1/public/chain/stats` reports the canonical block-0 hash, NOT the signed
 // spec's genesis commitment. These are deliberately separate trust anchors.
 const API_BLOCK_ZERO: &str = "9fe6f1c48c96919552ccb96bd8e56b78e8d364ae06281cb8f900688a3b64a2ed";
@@ -90,7 +91,7 @@ impl Report {
     }
 }
 
-fn verify_spec(spec: &ChainSpec, signature: &str) -> Result<()> {
+pub(crate) fn verify_spec(spec: &ChainSpec, signature: &str) -> Result<()> {
     ensure!(
         spec.chain_id == CHAIN_ID && spec.genesis_hash == SPEC_GENESIS,
         "The chain spec does not match the pinned R9.1 chain ID and genesis commitment"

@@ -40,6 +40,7 @@ mod stake;
 mod supply_chain;
 mod testnet;
 mod update;
+mod validator_candidate;
 mod validator_concentration;
 mod validator_onboarding;
 mod validator_ops;
@@ -656,6 +657,11 @@ enum AiCommands {
 
 #[derive(Subcommand, Debug, Clone)]
 enum ValidatorCommands {
+    /// Create and verify an offline R9.1 applicant identity.
+    Candidate {
+        #[command(subcommand)]
+        command: validator_candidate::Command,
+    },
     /// Run the read-only R9.1 candidate preflight; legacy R7 is opt-in.
     Onboard {
         /// Open the legacy wallet flow for an explicitly selected R7 endpoint only.
@@ -1556,6 +1562,9 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Validator { command } => {
             let global_json = matches!(cli.output, OutputFormat::Json);
             match command {
+                ValidatorCommands::Candidate { command } => {
+                    validator_candidate::run(command, global_json)?;
+                }
                 ValidatorCommands::Onboard {
                     legacy_r7,
                     node_id,
