@@ -3,7 +3,11 @@
 // PBFT consensus → writes finalised Transaction to the channel.
 
 use crate::vote_v4_round::RoundDecision;
-use crate::{finalized_tx::FinalizedTxSender, state::PackageRound, NodeState};
+use crate::{
+    finalized_tx::FinalizedTxSender,
+    state::{PackageRound, VotedOn},
+    NodeState,
+};
 use chrono::Utc;
 use common::{ChainRecord, PackageStatus, PublishRequest, Transaction, ValidatorVote};
 use consensus::{aggregate_evidence_votes, EvidenceVoteOutcome};
@@ -198,13 +202,27 @@ fn keep_undecided_until(publisher_expires_at: u64, now: i64) -> i64 {
         .min(now.saturating_add(crate::package_admission::MAX_PUBLISHER_PROOF_LIFETIME_SECS))
 }
 
-/// Whether the package was submitted again with other content since `req`. Its
-/// pending entry and round then belong to that content.
+/// The request that replaced `req`, with other content or a later
+/// authorization. The pending entry and the round then belong to it.
+fn replacement<'a>(state: &'a NodeState, req: &PublishRequest) -> Option<&'a PublishRequest> {
+    let pending = &state.pending_pool.get(&req.id.canonical())?.request;
+    let same = pending.content_hash == req.content_hash
+        && pending.publisher_expires_at == req.publisher_expires_at;
+    (!same).then_some(pending)
+}
+
 fn was_replaced(state: &NodeState, req: &PublishRequest) -> bool {
-    state
-        .pending_pool
-        .get(&req.id.canonical())
-        .is_some_and(|entry| entry.request.content_hash != req.content_hash)
+    replacement(state, req).is_some()
+}
+
+/// Digest of a v4 authorization, which votes are bound to. Otherwise empty.
+pub(crate) fn authorization_digest(req: &PublishRequest) -> String {
+    if req.publisher_authorization_version == 4 {
+        common::PublisherAuthorizationV1::from_publish_request(req)
+            .authorization_digest(&req.id, &req.content_hash)
+    } else {
+        String::new()
+    }
 }
 
 /// The votes, chain tip and validator set that a round was last checked with.
@@ -586,12 +604,7 @@ async fn process_package(
         }
     };
 
-    let publisher_authorization_digest = if req.publisher_authorization_version == 4 {
-        common::PublisherAuthorizationV1::from_publish_request(&req)
-            .authorization_digest(&req.id, &req.content_hash)
-    } else {
-        String::new()
-    };
+    let publisher_authorization_digest = authorization_digest(&req);
 
     let (signing_key, validator_pubkey) = {
         use common::crypto::SigningKey;
@@ -761,7 +774,8 @@ async fn process_package(
     // Store our own vote locally
     {
         let mut sw = state.write().await;
-        sw.record_package_vote(canonical.clone(), &req.content_hash, our_sig.clone());
+        let voted_on = VotedOn::new(&req.content_hash, &publisher_authorization_digest);
+        sw.record_package_vote(canonical.clone(), voted_on, our_sig.clone());
         if let Some(signature) = committee_qc_signature.clone() {
             sw.record_package_qc_signature(
                 &canonical,
@@ -1512,15 +1526,16 @@ fn summarize_vote_round(
     )
 }
 
-/// Drop the package and its votes. If it was submitted again with other
-/// content, keep what belongs to that.
+/// Drop the package and its votes. If another request replaced this one, keep
+/// what belongs to that.
 pub(crate) async fn cleanup(state: &Arc<RwLock<NodeState>>, req: &PublishRequest) {
     let canonical = req.id.canonical();
     let mut s = state.write().await;
-    let pending = s.pending_pool.get(&canonical);
-    match pending.map(|entry| entry.request.content_hash.clone()) {
-        Some(hash) if hash != req.content_hash => s.keep_package_votes_for(&canonical, &hash),
-        _ => {
+    let newer = replacement(&s, req)
+        .map(|newer| VotedOn::new(&newer.content_hash, &authorization_digest(newer)));
+    match newer {
+        Some(newer) => s.keep_package_votes_for(&canonical, &newer),
+        None => {
             s.pending_pool.remove(&canonical);
             s.clear_package_round(&canonical);
         }

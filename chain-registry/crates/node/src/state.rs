@@ -146,8 +146,8 @@ pub struct PackageRound {
     pub first_vote_at: DateTime<Utc>,
     pub last_vote_at: DateTime<Utc>,
     signatures: Vec<common::ValidatorSignature>,
-    /// The content hash each of `signatures` was given for, in the same order.
-    content_hashes: Vec<String>,
+    /// What each of `signatures` was given for, in the same order.
+    voted_on: Vec<VotedOn>,
     /// Committee certificate signatures gossiped with votes (ADR-019),
     /// one per (domain, validator id); the latest wins.
     qc_signatures: BTreeMap<(String, String), crate::committee_qc::QcVoteSignature>,
@@ -156,6 +156,30 @@ pub struct PackageRound {
     /// Changes with the recorded votes and signatures. No two rounds share a
     /// value, so a round that was dropped and opened again looks changed too.
     revision: u64,
+}
+
+/// What a validator voted on: content, under one publisher authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VotedOn {
+    content_hash: String,
+    /// Empty before publisher authorization v4.
+    authorization_digest: String,
+}
+
+impl VotedOn {
+    pub fn new(content_hash: &str, authorization_digest: &str) -> Self {
+        Self {
+            content_hash: content_hash.to_owned(),
+            authorization_digest: authorization_digest.to_owned(),
+        }
+    }
+}
+
+/// Content without a v4 authorization.
+impl From<&str> for VotedOn {
+    fn from(content_hash: &str) -> Self {
+        Self::new(content_hash, "")
+    }
 }
 
 fn next_round_revision() -> u64 {
@@ -171,7 +195,7 @@ fn is_same<T: Serialize>(a: &T, b: &T) -> bool {
 impl PackageRound {
     pub fn from_vote(
         subject: impl Into<String>,
-        content_hash: impl Into<String>,
+        voted_on: impl Into<VotedOn>,
         vote: common::ValidatorSignature,
     ) -> Self {
         let mut round = Self {
@@ -179,7 +203,7 @@ impl PackageRound {
             first_vote_at: Utc::now(),
             last_vote_at: Utc::now(),
             signatures: vec![vote],
-            content_hashes: vec![content_hash.into()],
+            voted_on: vec![voted_on.into()],
             qc_signatures: BTreeMap::new(),
             v4_votes: BTreeMap::new(),
             revision: next_round_revision(),
@@ -225,12 +249,8 @@ impl PackageRound {
         self.v4_votes.values().cloned().collect()
     }
 
-    pub fn record_vote(
-        &mut self,
-        content_hash: impl Into<String>,
-        vote: common::ValidatorSignature,
-    ) {
-        let content_hash = content_hash.into();
+    pub fn record_vote(&mut self, voted_on: impl Into<VotedOn>, vote: common::ValidatorSignature) {
+        let voted_on = voted_on.into();
         let unique_key = package_round_vote_key(&vote);
         let known = self
             .signatures
@@ -243,33 +263,35 @@ impl PackageRound {
                 signed_at: existing.signed_at,
                 ..vote.clone()
             };
-            if self.content_hashes[index] != content_hash || !is_same(existing, &repeated) {
+            if self.voted_on[index] != voted_on || !is_same(existing, &repeated) {
                 self.revision = next_round_revision();
             }
             *existing = vote;
-            self.content_hashes[index] = content_hash;
+            self.voted_on[index] = voted_on;
         } else {
             self.revision = next_round_revision();
             self.signatures.push(vote);
-            self.content_hashes.push(content_hash);
+            self.voted_on.push(voted_on);
         }
         self.refresh_timestamps();
     }
 
     /// Forget what was recorded for any other content.
-    fn keep_only(&mut self, content_hash: &str) {
+    fn keep_only(&mut self, wanted: &VotedOn) {
         let keep: Vec<bool> = self
-            .content_hashes
+            .voted_on
             .iter()
-            .map(|hash| hash == content_hash)
+            .map(|voted_on| voted_on == wanted)
             .collect();
         let mut kept = keep.iter();
         self.signatures.retain(|_| kept.next() == Some(&true));
-        self.content_hashes.retain(|hash| hash == content_hash);
+        self.voted_on.retain(|voted_on| voted_on == wanted);
         self.qc_signatures
-            .retain(|_, entry| entry.content_hash == content_hash);
-        self.v4_votes
-            .retain(|_, envelope| envelope.content_hash == content_hash);
+            .retain(|_, entry| entry.content_hash == wanted.content_hash);
+        self.v4_votes.retain(|_, envelope| {
+            envelope.content_hash == wanted.content_hash
+                && envelope.publisher_authorization_digest == wanted.authorization_digest
+        });
         self.revision = next_round_revision();
         self.refresh_timestamps();
     }
@@ -575,7 +597,7 @@ impl NodeState {
     pub fn record_package_vote(
         &mut self,
         subject: impl Into<String>,
-        content_hash: &str,
+        voted_on: impl Into<VotedOn>,
         vote: common::ValidatorSignature,
     ) {
         let subject = subject.into();
@@ -590,7 +612,7 @@ impl NodeState {
             matches!(&vote.vote, common::ValidatorVote::Approve),
         );
         if let Some(round) = self.package_rounds.get_mut(&subject) {
-            round.record_vote(content_hash, vote);
+            round.record_vote(voted_on, vote);
         } else {
             // A pending package needs its votes until it is decided. The pool
             // holds fewer packages than this, so there is always another round.
@@ -610,7 +632,7 @@ impl NodeState {
             }
             self.package_rounds.insert(
                 subject.clone(),
-                PackageRound::from_vote(subject, content_hash, vote),
+                PackageRound::from_vote(subject, voted_on, vote),
             );
         }
         if !repeated {
@@ -650,9 +672,9 @@ impl NodeState {
 
     /// The package was submitted again with this content: drop the votes on
     /// the old one. Peers that were quicker may have voted on the new one.
-    pub(crate) fn keep_package_votes_for(&mut self, subject: &str, content_hash: &str) {
+    pub(crate) fn keep_package_votes_for(&mut self, subject: &str, wanted: &VotedOn) {
         if let Some(round) = self.package_rounds.get_mut(subject) {
-            round.keep_only(content_hash);
+            round.keep_only(wanted);
             if round.vote_count() == 0 {
                 self.package_rounds.remove(subject);
             }

@@ -166,8 +166,8 @@ impl PendingPool {
 
     /// Add a new submission.
     ///
-    /// Returns `false` (and logs a warning) if the exact same content hash
-    /// is already pending — prevents duplicate work and resubmission spam.
+    /// Returns `false` (and logs a warning) if it is a
+    /// [duplicate](Self::is_duplicate) of a pending one.
     /// If the same canonical exists but with a *different* content hash
     /// (i.e. a resubmission with changed content), it replaces the old entry.
     pub fn insert(&mut self, request: PublishRequest) -> bool {
@@ -183,16 +183,16 @@ impl PendingPool {
     pub fn insert_durable(&mut self, request: PublishRequest) -> anyhow::Result<bool> {
         let key = request.id.canonical();
 
-        if let Some(existing) = self.entries.get(&key) {
-            if existing.request.content_hash == request.content_hash {
-                tracing::warn!(
-                    "[PendingPool] Duplicate submission ignored for {} (same content hash)",
-                    key
-                );
-                return Ok(false);
-            }
+        if self.is_duplicate(&request) {
+            tracing::warn!(
+                "[PendingPool] Duplicate submission ignored for {} (same content hash)",
+                key
+            );
+            return Ok(false);
+        }
+        if self.entries.contains_key(&key) {
             tracing::info!(
-                "[PendingPool] Replacing pending entry for {} (new content hash)",
+                "[PendingPool] Replacing pending entry for {} (new content hash or authorization)",
                 key
             );
         } else if self.entries.len() >= MAX_PENDING_ENTRIES {
@@ -275,6 +275,20 @@ impl PendingPool {
         self.entries
             .get(canonical)
             .and_then(|e| e.analysis_committee.as_ref())
+    }
+
+    /// Whether the same content is already pending. A package past its vote
+    /// limit may be submitted again with a later authorization: votes are
+    /// bound to the authorization, so those of validators that dropped the
+    /// package and got the new one do not add up with the old ones.
+    pub fn is_duplicate(&self, request: &PublishRequest) -> bool {
+        self.entries
+            .get(&request.id.canonical())
+            .is_some_and(|entry| {
+                let pending = &entry.request;
+                let renewed = request.publisher_expires_at > pending.publisher_expires_at;
+                pending.content_hash == request.content_hash && !(entry.overdue && renewed)
+            })
     }
 
     pub fn contains(&self, canonical: &str) -> bool {
@@ -465,6 +479,23 @@ mod tests {
         let pool = PendingPool::open(dir.path());
         assert!(pool.contains(canonical));
         assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn only_an_overdue_package_accepts_a_later_authorization() {
+        let request = |expires_at| PublishRequest {
+            publisher_expires_at: expires_at,
+            ..sample_request("pkg", "hash-a")
+        };
+        let mut pool = PendingPool::new();
+        assert!(pool.insert(request(100)));
+        assert!(!pool.insert(request(200)), "still in its vote round");
+
+        pool.mark_overdue("npm:pkg@1.0.0");
+        assert!(!pool.insert(request(100)), "the same request");
+        assert!(!pool.insert(request(99)), "an older request");
+        assert!(pool.insert(request(200)));
+        assert!(!pool.insert(request(300)), "a new vote round");
     }
 
     /// The time limit of a round counts these packages, and half of it delays

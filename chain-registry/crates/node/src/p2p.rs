@@ -465,7 +465,7 @@ async fn record_validated_vote_gossip(
     let mut state = state.write().await;
     state.record_package_vote(
         vote.consensus_subject.clone(),
-        &vote.content_hash,
+        crate::state::VotedOn::new(&vote.content_hash, &vote.publisher_authorization_digest),
         vote_gossip_to_signature(vote),
     );
     // Accepted signed consensus message: counts toward the liveness signal

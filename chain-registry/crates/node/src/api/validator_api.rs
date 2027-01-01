@@ -1272,7 +1272,9 @@ pub(crate) async fn receive_vote(
         ..Default::default()
     };
 
-    s.record_package_vote(vote.consensus_subject.clone(), &vote.content_hash, sig);
+    let voted_on =
+        crate::state::VotedOn::new(&vote.content_hash, &vote.publisher_authorization_digest);
+    s.record_package_vote(vote.consensus_subject.clone(), voted_on, sig);
     // Accepted signed consensus message over REST (WP-3.2).
     crate::liveness::record(&vote.validator_id);
 

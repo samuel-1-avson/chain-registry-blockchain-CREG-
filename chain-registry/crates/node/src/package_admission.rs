@@ -484,13 +484,11 @@ pub async fn admit_publish_request(
             Ok(None) => {}
             Err(error) => return Err(AdmissionError::Storage(error.to_string())),
         }
-        if let Some(existing) = state.pending_pool.get(&canonical) {
-            if existing.request.content_hash == request.content_hash {
-                return Err(AdmissionError::AlreadyPending(format!(
-                    "{} is already pending with the same content hash",
-                    canonical
-                )));
-            }
+        if state.pending_pool.is_duplicate(&request) {
+            return Err(AdmissionError::AlreadyPending(format!(
+                "{} is already pending with the same content hash",
+                canonical
+            )));
         }
 
         // CR-07: the first accepted version establishes a namespace
@@ -940,10 +938,8 @@ pub async fn precheck_p2p_submission(
         }
     }
 
-    if let Some(existing) = s.pending_pool.get(&canonical) {
-        if existing.request.content_hash == request.content_hash {
-            return P2pSubmissionPrecheck::DuplicateIgnore;
-        }
+    if s.pending_pool.is_duplicate(request) {
+        return P2pSubmissionPrecheck::DuplicateIgnore;
     }
 
     let next_height = s.chain.tip_height().unwrap_or(0).saturating_add(1);
@@ -2269,6 +2265,34 @@ rule TestMaliciousPayload {{
             .unwrap_or_else(|_| panic!("no vote on {canonical}"));
         }
 
+        /// Wait for another vote of this validator than `old_vote`.
+        async fn voted_again(&self, canonical: &str, old_vote: &common::ValidatorSignature) {
+            tokio::time::timeout(std::time::Duration::from_secs(40), async {
+                loop {
+                    let s = self.state.read().await;
+                    let votes = s.package_round(canonical).map(|round| round.signatures());
+                    if votes.into_iter().flatten().any(|vote| {
+                        vote.validator_id == "v0" && vote.signature != old_vote.signature
+                    }) {
+                        break;
+                    }
+                    drop(s);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no other vote on {canonical}"));
+        }
+
+        /// The validators whose votes on the package are kept.
+        async fn voters(&self, canonical: &str) -> Vec<String> {
+            let s = self.state.read().await;
+            let votes = s.package_round(canonical).unwrap().signatures();
+            let mut voters: Vec<_> = votes.iter().map(|vote| vote.validator_id.clone()).collect();
+            voters.sort();
+            voters
+        }
+
         /// Returns the finalized transactions and the P2P commands.
         fn start_pipeline(
             &self,
@@ -2347,7 +2371,7 @@ rule TestMaliciousPayload {{
         for peer in 1..3 {
             let vote = node.peer_vote(peer, &own_vote);
             let mut s = node.state.write().await;
-            s.record_package_vote(CANONICAL, &hash, vote);
+            s.record_package_vote(CANONICAL, hash.as_str(), vote);
         }
         let tx = tokio::time::timeout(std::time::Duration::from_secs(10), finalized.recv())
             .await
@@ -2428,38 +2452,68 @@ rule TestMaliciousPayload {{
         for (peer, hash) in [(1, &old_hash), (2, &new_hash)] {
             let vote = node.peer_vote(peer, &old_vote);
             let mut s = node.state.write().await;
-            s.record_package_vote(CANONICAL, hash, vote);
+            s.record_package_vote(CANONICAL, hash.as_str(), vote);
         }
 
         assert_eq!(node.correct("fixed").await?, new_hash);
-        tokio::time::timeout(std::time::Duration::from_secs(40), async {
-            loop {
-                let voted_again = {
-                    let s = node.state.read().await;
-                    let round = s.package_round(CANONICAL);
-                    round
-                        .into_iter()
-                        .flat_map(|round| round.signatures())
-                        .any(|vote| {
-                            vote.validator_id == "v0" && vote.signature != old_vote.signature
-                        })
-                };
-                if voted_again {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("no vote on the corrected content");
+        node.voted_again(CANONICAL, &old_vote).await;
 
+        assert_eq!(
+            node.voters(CANONICAL).await,
+            ["v0", "v2"],
+            "the votes on the new content"
+        );
         let s = node.state.read().await;
         let entry = s.pending_pool.get(CANONICAL).expect("still pending");
         assert_eq!(entry.request.content_hash, new_hash);
-        let votes = s.package_round(CANONICAL).unwrap().signatures();
-        let mut voters: Vec<_> = votes.iter().map(|vote| &vote.validator_id).collect();
-        voters.sort();
-        assert_eq!(voters, ["v0", "v2"], "the votes on the new content");
+        Ok(())
+    }
+
+    /// Validators that dropped the package vote under the new authorization.
+    /// Without the votes of those that still hold it, it would stay undecided.
+    #[tokio::test]
+    async fn an_overdue_package_can_be_submitted_again() -> anyhow::Result<()> {
+        const CANONICAL: &str = "npm:again@1.0.0";
+        let node = LoneVoter::new().await?;
+        node.state.write().await.config.vote_timeout_secs = 1;
+        let _channels = node.start_pipeline();
+        let now = chrono::Utc::now();
+        let request = |expires_at: i64| PublishRequest {
+            id: PackageId::new("npm", "again", "1.0.0"),
+            content_hash: common::sha256_hex(&node.payload),
+            ipfs_cid: "bafyagain".into(),
+            submitted_at: now,
+            publisher_authorization_version: 4,
+            publisher_expires_at: expires_at as u64,
+            ..Default::default()
+        };
+        let old = request(now.timestamp() + 3_000);
+        let new = request(now.timestamp() + 3_600);
+        node.state.write().await.pending_pool.insert(old.clone());
+        node.voted_on(CANONICAL).await;
+        let old_vote = node.own_vote(CANONICAL).await;
+        node.overdue(CANONICAL).await;
+        // v1 votes on the old request, v2 already on the new one.
+        for (peer, request) in [(1, &old), (2, &new)] {
+            let digest = crate::validator_pipeline::authorization_digest(request);
+            let voted_on = crate::state::VotedOn::new(&request.content_hash, &digest);
+            let vote = node.peer_vote(peer, &old_vote);
+            let mut s = node.state.write().await;
+            s.record_package_vote(CANONICAL, voted_on, vote);
+        }
+
+        assert!(!node.state.write().await.pending_pool.insert(old), "replay");
+        assert!(node.state.write().await.pending_pool.insert(new.clone()));
+        node.voted_again(CANONICAL, &old_vote).await;
+
+        assert_eq!(
+            node.voters(CANONICAL).await,
+            ["v0", "v2"],
+            "the votes on the new request"
+        );
+        let s = node.state.read().await;
+        let entry = s.pending_pool.get(CANONICAL).expect("still pending");
+        assert_eq!(entry.request.publisher_expires_at, new.publisher_expires_at);
         Ok(())
     }
 
