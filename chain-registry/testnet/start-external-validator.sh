@@ -9,6 +9,34 @@
 set -euo pipefail
 umask 077
 
+# Profile operations must never enter legacy key generation or container reuse.
+if (( $# )); then
+    usage() {
+        echo "Usage: $0 --profile NAME [--action start|inspect|stop] [--passphrase-file PATH] [--profiles-dir PATH]" >&2
+        exit 2
+    }
+    profile='' action='' passfile='' profiles=''
+    while (( $# )); do
+        [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || usage
+        case "$1" in
+            --profile) [[ -z "$profile" ]] || usage; profile=$2 ;;
+            --action) [[ -z "$action" ]] || usage; action=$2 ;;
+            --passphrase-file) [[ -z "$passfile" ]] || usage; passfile=$2 ;;
+            --profiles-dir) [[ -z "$profiles" ]] || usage; profiles=$2 ;;
+            *) usage ;;
+        esac
+        shift 2
+    done
+    [[ -n "$profile" ]] || usage
+    action=${action:-start}
+    case "$action" in start|inspect|stop) ;; *) usage ;; esac
+    args=(validator candidate "$action" --profile "$profile")
+    [[ -z "$passfile" ]] || args+=(--passphrase-file "$passfile")
+    [[ -z "$profiles" ]] || args+=(--profiles-dir "$profiles")
+    creg "${args[@]}"
+    exit $?
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHAIN_REGISTRY_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
