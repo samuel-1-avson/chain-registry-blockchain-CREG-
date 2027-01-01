@@ -484,13 +484,11 @@ pub async fn admit_publish_request(
             Ok(None) => {}
             Err(error) => return Err(AdmissionError::Storage(error.to_string())),
         }
-        if let Some(existing) = state.pending_pool.get(&canonical) {
-            if existing.request.content_hash == request.content_hash {
-                return Err(AdmissionError::AlreadyPending(format!(
-                    "{} is already pending with the same content hash",
-                    canonical
-                )));
-            }
+        if state.pending_pool.is_duplicate(&request) {
+            return Err(AdmissionError::AlreadyPending(format!(
+                "{} is already pending with the same content hash",
+                canonical
+            )));
         }
 
         // CR-07: the first accepted version establishes a namespace
@@ -940,10 +938,8 @@ pub async fn precheck_p2p_submission(
         }
     }
 
-    if let Some(existing) = s.pending_pool.get(&canonical) {
-        if existing.request.content_hash == request.content_hash {
-            return P2pSubmissionPrecheck::DuplicateIgnore;
-        }
+    if s.pending_pool.is_duplicate(request) {
+        return P2pSubmissionPrecheck::DuplicateIgnore;
     }
 
     let next_height = s.chain.tip_height().unwrap_or(0).saturating_add(1);
@@ -1594,6 +1590,36 @@ rule TestMaliciousPayload {{
         Ok(())
     }
 
+    /// The snapshots that `phase-c-real-fleet` builds need before they
+    /// approve anything. They match no package.
+    fn write_scanner_snapshots(dir: &std::path::Path) -> anyhow::Result<()> {
+        let known_malicious: serde_json::Map<String, Value> = (0..1_000)
+            .map(|index| {
+                let entry = serde_json::json!({
+                    "label": "test", "threat_level": 5, "source": "test"
+                });
+                (format!("{index:064x}"), entry)
+            })
+            .collect();
+        let threats = serde_json::json!({
+            "schema": "creg-threat-db-v1",
+            "source": "https://mb-api.abuse.ch/api/v1/",
+            "source_response_sha256": "0".repeat(64),
+            "built_at": "test",
+            "entries": known_malicious,
+        });
+        let advisories = serde_json::json!({
+            "epoch": "test",
+            "schema": "creg-osv-snapshot-v1",
+            "source": "https://api.osv.dev/v1/query",
+            "built_at": "test",
+            "entries": { "npm:other@1.0.0": [] },
+        });
+        std::fs::write(dir.join("threats.json"), threats.to_string())?;
+        std::fs::write(dir.join("osv.json"), advisories.to_string())?;
+        Ok(())
+    }
+
     async fn spawn_mock_staking_rpc(staked_balance: u64) -> String {
         async fn handle_rpc(Json(payload): Json<Value>, staked_result: String) -> Json<Value> {
             Json(serde_json::json!({
@@ -2155,7 +2181,7 @@ rule TestMaliciousPayload {{
         keys: Vec<SigningKey>,
         set: common::ValidatorSet,
         payload: Vec<u8>,
-        _env: [EnvRestore; 4],
+        _env: Vec<EnvRestore>,
         _dirs: [TempDir; 2],
         // Last, so that the environment is restored under the lock.
         _guard: tokio::sync::MutexGuard<'static, ()>,
@@ -2166,12 +2192,20 @@ rule TestMaliciousPayload {{
             let guard = env_lock().lock().await;
             let rules = tempfile::tempdir()?;
             write_rules(rules.path(), 5)?;
-            let env = [
+            write_scanner_snapshots(rules.path())?;
+            let snapshot = |name| rules.path().join(name).display().to_string();
+            let mut env = vec![
                 EnvRestore::set("CREG_YARA_RULES_DIR", rules.path().display().to_string()),
+                EnvRestore::set("CREG_THREAT_DB_PATH", snapshot("threats.json")),
+                EnvRestore::set("CREG_OSV_SNAPSHOT_PATH", snapshot("osv.json")),
+                EnvRestore::set("CREG_OSV_SNAPSHOT_EPOCH", "test"),
+                EnvRestore::set("CREG_OSV_CONSENSUS", "true"),
                 EnvRestore::set("CREG_DEV_SANDBOX", "true"),
                 EnvRestore::set("CREG_TESTNET", "true"),
                 EnvRestore::set("CREG_OSV_LIVE_FALLBACK", "false"),
             ];
+            let profile = ml_validator::scanner_profile::current().digest;
+            env.push(EnvRestore::set("CREG_SCANNER_PROFILE_DIGEST", profile));
             let payload = make_tarball("index.js", "module.exports = () => 'safe';")?;
             let ipfs_url = spawn_mock_ipfs(payload.clone(), StatusCode::OK).await;
             let (state, data) = make_test_state(1, ipfs_url).await?;
@@ -2196,17 +2230,69 @@ rule TestMaliciousPayload {{
         }
 
         async fn add_pending(&self, name: &str) {
+            self.add_pending_for(name, 0).await;
+        }
+
+        /// The publisher's authorization expires `lifetime_secs` from now.
+        async fn add_pending_for(&self, name: &str, lifetime_secs: i64) {
+            let now = chrono::Utc::now();
             let mut s = self.state.write().await;
             assert!(s.pending_pool.insert(PublishRequest {
                 id: PackageId::new("npm", name, "1.0.0"),
                 content_hash: common::sha256_hex(&self.payload),
                 ipfs_cid: "bafypending".into(),
-                submitted_at: chrono::Utc::now(),
+                submitted_at: now,
+                publisher_expires_at: (now.timestamp() + lifetime_secs) as u64,
                 ..Default::default()
             }));
         }
 
-        /// Wait until this validator has checked the package and voted.
+        /// This validator's own vote, the only one so far.
+        async fn own_vote(&self, canonical: &str) -> common::ValidatorSignature {
+            let s = self.state.read().await;
+            s.package_round(canonical).unwrap().signatures()[0].clone()
+        }
+
+        /// Another validator's vote that agrees with `own_vote`.
+        fn peer_vote(
+            &self,
+            peer: usize,
+            own_vote: &common::ValidatorSignature,
+        ) -> common::ValidatorSignature {
+            let peer = &self.set.validators[peer];
+            common::ValidatorSignature {
+                validator_id: peer.id.clone(),
+                validator_pubkey: peer.pubkey.clone(),
+                ..own_vote.clone()
+            }
+        }
+
+        /// Wait until the vote round has passed its time limit.
+        async fn overdue(&self, canonical: &str) {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loop {
+                    let s = self.state.read().await;
+                    if s.pending_pool.get(canonical).expect("dropped").overdue {
+                        break;
+                    }
+                    drop(s);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{canonical} never passed its time limit"));
+        }
+
+        /// Submit other content for a pending package.
+        async fn correct(&mut self, name: &str) -> anyhow::Result<String> {
+            self.payload = make_tarball("index.js", "module.exports = () => 'fixed';")?;
+            let ipfs_url = spawn_mock_ipfs(self.payload.clone(), StatusCode::OK).await;
+            self.state.write().await.config.ipfs_url = ipfs_url;
+            self.add_pending(name).await;
+            Ok(common::sha256_hex(&self.payload))
+        }
+
+        /// Wait until this validator checks the package and votes.
         async fn voted_on(&self, canonical: &str) {
             tokio::time::timeout(std::time::Duration::from_secs(40), async {
                 while self.state.read().await.package_round(canonical).is_none() {
@@ -2217,23 +2303,62 @@ rule TestMaliciousPayload {{
             .unwrap_or_else(|_| panic!("no vote on {canonical}"));
         }
 
-        fn start_pipeline(&self) -> tokio::sync::mpsc::Receiver<crate::p2p::P2PCommand> {
-            let (tx_out, _) = tokio::sync::mpsc::channel(4);
+        /// Wait for another vote of this validator than `old_vote`.
+        async fn voted_again(&self, canonical: &str, old_vote: &common::ValidatorSignature) {
+            tokio::time::timeout(std::time::Duration::from_secs(40), async {
+                loop {
+                    let s = self.state.read().await;
+                    let votes = s.package_round(canonical).map(|round| round.signatures());
+                    if votes.into_iter().flatten().any(|vote| {
+                        vote.validator_id == "v0" && vote.signature != old_vote.signature
+                    }) {
+                        break;
+                    }
+                    drop(s);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no other vote on {canonical}"));
+        }
+
+        /// The validators whose votes on the package are kept.
+        async fn voters(&self, canonical: &str) -> Vec<String> {
+            let s = self.state.read().await;
+            let votes = s.package_round(canonical).unwrap().signatures();
+            let mut voters: Vec<_> = votes.iter().map(|vote| vote.validator_id.clone()).collect();
+            voters.sort();
+            voters
+        }
+
+        /// Returns the finalized transactions and the P2P commands.
+        fn start_pipeline(
+            &self,
+        ) -> (
+            tokio::sync::mpsc::Receiver<common::Transaction>,
+            tokio::sync::mpsc::Receiver<crate::p2p::P2PCommand>,
+        ) {
+            let (tx_out, finalized) = tokio::sync::mpsc::channel(4);
             let (sender, commands) = tokio::sync::mpsc::channel(64);
             tokio::spawn(crate::validator_pipeline::run(
                 self.state.clone(),
                 tx_out,
                 crate::p2p::P2PHandle { sender },
             ));
-            commands
+            (finalized, commands)
         }
     }
 
-    /// Other validators may be waiting for this one's vote on the new package.
+    /// Other validators may be waiting for this one's vote on the new package,
+    /// so a package that only waits must not hold a permit.
     #[tokio::test]
     async fn a_new_package_is_checked_while_another_waits_for_votes() -> anyhow::Result<()> {
         let node = LoneVoter::new().await?;
-        let _commands = node.start_pipeline();
+        let permits = &crate::validator_pipeline::PIPELINE_SEMAPHORE;
+        // `LoneVoter` keeps other tests with a pipeline out.
+        let all_but_one = permits.available_permits().saturating_sub(1) as u32;
+        let _others = permits.acquire_many(all_but_one).await?;
+        let _channels = node.start_pipeline();
         node.add_pending("first").await;
         node.voted_on("npm:first@1.0.0").await;
 
@@ -2250,7 +2375,7 @@ rule TestMaliciousPayload {{
     async fn a_package_in_progress_is_not_started_twice() -> anyhow::Result<()> {
         const CANONICAL: &str = "npm:slow@1.0.0";
         let node = LoneVoter::new().await?;
-        let _commands = node.start_pipeline();
+        let _channels = node.start_pipeline();
         node.add_pending("slow").await;
         node.voted_on(CANONICAL).await;
 
@@ -2265,6 +2390,254 @@ rule TestMaliciousPayload {{
 
         let s = node.state.read().await;
         assert_eq!(s.pending_pool.get(CANONICAL).unwrap().attempt_count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn votes_that_arrive_after_the_time_limit_finish_the_package() -> anyhow::Result<()> {
+        const CANONICAL: &str = "npm:late@1.0.0";
+        let node = LoneVoter::new().await?;
+        node.state.write().await.config.vote_timeout_secs = 1;
+        let (mut finalized, _commands) = node.start_pipeline();
+        node.add_pending_for("late", 3_600).await;
+        node.voted_on(CANONICAL).await;
+        let own_vote = node.own_vote(CANONICAL).await;
+        node.overdue(CANONICAL).await;
+        assert!(finalized.try_recv().is_err(), "one vote of four");
+
+        let hash = common::sha256_hex(&node.payload);
+        for peer in 1..3 {
+            let vote = node.peer_vote(peer, &own_vote);
+            let mut s = node.state.write().await;
+            s.record_package_vote(CANONICAL, hash.as_str(), vote);
+        }
+        let tx = tokio::time::timeout(std::time::Duration::from_secs(10), finalized.recv())
+            .await
+            .expect("three of four validators approved")
+            .unwrap();
+        let record = tx.published_record().expect("a publication");
+        assert_eq!(record.id.canonical(), CANONICAL);
+        assert_eq!(record.validator_signatures.len(), 3);
+        Ok(())
+    }
+
+    /// No block accepts the package from then on.
+    #[tokio::test]
+    async fn an_undecided_package_is_dropped_when_its_authorization_expires() -> anyhow::Result<()>
+    {
+        const CANONICAL: &str = "npm:undecided@1.0.0";
+        let node = LoneVoter::new().await?;
+        node.state.write().await.config.vote_timeout_secs = 1;
+        let _channels = node.start_pipeline();
+        node.add_pending_for("undecided", 15).await;
+        let expiry = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        node.voted_on(CANONICAL).await;
+
+        tokio::time::sleep_until(expiry - std::time::Duration::from_secs(3)).await;
+        {
+            let s = node.state.read().await;
+            assert!(s.pending_pool.contains(CANONICAL), "dropped too early");
+            assert!(s.package_round(CANONICAL).is_some(), "votes dropped");
+        }
+        tokio::time::sleep_until(expiry + std::time::Duration::from_secs(3)).await;
+        let s = node.state.read().await;
+        assert!(!s.pending_pool.contains(CANONICAL), "kept too long");
+        assert!(s.package_round(CANONICAL).is_none(), "votes kept");
+        Ok(())
+    }
+
+    /// The time limit can be far longer than what is left of an authorization.
+    #[tokio::test]
+    async fn an_authorization_can_expire_before_the_time_limit() -> anyhow::Result<()> {
+        const CANONICAL: &str = "npm:short@1.0.0";
+        let node = LoneVoter::new().await?;
+        let _channels = node.start_pipeline();
+        let now = chrono::Utc::now();
+        node.state
+            .write()
+            .await
+            .pending_pool
+            .insert(PublishRequest {
+                id: PackageId::new("npm", "short", "1.0.0"),
+                content_hash: common::sha256_hex(&node.payload),
+                ipfs_cid: "bafyshort".into(),
+                submitted_at: now,
+                publisher_authorization_version: 4,
+                publisher_expires_at: (now.timestamp() + 15) as u64,
+                ..Default::default()
+            });
+        node.voted_on(CANONICAL).await;
+        tokio::time::sleep(std::time::Duration::from_secs(18)).await;
+
+        let s = node.state.read().await;
+        assert!(!s.pending_pool.contains(CANONICAL), "kept too long");
+        assert!(s.package_round(CANONICAL).is_none(), "votes kept");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrected_content_replaces_a_package_that_waits_for_votes() -> anyhow::Result<()> {
+        const CANONICAL: &str = "npm:fixed@1.0.0";
+        let mut node = LoneVoter::new().await?;
+        let _channels = node.start_pipeline();
+        node.add_pending("fixed").await;
+        node.voted_on(CANONICAL).await;
+        let old_vote = node.own_vote(CANONICAL).await;
+        // v1 votes on the old content, v2 already on the new one.
+        let old_hash = common::sha256_hex(&node.payload);
+        let new_payload = make_tarball("index.js", "module.exports = () => 'fixed';")?;
+        let new_hash = common::sha256_hex(&new_payload);
+        for (peer, hash) in [(1, &old_hash), (2, &new_hash)] {
+            let vote = node.peer_vote(peer, &old_vote);
+            let mut s = node.state.write().await;
+            s.record_package_vote(CANONICAL, hash.as_str(), vote);
+        }
+
+        assert_eq!(node.correct("fixed").await?, new_hash);
+        node.voted_again(CANONICAL, &old_vote).await;
+
+        assert_eq!(
+            node.voters(CANONICAL).await,
+            ["v0", "v2"],
+            "the votes on the new content"
+        );
+        let s = node.state.read().await;
+        let entry = s.pending_pool.get(CANONICAL).expect("still pending");
+        assert_eq!(entry.request.content_hash, new_hash);
+        Ok(())
+    }
+
+    /// Validators that dropped the package vote under the new authorization.
+    /// Without the votes of those that still hold it, it would stay undecided.
+    #[tokio::test]
+    async fn an_overdue_package_can_be_submitted_again() -> anyhow::Result<()> {
+        const CANONICAL: &str = "npm:again@1.0.0";
+        let node = LoneVoter::new().await?;
+        node.state.write().await.config.vote_timeout_secs = 1;
+        let _channels = node.start_pipeline();
+        let now = chrono::Utc::now();
+        let request = |expires_at: i64| PublishRequest {
+            id: PackageId::new("npm", "again", "1.0.0"),
+            content_hash: common::sha256_hex(&node.payload),
+            ipfs_cid: "bafyagain".into(),
+            submitted_at: now,
+            publisher_authorization_version: 4,
+            publisher_expires_at: expires_at as u64,
+            ..Default::default()
+        };
+        let old = request(now.timestamp() + 3_000);
+        let new = request(now.timestamp() + 3_600);
+        node.state.write().await.pending_pool.insert(old.clone());
+        node.voted_on(CANONICAL).await;
+        let old_vote = node.own_vote(CANONICAL).await;
+        node.overdue(CANONICAL).await;
+        // v1 votes on the old request, v2 already on the new one.
+        for (peer, request) in [(1, &old), (2, &new)] {
+            let digest = crate::validator_pipeline::authorization_digest(request);
+            let voted_on = crate::state::VotedOn::new(&request.content_hash, &digest);
+            let vote = node.peer_vote(peer, &old_vote);
+            let mut s = node.state.write().await;
+            s.record_package_vote(CANONICAL, voted_on, vote);
+        }
+
+        assert!(!node.state.write().await.pending_pool.insert(old), "replay");
+        assert!(node.state.write().await.pending_pool.insert(new.clone()));
+        node.voted_again(CANONICAL, &old_vote).await;
+
+        assert_eq!(
+            node.voters(CANONICAL).await,
+            ["v0", "v2"],
+            "the votes on the new request"
+        );
+        let s = node.state.read().await;
+        let entry = s.pending_pool.get(CANONICAL).expect("still pending");
+        assert_eq!(entry.request.publisher_expires_at, new.publisher_expires_at);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn content_that_was_replaced_during_its_check_gets_no_vote() -> anyhow::Result<()> {
+        const CANONICAL: &str = "npm:fixed@1.0.0";
+        let node = LoneVoter::new().await?;
+        let permits = &crate::validator_pipeline::PIPELINE_SEMAPHORE;
+        let all = permits
+            .acquire_many(permits.available_permits() as u32)
+            .await?;
+        let (_finalized, mut commands) = node.start_pipeline();
+        node.add_pending("fixed").await;
+        let started = |s: &NodeState| s.pending_pool.get(CANONICAL).unwrap().in_progress;
+        while !started(&*node.state.read().await) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // The download does not match this hash, so it gets no vote either.
+        node.state
+            .write()
+            .await
+            .pending_pool
+            .insert(PublishRequest {
+                id: PackageId::new("npm", "fixed", "1.0.0"),
+                content_hash: "other".into(),
+                ipfs_cid: "bafyother".into(),
+                submitted_at: chrono::Utc::now(),
+                ..Default::default()
+            });
+        drop(all);
+        tokio::time::timeout(std::time::Duration::from_secs(40), async {
+            while node.state.read().await.pending_pool.contains(CANONICAL) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both contents are done");
+        assert!(commands.try_recv().is_err(), "a vote on the old content");
+        Ok(())
+    }
+
+    /// However the work on the old content ends.
+    #[tokio::test]
+    async fn the_end_of_the_old_content_leaves_the_corrected_one_pending() -> anyhow::Result<()> {
+        const CANONICAL: &str = "npm:fixed@1.0.0";
+        let mut node = LoneVoter::new().await?;
+        node.add_pending("fixed").await;
+        let request = |s: &NodeState| s.pending_pool.get(CANONICAL).unwrap().request.clone();
+        let old = request(&*node.state.read().await);
+        let new_hash = node.correct("fixed").await?;
+
+        crate::validator_pipeline::cleanup(&node.state, &old).await;
+        let new = request(&*node.state.read().await);
+        assert_eq!(new.content_hash, new_hash);
+
+        crate::validator_pipeline::cleanup(&node.state, &new).await;
+        assert!(!node.state.read().await.pending_pool.contains(CANONICAL));
+        Ok(())
+    }
+
+    /// There is room for more rounds than packages, and anyone's vote on any
+    /// name opens one.
+    #[tokio::test]
+    async fn a_pending_package_keeps_its_votes_when_there_are_too_many_rounds() -> anyhow::Result<()>
+    {
+        const CANONICAL: &str = "npm:old@1.0.0";
+        let node = LoneVoter::new().await?;
+        node.add_pending("old").await;
+        let vote = |signed_at| common::ValidatorSignature {
+            signed_at,
+            ..Default::default()
+        };
+        let now = chrono::Utc::now();
+        let mut s = node.state.write().await;
+        s.record_package_vote(CANONICAL, "", vote(now - chrono::Duration::minutes(30)));
+        for i in 1..crate::state::MAX_PACKAGE_ROUNDS {
+            let name = format!("npm:other{i}@1.0.0");
+            let round = crate::state::PackageRound::from_vote(&name, "", vote(now));
+            s.package_rounds.insert(name, round);
+        }
+        s.record_package_vote("npm:one-more@1.0.0", "", vote(now));
+
+        assert_eq!(s.package_rounds.len(), crate::state::MAX_PACKAGE_ROUNDS);
+        assert!(s.package_round("npm:one-more@1.0.0").is_some());
+        assert!(s.package_round(CANONICAL).is_some(), "the oldest round");
         Ok(())
     }
 
@@ -2301,6 +2674,59 @@ rule TestMaliciousPayload {{
             .await
             .expect("the validator must not wait for votes that no longer matter")?;
         assert!(finalized.try_recv().is_err(), "nothing left to publish");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn votes_are_checked_again_only_when_something_changed() -> anyhow::Result<()> {
+        use crate::validator_pipeline::has_news;
+        const CANONICAL: &str = "npm:test@1.0.0";
+        let (state, _tempdir) = make_test_state(1, "http://127.0.0.1:1".into()).await?;
+        let (keys, set) = four_validators();
+        use_validator_set(&state, &set).await;
+        let vote = |id: &str| common::ValidatorSignature {
+            validator_id: id.into(),
+            validator_pubkey: id.into(),
+            ..Default::default()
+        };
+        let mut checked = None;
+        let mut news =
+            |s: &NodeState| has_news(s, s.package_round(CANONICAL).unwrap(), &mut checked);
+
+        {
+            let mut s = state.write().await;
+            s.record_package_vote(CANONICAL, "", vote("v0"));
+            assert!(news(&s), "never checked");
+            assert!(!news(&s));
+            s.record_package_vote(CANONICAL, "", vote("v1"));
+            assert!(news(&s), "a vote");
+            s.record_package_vote(CANONICAL, "", vote("v1"));
+            assert!(!news(&s), "the same vote again");
+            let qc_signature = crate::committee_qc::QcVoteSignature {
+                domain: common::QUARANTINE_QC_DOMAIN.into(),
+                content_hash: String::new(),
+                evidence_digest: String::new(),
+                signature: common::QcSignatureV1 {
+                    validator_id: "v0".into(),
+                    voter_key_id: String::new(),
+                    signature: String::new(),
+                    pq_signature: None,
+                },
+            };
+            s.record_package_qc_signature(CANONICAL, qc_signature.clone());
+            assert!(news(&s), "a certificate signature");
+            s.record_package_qc_signature(CANONICAL, qc_signature);
+            assert!(!news(&s), "the same certificate signature again");
+            s.clear_package_round(CANONICAL);
+            s.record_package_vote(CANONICAL, "", vote("v0"));
+            assert!(news(&s), "another round");
+            s.set_validator_set(set.clone());
+            assert!(news(&s), "a validator set");
+            assert!(!news(&s));
+        }
+        let request = signed_request(b"other", common::sha256_hex(b"other"), "bafyother");
+        commit_in_block(&state, &request, &keys, &set).await?;
+        assert!(news(&*state.read().await), "a block");
         Ok(())
     }
 

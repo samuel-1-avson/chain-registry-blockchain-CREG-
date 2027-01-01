@@ -18,6 +18,9 @@ pub struct PendingEntry {
     /// Set by [`PendingPool::retry_later`]: do not pick this up before then.
     /// Not persisted, so a restart retries at once.
     pub retry_at: Option<DateTime<Utc>>,
+    /// Set by [`PendingPool::mark_overdue`]. Not persisted, a restart opens a
+    /// new vote round.
+    pub overdue: bool,
 
     // === HYBRID ANALYSIS COMMITTEE (mandatory + voluntary support) ===
     /// Populated at admission. Contains the deterministically selected mandatory committee.
@@ -83,6 +86,7 @@ impl PendingPool {
                                 // Stuck in_progress entries become eligible again after restart.
                                 in_progress: false,
                                 retry_at: None,
+                                overdue: false,
                                 analysis_committee: persisted.analysis_committee,
                             },
                         );
@@ -162,8 +166,8 @@ impl PendingPool {
 
     /// Add a new submission.
     ///
-    /// Returns `false` (and logs a warning) if the exact same content hash
-    /// is already pending — prevents duplicate work and resubmission spam.
+    /// Returns `false` (and logs a warning) if it is a
+    /// [duplicate](Self::is_duplicate) of a pending one.
     /// If the same canonical exists but with a *different* content hash
     /// (i.e. a resubmission with changed content), it replaces the old entry.
     pub fn insert(&mut self, request: PublishRequest) -> bool {
@@ -179,16 +183,16 @@ impl PendingPool {
     pub fn insert_durable(&mut self, request: PublishRequest) -> anyhow::Result<bool> {
         let key = request.id.canonical();
 
-        if let Some(existing) = self.entries.get(&key) {
-            if existing.request.content_hash == request.content_hash {
-                tracing::warn!(
-                    "[PendingPool] Duplicate submission ignored for {} (same content hash)",
-                    key
-                );
-                return Ok(false);
-            }
+        if self.is_duplicate(&request) {
+            tracing::warn!(
+                "[PendingPool] Duplicate submission ignored for {} (same content hash)",
+                key
+            );
+            return Ok(false);
+        }
+        if self.entries.contains_key(&key) {
             tracing::info!(
-                "[PendingPool] Replacing pending entry for {} (new content hash)",
+                "[PendingPool] Replacing pending entry for {} (new content hash or authorization)",
                 key
             );
         } else if self.entries.len() >= MAX_PENDING_ENTRIES {
@@ -204,6 +208,7 @@ impl PendingPool {
                 attempt_count: 0,
                 in_progress: false,
                 retry_at: None,
+                overdue: false,
                 analysis_committee: None, // set later by admission or first processor
             },
         );
@@ -270,6 +275,20 @@ impl PendingPool {
         self.entries
             .get(canonical)
             .and_then(|e| e.analysis_committee.as_ref())
+    }
+
+    /// Whether the same content is already pending. A package past its vote
+    /// limit may be submitted again with a later authorization: votes are
+    /// bound to the authorization, so those of validators that dropped the
+    /// package and got the new one do not add up with the old ones.
+    pub fn is_duplicate(&self, request: &PublishRequest) -> bool {
+        self.entries
+            .get(&request.id.canonical())
+            .is_some_and(|entry| {
+                let pending = &entry.request;
+                let renewed = request.publisher_expires_at > pending.publisher_expires_at;
+                pending.content_hash == request.content_hash && !(entry.overdue && renewed)
+            })
     }
 
     pub fn contains(&self, canonical: &str) -> bool {
@@ -339,6 +358,22 @@ impl PendingPool {
         let attempts = entry.attempt_count;
         self.persist();
         Some(attempts)
+    }
+
+    /// The package's vote round has passed its time limit.
+    pub fn mark_overdue(&mut self, canonical: &str) {
+        if let Some(entry) = self.entries.get_mut(canonical) {
+            entry.overdue = true;
+        }
+    }
+
+    /// Other packages that validators may still have to check. An overdue one
+    /// only waits for votes.
+    pub fn others_to_check(&self, canonical: &str) -> usize {
+        self.entries
+            .iter()
+            .filter(|(other, entry)| *other != canonical && !entry.overdue)
+            .count()
     }
 
     /// Returns entries ready for validation (not in progress, or stuck > 5 min)
@@ -444,6 +479,40 @@ mod tests {
         let pool = PendingPool::open(dir.path());
         assert!(pool.contains(canonical));
         assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn only_an_overdue_package_accepts_a_later_authorization() {
+        let request = |expires_at| PublishRequest {
+            publisher_expires_at: expires_at,
+            ..sample_request("pkg", "hash-a")
+        };
+        let mut pool = PendingPool::new();
+        assert!(pool.insert(request(100)));
+        assert!(!pool.insert(request(200)), "still in its vote round");
+
+        pool.mark_overdue("npm:pkg@1.0.0");
+        assert!(!pool.insert(request(100)), "the same request");
+        assert!(!pool.insert(request(99)), "an older request");
+        assert!(pool.insert(request(200)));
+        assert!(!pool.insert(request(300)), "a new vote round");
+    }
+
+    /// The time limit of a round counts these packages, and half of it delays
+    /// the larger committee. One that only waits for votes must not add to it.
+    #[test]
+    fn an_overdue_package_is_not_counted_as_still_to_check() {
+        let mut pool = PendingPool::new();
+        for name in ["a", "b", "c"] {
+            pool.insert(sample_request(name, "hash-a"));
+        }
+        assert_eq!(pool.others_to_check("npm:a@1.0.0"), 2);
+        pool.mark_overdue("npm:b@1.0.0");
+        assert_eq!(pool.others_to_check("npm:a@1.0.0"), 1);
+        assert_eq!(pool.others_to_check("npm:b@1.0.0"), 2);
+
+        pool.insert(sample_request("b", "hash-b"));
+        assert_eq!(pool.others_to_check("npm:a@1.0.0"), 2, "other content");
     }
 
     #[test]

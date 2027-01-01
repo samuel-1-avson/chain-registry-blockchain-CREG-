@@ -245,6 +245,7 @@ async fn consensus_state_exposes_vote_metadata() -> anyhow::Result<()> {
         )]));
         s.record_package_vote(
             canonical,
+            "",
             common::ValidatorSignature {
                 validator_id: "node-1".into(),
                 validator_pubkey,
@@ -432,6 +433,7 @@ async fn get_package_pending_with_quorum_exposes_pipeline_stages() -> anyhow::Re
         s.pending_pool.insert(req);
         s.record_package_vote(
             &canonical,
+            "",
             common::ValidatorSignature {
                 validator_id: "node-1".into(),
                 validator_pubkey,

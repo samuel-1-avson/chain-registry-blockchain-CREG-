@@ -3,7 +3,11 @@
 // PBFT consensus → writes finalised Transaction to the channel.
 
 use crate::vote_v4_round::RoundDecision;
-use crate::{finalized_tx::FinalizedTxSender, NodeState};
+use crate::{
+    finalized_tx::FinalizedTxSender,
+    state::{PackageRound, VotedOn},
+    NodeState,
+};
 use chrono::Utc;
 use common::{ChainRecord, PackageStatus, PublishRequest, Transaction, ValidatorVote};
 use consensus::{aggregate_evidence_votes, EvidenceVoteOutcome};
@@ -20,8 +24,7 @@ const MAX_SANDBOX_ATTEMPTS: u32 = 4;
 const SANDBOX_RETRY_SECS: u64 = 30;
 /// Longest time `creg-sandboxd` spends on one package.
 const SANDBOX_PACKAGE_LIMIT_SECS: u64 = 180;
-/// Queued packages a vote round waits for. A round holds one of the
-/// `PIPELINE_SEMAPHORE` permits, so this bounds how long a failing one does.
+/// Queued packages a vote round waits for before it is reported as late.
 const MAX_QUEUED_PACKAGES_PER_ROUND: u64 = 3;
 
 pub async fn run(
@@ -179,15 +182,68 @@ pub(crate) fn retired_by_a_block(state: &NodeState, canonical: &str, content_has
         )
 }
 
-/// How long a vote round stays open. With a separate sandbox container each
-/// validator checks one package at a time, in its own order, so peers may be
-/// busy with the other pending packages before they vote on this one.
+/// When a vote round is reported as late. With a separate sandbox container
+/// each validator checks one package at a time, in its own order, so peers may
+/// be busy with the other pending packages before they vote on this one.
 fn vote_round_limit_secs(vote_timeout_secs: u64, other_pending: usize, one_at_a_time: bool) -> u64 {
     if !one_at_a_time {
         return vote_timeout_secs;
     }
     let queued = (other_pending as u64).min(MAX_QUEUED_PACKAGES_PER_ROUND);
     vote_timeout_secs.saturating_add(queued * SANDBOX_PACKAGE_LIMIT_SECS)
+}
+
+/// Unix time until which an undecided package is kept: when the publisher's
+/// authorization expires, because blocks refuse the package from then on. The
+/// cap is for legacy submissions, whose expiry admission does not check.
+fn keep_undecided_until(publisher_expires_at: u64, now: i64) -> i64 {
+    i64::try_from(publisher_expires_at)
+        .unwrap_or(i64::MAX)
+        .min(now.saturating_add(crate::package_admission::MAX_PUBLISHER_PROOF_LIFETIME_SECS))
+}
+
+/// The request that replaced `req`, with other content or a later
+/// authorization. The pending entry and the round then belong to it.
+fn replacement<'a>(state: &'a NodeState, req: &PublishRequest) -> Option<&'a PublishRequest> {
+    let pending = &state.pending_pool.get(&req.id.canonical())?.request;
+    let same = pending.content_hash == req.content_hash
+        && pending.publisher_expires_at == req.publisher_expires_at;
+    (!same).then_some(pending)
+}
+
+fn was_replaced(state: &NodeState, req: &PublishRequest) -> bool {
+    replacement(state, req).is_some()
+}
+
+/// Digest of a v4 authorization, which votes are bound to. Otherwise empty.
+pub(crate) fn authorization_digest(req: &PublishRequest) -> String {
+    if req.publisher_authorization_version == 4 {
+        common::PublisherAuthorizationV1::from_publish_request(req)
+            .authorization_digest(&req.id, &req.content_hash)
+    } else {
+        String::new()
+    }
+}
+
+/// The votes, chain tip and validator set that a round was last checked with.
+pub(crate) type CheckedRound = Option<(u64, u64, Arc<common::ValidatorSet>)>;
+
+/// Whether anything a round's outcome depends on changed since the last call.
+/// Checking a round verifies all its signatures, too costly to repeat for
+/// every waiting package twice a second.
+pub(crate) fn has_news(
+    state: &NodeState,
+    round: &PackageRound,
+    checked: &mut CheckedRound,
+) -> bool {
+    let revision = round.revision();
+    let tip = state.chain.tip_height().unwrap_or(0);
+    let validators = state.validator_set_snapshot.load_full();
+    let unchanged = checked.as_ref().is_some_and(|last| {
+        last.0 == revision && last.1 == tip && Arc::ptr_eq(&last.2, &validators)
+    });
+    *checked = Some((revision, tip, validators));
+    !unchanged
 }
 
 /// After a sandbox fault, keep the package for another attempt. Returns false
@@ -214,7 +270,9 @@ fn retry_after_sandbox_fault(
     true
 }
 
-static PIPELINE_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+/// Limits the packages that are downloaded and checked at once. One that waits
+/// for votes holds no permit.
+pub(crate) static PIPELINE_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| {
         let permits = std::env::var("CREG_MAX_CONCURRENT_VALIDATIONS")
             .ok()
@@ -238,7 +296,7 @@ async fn process_package(
     p2p_handle: crate::p2p::P2PHandle,
     http_vote_gossip: Option<&crate::gossip::Gossip>,
 ) {
-    let _permit = match PIPELINE_SEMAPHORE.acquire().await {
+    let permit = match PIPELINE_SEMAPHORE.acquire().await {
         Ok(permit) => permit,
         Err(e) => {
             tracing::error!("Failed to acquire pipeline semaphore permit: {}", e);
@@ -259,14 +317,14 @@ async fn process_package(
         Ok(b) => b,
         Err(e) => {
             tracing::error!("IPFS fetch failed for {}: {}", canonical, e);
-            cleanup(&state, &canonical).await;
+            cleanup(&state, &req).await;
             return;
         }
     };
 
     if tarball.is_empty() {
         tracing::error!("Empty tarball received for {} — rejecting", canonical);
-        cleanup(&state, &canonical).await;
+        cleanup(&state, &req).await;
         return;
     }
 
@@ -278,7 +336,7 @@ async fn process_package(
                 "Dropping shielded submission {} with missing key_bundle (VNA-01)",
                 canonical
             );
-            cleanup(&state, &canonical).await;
+            cleanup(&state, &req).await;
             return;
         };
         tracing::info!("Decrypting shielded package: {}", canonical);
@@ -288,7 +346,7 @@ async fn process_package(
             }
             Err(e) => {
                 tracing::error!("Decryption failed for {}: {}", canonical, e);
-                cleanup(&state, &canonical).await;
+                cleanup(&state, &req).await;
                 return;
             }
         }
@@ -310,7 +368,7 @@ async fn process_package(
             canonical,
             reason
         );
-        cleanup(&state, &canonical).await;
+        cleanup(&state, &req).await;
         return;
     }
 
@@ -360,7 +418,7 @@ async fn process_package(
             Ok(committee) => committee,
             Err(error) => {
                 tracing::error!("No validator set to assign {}: {}", canonical, error);
-                cleanup(&state, &canonical).await;
+                cleanup(&state, &req).await;
                 return;
             }
         },
@@ -411,7 +469,7 @@ async fn process_package(
                 canonical = %canonical,
                 "Rejecting package with an invalid certified committee assignment"
             );
-            cleanup(&state, &canonical).await;
+            cleanup(&state, &req).await;
             return;
         }
     }
@@ -459,7 +517,7 @@ async fn process_package(
                         canonical,
                         e
                     );
-                    cleanup(&state, &canonical).await;
+                    cleanup(&state, &req).await;
                     return;
                 }
             };
@@ -501,7 +559,7 @@ async fn process_package(
                         return;
                     }
                     tracing::error!("Validation error for {}: {}", canonical, e);
-                    cleanup(&state, &canonical).await;
+                    cleanup(&state, &req).await;
                     return;
                 }
             }
@@ -510,7 +568,7 @@ async fn process_package(
                 "[Consensus] Validator node missing private key — cannot analyze {}",
                 canonical
             );
-            cleanup(&state, &canonical).await;
+            cleanup(&state, &req).await;
             return;
         }
     } else {
@@ -520,11 +578,20 @@ async fn process_package(
             "[Consensus] Node is NOT a validator — not participating in consensus for {}",
             canonical
         );
-        cleanup(&state, &canonical).await;
+        cleanup(&state, &req).await;
         return;
     };
 
     // Sampling guard moved earlier; the expensive validate_package is now guarded by `should_analyze`.
+
+    // Peers keep one round per package name, so a vote on the old content would
+    // end up among those on the new one.
+    let replaced = was_replaced(&*state.read().await, &req);
+    if replaced {
+        tracing::info!("{canonical} was submitted with other content; not voting on the old one");
+        cleanup(&state, &req).await;
+        return;
+    }
 
     // ── Generate our own signature (validators only) ──────────────────────────
     // Non-validators skipped consensus steps already; guard here defensively.
@@ -532,17 +599,12 @@ async fn process_package(
         Some(k) => k,
         None => {
             tracing::warn!("No validator key — skipping signing for {}", canonical);
-            cleanup(&state, &canonical).await;
+            cleanup(&state, &req).await;
             return;
         }
     };
 
-    let publisher_authorization_digest = if req.publisher_authorization_version == 4 {
-        common::PublisherAuthorizationV1::from_publish_request(&req)
-            .authorization_digest(&req.id, &req.content_hash)
-    } else {
-        String::new()
-    };
+    let publisher_authorization_digest = authorization_digest(&req);
 
     let (signing_key, validator_pubkey) = {
         use common::crypto::SigningKey;
@@ -550,7 +612,7 @@ async fn process_package(
             Ok(b) => b,
             Err(e) => {
                 tracing::error!("Invalid validator key hex for {}: {}", canonical, e);
-                cleanup(&state, &canonical).await;
+                cleanup(&state, &req).await;
                 return;
             }
         };
@@ -558,7 +620,7 @@ async fn process_package(
             Ok(a) => a,
             Err(_) => {
                 tracing::error!("Validator key must be 32 bytes for {}", canonical);
-                cleanup(&state, &canonical).await;
+                cleanup(&state, &req).await;
                 return;
             }
         };
@@ -652,7 +714,7 @@ async fn process_package(
                         "hybrid signatures are active but no hybrid validator key is available; refusing to vote"
                     );
                     drop(s);
-                    cleanup(&state, &canonical).await;
+                    cleanup(&state, &req).await;
                     return;
                 }
             }
@@ -712,7 +774,8 @@ async fn process_package(
     // Store our own vote locally
     {
         let mut sw = state.write().await;
-        sw.record_package_vote(canonical.clone(), our_sig.clone());
+        let voted_on = VotedOn::new(&req.content_hash, &publisher_authorization_digest);
+        sw.record_package_vote(canonical.clone(), voted_on, our_sig.clone());
         if let Some(signature) = committee_qc_signature.clone() {
             sw.record_package_qc_signature(
                 &canonical,
@@ -768,10 +831,14 @@ async fn process_package(
             );
         }
         if !gossip_delivered && http_delivered == 0 {
-            cleanup(&state, &canonical).await;
+            cleanup(&state, &req).await;
             return;
         }
     }
+
+    // Waiting takes long and needs neither.
+    drop(tarball);
+    drop(permit);
 
     // ── WAIT FOR QUORUM OUTCOME ───────────────────────────────────────────────
     let (assigned_validator_count, vote_timeout_secs) = {
@@ -788,6 +855,8 @@ async fn process_package(
     // Why an approved round is still waiting for its approval certificate.
     let mut approval_wait: Option<String> = None;
     let mut already_in_a_block = false;
+    let mut replaced = false;
+    let mut checked: CheckedRound = None;
 
     // Get committee for hybrid quorum
     let mut committee = {
@@ -800,8 +869,13 @@ async fn process_package(
 
     let one_at_a_time = validator::sandbox_backend::runs_in_zone3();
     let mut round_limit_secs = vote_timeout_secs;
+    let keep_until = keep_undecided_until(req.publisher_expires_at, Utc::now().timestamp());
+    // Blocks enforce the expiry of this version only. Older requests may have
+    // none and get the whole round.
+    let expiry_is_enforced = req.publisher_authorization_version == 4;
+    let mut late = false;
     let mut i = 0;
-    while i < round_limit_secs.saturating_mul(1000).div_ceil(VOTE_POLL_MS) {
+    loop {
         let mut sign_hold = false;
         {
             let sr = state.read().await;
@@ -809,15 +883,22 @@ async fn process_package(
                 already_in_a_block = true;
                 break;
             }
+            replaced = was_replaced(&sr, &req);
+            if replaced {
+                break;
+            }
             // Only ever extended: peers may still have a package queued that
             // has already left this node's pool.
-            let other_pending = sr.pending_pool.len().saturating_sub(1);
+            let other_pending = sr.pending_pool.others_to_check(&canonical);
             round_limit_secs = round_limit_secs.max(vote_round_limit_secs(
                 vote_timeout_secs,
                 other_pending,
                 one_at_a_time,
             ));
-            if let Some(round) = sr.package_round(&canonical) {
+            if let Some(round) = sr
+                .package_round(&canonical)
+                .filter(|round| has_news(&sr, round, &mut checked))
+            {
                 // Use hybrid quorum logic (mandatory core first, volunteers for liveness)
                 let v3 = aggregate_evidence_votes(round.signatures(), &committee);
                 match &v4_params {
@@ -972,8 +1053,36 @@ async fn process_package(
             hold_signed = true;
         }
 
+        let now = Utc::now().timestamp();
+        if !late && i >= round_limit_secs.saturating_mul(1000).div_ceil(VOTE_POLL_MS) {
+            late = true;
+            let mut s = state.write().await;
+            report_late_round(
+                &s,
+                &canonical,
+                round_limit_secs,
+                assigned_validator_count,
+                hold_reason.as_deref(),
+                approval_wait.as_deref(),
+            );
+            s.pending_pool.mark_overdue(&canonical);
+            // Votes may still arrive, and only a validator that has them can
+            // propose the package.
+            if now < keep_until {
+                tracing::info!(
+                    "{canonical} stays pending for {}s, until its authorization expires",
+                    keep_until - now
+                );
+            }
+        }
+        if now >= keep_until && (late || expiry_is_enforced) {
+            break;
+        }
+
         // Hybrid expansion: after primary timeout, expand eligible committee
-        if i > (round_limit_secs * 1000 / VOTE_POLL_MS) / 2 {
+        if i > (round_limit_secs * 1000 / VOTE_POLL_MS) / 2
+            && (committee.effective_size as usize) < committee.members.len().min(256)
+        {
             let mut sw = state.write().await;
             let expanded_size = sw.package_committees.get_mut(&canonical).and_then(|c| {
                 if c.effective_size < (c.members.len() as u32).min(256) {
@@ -987,6 +1096,7 @@ async fn process_package(
             });
             if let Some(new_size) = expanded_size {
                 committee.effective_size = new_size;
+                checked = None;
                 sw.pending_pool
                     .update_effective_committee_size(&canonical, new_size);
             }
@@ -998,48 +1108,19 @@ async fn process_package(
 
     if already_in_a_block {
         tracing::info!("{canonical} is already in a block; no longer waiting for votes");
-        cleanup(&state, &canonical).await;
+        cleanup(&state, &req).await;
+        return;
+    }
+
+    if replaced {
+        tracing::info!("{canonical} was submitted with other content; starting over");
+        cleanup(&state, &req).await;
         return;
     }
 
     let Some(decision) = decision else {
-        let detail = {
-            let s = state.read().await;
-            s.package_round(&canonical)
-                .map(|round| summarize_vote_round(round.signatures(), assigned_validator_count))
-                .unwrap_or_else(|| "no votes recorded".to_string())
-        };
-        if let Some(reason) = hold_reason {
-            // Fail closed: a hold that never gathered its quarantine
-            // certificate is not published at all.
-            tracing::error!(
-                "Class C hold for {} did not gather a quarantine certificate within {}s ({}); not publishing: {}",
-                canonical,
-                round_limit_secs,
-                reason,
-                detail
-            );
-        } else if let Some(reason) = approval_wait {
-            // Fail closed: after activation an approval without its
-            // certificate is refused by every node and every client.
-            tracing::error!(
-                "{} was approved but its committee approval certificate did not form within {}s ({}); not publishing: {}",
-                canonical,
-                round_limit_secs,
-                reason,
-                detail
-            );
-        } else {
-            tracing::error!(
-                "Consensus timeout for package {} after {}s (quorum needs {} of {} validators): {}",
-                canonical,
-                round_limit_secs,
-                (assigned_validator_count * 2 / 3) + 1,
-                assigned_validator_count,
-                detail
-            );
-        }
-        cleanup(&state, &canonical).await;
+        tracing::warn!("No decision on {canonical} in time for a block; dropping it");
+        cleanup(&state, &req).await;
         return;
     };
 
@@ -1116,7 +1197,7 @@ async fn process_package(
         }
         // Never finalized: an uncertified hold keeps the loop waiting.
         RoundDecision::Hold { .. } => {
-            cleanup(&state, &canonical).await;
+            cleanup(&state, &req).await;
             return;
         }
         publish_decision => {
@@ -1129,7 +1210,7 @@ async fn process_package(
                     certificate,
                 } => (final_sigs, Some(*certificate)),
                 _ => {
-                    cleanup(&state, &canonical).await;
+                    cleanup(&state, &req).await;
                     return;
                 }
             };
@@ -1219,7 +1300,7 @@ async fn process_package(
                             canonical = %canonical,
                             "Not publishing: the committee approval certificate required after hybrid activation is incomplete: {error:#}"
                         );
-                        cleanup(&state, &canonical).await;
+                        cleanup(&state, &req).await;
                         return;
                     }
                 }
@@ -1245,7 +1326,7 @@ async fn process_package(
                         "Refusing to finalize invalid publisher v4 authorization: {}",
                         error
                     );
-                    cleanup(&state, &canonical).await;
+                    cleanup(&state, &req).await;
                     return;
                 }
                 Transaction::PublishAuthorizedV1 {
@@ -1260,7 +1341,7 @@ async fn process_package(
                     canonical = %canonical,
                     "Not publishing: a legacy publisher authorization cannot carry the approval certificate required after hybrid activation"
                 );
-                cleanup(&state, &canonical).await;
+                cleanup(&state, &req).await;
                 return;
             } else {
                 Transaction::Publish(record)
@@ -1272,7 +1353,7 @@ async fn process_package(
                 // never verified at a committed height.
                 Some(certificate) => {
                     let Some(held_record) = transaction.published_record().cloned() else {
-                        cleanup(&state, &canonical).await;
+                        cleanup(&state, &req).await;
                         return;
                     };
                     let hold = Transaction::QuarantineV1 {
@@ -1286,6 +1367,13 @@ async fn process_package(
             }
         }
     };
+
+    let replaced = was_replaced(&*state.read().await, &req);
+    if replaced {
+        tracing::info!("{canonical} was submitted with other content; not publishing the old one");
+        cleanup(&state, &req).await;
+        return;
+    }
 
     // Persist in order and stop at the first failure: a hold persisted
     // without its publication only waits, never publishes alone.
@@ -1312,7 +1400,52 @@ async fn process_package(
         }
     }
 
-    cleanup(&state, &canonical).await;
+    cleanup(&state, &req).await;
+}
+
+/// Say why a round has no outcome at its time limit. It stays open.
+fn report_late_round(
+    state: &NodeState,
+    canonical: &str,
+    round_limit_secs: u64,
+    assigned_validator_count: usize,
+    hold_reason: Option<&str>,
+    approval_wait: Option<&str>,
+) {
+    let detail = state
+        .package_round(canonical)
+        .map(|round| summarize_vote_round(round.signatures(), assigned_validator_count))
+        .unwrap_or_else(|| "no votes recorded".to_string());
+    if let Some(reason) = hold_reason {
+        // Fail closed: a hold without its quarantine certificate is not
+        // published at all.
+        tracing::error!(
+            "Class C hold for {} did not gather a quarantine certificate within {}s ({}); not published: {}",
+            canonical,
+            round_limit_secs,
+            reason,
+            detail
+        );
+    } else if let Some(reason) = approval_wait {
+        // Fail closed: after activation an approval without its certificate
+        // is refused by every node and every client.
+        tracing::error!(
+            "{} was approved but its committee approval certificate did not form within {}s ({}); not published: {}",
+            canonical,
+            round_limit_secs,
+            reason,
+            detail
+        );
+    } else {
+        tracing::error!(
+            "Consensus timeout for package {} after {}s (quorum needs {} of {} validators): {}",
+            canonical,
+            round_limit_secs,
+            (assigned_validator_count * 2 / 3) + 1,
+            assigned_validator_count,
+            detail
+        );
+    }
 }
 
 /// Gossip a vote; `false` only when it cannot be serialized (a closed P2P
@@ -1393,10 +1526,20 @@ fn summarize_vote_round(
     )
 }
 
-async fn cleanup(state: &Arc<RwLock<NodeState>>, canonical: &str) {
+/// Drop the package and its votes. If another request replaced this one, keep
+/// what belongs to that.
+pub(crate) async fn cleanup(state: &Arc<RwLock<NodeState>>, req: &PublishRequest) {
+    let canonical = req.id.canonical();
     let mut s = state.write().await;
-    s.pending_pool.remove(canonical);
-    s.clear_package_round(canonical);
+    let newer = replacement(&s, req)
+        .map(|newer| VotedOn::new(&newer.content_hash, &authorization_digest(newer)));
+    match newer {
+        Some(newer) => s.keep_package_votes_for(&canonical, &newer),
+        None => {
+            s.pending_pool.remove(&canonical);
+            s.clear_package_round(&canonical);
+        }
+    }
 }
 
 /// Maximum IPFS payload size (512 MB). Packages larger than this are rejected
