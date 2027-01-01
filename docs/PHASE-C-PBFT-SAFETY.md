@@ -78,14 +78,22 @@ is dropped here is lost.
   once the round is prepared on this node; a round never finalizes before that.
 - **A PREPARE or COMMIT before its proposal** is kept until the proposal
   arrives, and then verified against that proposal. At most 8 votes per
-  validator and phase are kept, the newest ones, and 1,024 in total. They are
-  held in memory only.
+  validator and phase are kept, the newest ones. Each phase holds up to 512, or
+  one per validator in a larger set, so the votes of one phase cannot push out
+  a quorum of the other. They are held in memory only and dropped after the
+  stale-round limit (120 s). A vote for a block that is already on the chain is
+  not kept. A vote does not name its height, so a replayed vote for an old
+  proposal that was never committed cannot be told apart until it expires.
 - **A proposal for a certified view before the single view-change votes** is
   accepted when the 2f+1 votes it carries verify. It then ends the open round
-  of the earlier view, and the certified view becomes the durable view floor,
-  exactly as when the votes arrive one by one. The rules for a prepared value
+  of the earlier view, and the certified view becomes the durable view floor.
+  The floor is written first: if that fails, the earlier round stays open and
+  the proposal is refused. The rules for a prepared value
   do not change: the proposal must carry the highest one in the certificate,
   and the journal still refuses a vote against an own COMMIT.
+
+A finalized block that could not be stored is tried again every five seconds
+while its round is kept; after that, block sync fetches it from a peer.
 
 Restart recovery stays strict: a recovered COMMIT without its prepared round
 stops the start.

@@ -2527,6 +2527,15 @@ impl ChainStore {
         }
     }
 
+    /// Whether a block with this hash is stored, without decoding it.
+    pub fn has_block(&self, hash: &str) -> Result<bool> {
+        let cf = self
+            .db
+            .cf_handle(CF_BLOCKS_BY_HASH)
+            .context("cf blocks_by_hash")?;
+        Ok(self.db.get_pinned_cf(&cf, hash.as_bytes())?.is_some())
+    }
+
     pub fn get_block_by_height(&self, height: u64) -> Result<Option<Block>> {
         let cf = self
             .db

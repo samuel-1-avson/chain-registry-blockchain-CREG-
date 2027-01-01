@@ -40,7 +40,9 @@ pub const MAX_EQUIVOCATED_VIEW_VOTERS: usize = 4_096;
 /// Only the next height is ever voted on, so a few are enough; the oldest
 /// gives way to the newest.
 pub const MAX_EARLY_VOTES_PER_VALIDATOR: usize = 8;
-/// The same votes over all validators and phases.
+/// The same votes over all validators, half of them for each phase. A larger
+/// validator set gets room for one vote per validator and phase instead
+/// (see [`PbftEngine::keep_early_vote`]).
 pub const MAX_EARLY_VOTES: usize = 1_024;
 
 const PBFT_SIGNATURE_DOMAIN: &str = "creg-pbft-v1";
@@ -582,6 +584,7 @@ struct EarlyVote {
     /// [`PbftPhase::Prepare`] or [`PbftPhase::Commit`].
     phase: PbftPhase,
     signature: BlockSignature,
+    received_at: Instant,
 }
 
 /// Top-level engine managing multiple concurrent PBFT rounds (one per pending block).
@@ -1335,6 +1338,12 @@ impl PbftEngine {
     /// vote once and does not order it against the proposal, so a dropped
     /// one would be lost. It is verified when the round opens.
     ///
+    /// `validators` is the size of the validator set. Each phase has its own
+    /// budget of at least that many votes, so neither phase of a proposal can
+    /// push out the quorum of the other. A vote is dropped after the
+    /// stale-round time limit, so a replayed one does not stay. Anything but
+    /// a PREPARE or COMMIT is ignored.
+    ///
     /// [`PbftEngine::prepare`] and [`PbftEngine::commit`] still refuse a vote
     /// without a round: restart recovery depends on that.
     pub fn keep_early_vote(
@@ -1342,7 +1351,12 @@ impl PbftEngine {
         block_hash: &str,
         phase: PbftPhase,
         signature: BlockSignature,
+        validators: usize,
     ) {
+        if !matches!(phase, PbftPhase::Prepare | PbftPhase::Commit) {
+            return;
+        }
+        self.expire_early_votes();
         let same_voter = |held: &EarlyVote| {
             held.phase == phase && held.signature.validator_id == signature.validator_id
         };
@@ -1359,14 +1373,36 @@ impl PbftEngine {
                 self.early_votes.remove(oldest);
             }
         }
-        if self.early_votes.len() >= MAX_EARLY_VOTES {
-            self.early_votes.pop_front();
+        let same_phase = |held: &EarlyVote| held.phase == phase;
+        let budget = (MAX_EARLY_VOTES / 2).max(validators);
+        if self
+            .early_votes
+            .iter()
+            .filter(|held| same_phase(held))
+            .count()
+            >= budget
+        {
+            if let Some(oldest) = self.early_votes.iter().position(same_phase) {
+                self.early_votes.remove(oldest);
+            }
         }
         self.early_votes.push_back(EarlyVote {
             block_hash: block_hash.to_owned(),
             phase,
             signature,
+            received_at: Instant::now(),
         });
+    }
+
+    fn expire_early_votes(&mut self) {
+        let ttl = self.config.stale_round_ttl;
+        self.early_votes
+            .retain(|held| held.received_at.elapsed() <= ttl);
+    }
+
+    /// Number of votes held for proposals this node has not seen.
+    pub fn early_vote_count(&self) -> usize {
+        self.early_votes.len()
     }
 
     /// Verify and count the votes that arrived before the round of
@@ -1631,6 +1667,16 @@ impl PbftEngine {
         Ok(true)
     }
 
+    /// The finalised block whose parent is `parent_hash`, if this node has one.
+    pub fn finalised_successor(&self, parent_hash: &str) -> Option<String> {
+        self.rounds
+            .iter()
+            .find(|(_, round)| {
+                round.phase == PbftPhase::Finalised && round.block.header.prev_hash == parent_hash
+            })
+            .map(|(hash, _)| hash.clone())
+    }
+
     pub fn get_finalised_block(&self, block_hash: &str) -> Option<Block> {
         let round = self.rounds.get(block_hash)?;
         if round.phase == PbftPhase::Finalised {
@@ -1885,6 +1931,7 @@ impl PbftEngine {
     /// for longer than the configured stale round TTL. Returns the number of
     /// rounds removed.
     pub fn cleanup_stale_rounds(&mut self) -> usize {
+        self.expire_early_votes();
         let ttl = self.config.stale_round_ttl;
         let finalised_contexts: HashSet<(u64, String)> = self
             .rounds
@@ -2878,11 +2925,11 @@ mod tests {
             "restart recovery must still be refused a COMMIT without its round"
         );
         for index in [1, 2] {
-            engine.keep_early_vote(&hash, PbftPhase::Prepare, vote(index, "prepare"));
-            engine.keep_early_vote(&hash, PbftPhase::Commit, vote(index, "commit"));
+            engine.keep_early_vote(&hash, PbftPhase::Prepare, vote(index, "prepare"), 4);
+            engine.keep_early_vote(&hash, PbftPhase::Commit, vote(index, "commit"), 4);
         }
         // Not a PREPARE signature, so it must not help to reach the quorum.
-        engine.keep_early_vote(&hash, PbftPhase::Prepare, vote(3, "commit"));
+        engine.keep_early_vote(&hash, PbftPhase::Prepare, vote(3, "commit"), 4);
 
         engine.start_round(block, vs).unwrap();
         assert!(!engine.settle(&hash), "two valid PREPAREs are no quorum");
@@ -2906,7 +2953,7 @@ mod tests {
         for (index, key) in keys.iter().enumerate().take(3) {
             for phase in [PbftPhase::Commit, PbftPhase::Prepare] {
                 let vote = signed_block_vote(&format!("v{index}"), key, phase.as_str(), &hash);
-                engine.keep_early_vote(&hash, phase, vote);
+                engine.keep_early_vote(&hash, phase, vote, 4);
             }
         }
         assert!(!engine.settle(&hash), "there is no round yet");
@@ -2926,7 +2973,7 @@ mod tests {
         let keep = |engine: &mut PbftEngine, id: &str, height: usize| {
             let hash = format!("{height:064x}");
             let vote = signed_block_vote(id, &key, "prepare", &hash);
-            engine.keep_early_vote(&hash, PbftPhase::Prepare, vote);
+            engine.keep_early_vote(&hash, PbftPhase::Prepare, vote, 4);
         };
 
         keep(&mut engine, "v1", 0);
@@ -2955,7 +3002,80 @@ mod tests {
         for voter in 0..MAX_EARLY_VOTES + 10 {
             keep(&mut engine, &format!("many-{voter}"), 1);
         }
-        assert_eq!(engine.early_votes.len(), MAX_EARLY_VOTES);
+        assert_eq!(engine.early_vote_count(), MAX_EARLY_VOTES / 2);
+        for voter in 0..MAX_EARLY_VOTES + 10 {
+            let hash = "11".repeat(32);
+            let vote = signed_block_vote(&format!("many-{voter}"), &key, "commit", &hash);
+            engine.keep_early_vote(&hash, PbftPhase::Commit, vote, 4);
+        }
+        assert_eq!(engine.early_vote_count(), MAX_EARLY_VOTES);
+    }
+
+    /// The quorum of 615 validators is 411. With one budget for both phases,
+    /// the PREPAREs would push out the COMMITs that arrived first.
+    #[test]
+    fn a_large_fleet_keeps_every_early_vote_of_both_phases() {
+        const VALIDATORS: usize = 615;
+        let key = SigningKey::from_bytes(&[1u8; 32]);
+        let hash = "11".repeat(32);
+        let mut engine = super::PbftEngine::new();
+        for phase in [PbftPhase::Commit, PbftPhase::Prepare] {
+            let vote = signed_block_vote("v", &key, phase.as_str(), &hash);
+            for index in 0..VALIDATORS {
+                let vote = BlockSignature {
+                    validator_id: format!("v{index}"),
+                    ..vote.clone()
+                };
+                engine.keep_early_vote(&hash, phase.clone(), vote, VALIDATORS);
+            }
+        }
+        for phase in [PbftPhase::Commit, PbftPhase::Prepare] {
+            let held = engine.early_votes.iter().filter(|held| held.phase == phase);
+            assert_eq!(held.count(), VALIDATORS, "{}", phase.as_str());
+        }
+    }
+
+    #[test]
+    fn only_prepares_and_commits_are_kept_early() {
+        let (vs, keys, block) = four_validator_proposal(0);
+        let hash = block.hash();
+        let mut engine = super::PbftEngine::new();
+        for (index, phase) in [
+            PbftPhase::PrePrepare,
+            PbftPhase::Finalised,
+            PbftPhase::Failed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("v{index}");
+            let vote = signed_block_vote(&id, &keys[index], phase.as_str(), &hash);
+            engine.keep_early_vote(&hash, phase, vote, 4);
+        }
+        engine.start_round(block, vs).unwrap();
+        assert_eq!(engine.observability_snapshot()[0].prepare_count, 0);
+        assert!(!engine.settle(&hash));
+    }
+
+    #[test]
+    fn early_votes_expire() {
+        let key = SigningKey::from_bytes(&[1u8; 32]);
+        let mut engine = super::PbftEngine::with_config(super::PbftConfig {
+            stale_round_ttl: std::time::Duration::from_millis(20),
+            ..super::PbftConfig::default()
+        });
+        let keep = |engine: &mut super::PbftEngine, height: u64| {
+            let hash = format!("{height:064x}");
+            let vote = signed_block_vote("v0", &key, "prepare", &hash);
+            engine.keep_early_vote(&hash, PbftPhase::Prepare, vote, 4);
+        };
+        keep(&mut engine, 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        keep(&mut engine, 2);
+        assert_eq!(engine.early_vote_count(), 1, "the old vote is gone");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        engine.cleanup_stale_rounds();
+        assert_eq!(engine.early_vote_count(), 0);
     }
 
     /// Only a quorum certificate for a later view may end an open round.
