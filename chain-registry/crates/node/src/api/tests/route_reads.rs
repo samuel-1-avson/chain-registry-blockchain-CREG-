@@ -513,7 +513,9 @@ async fn search_finds_packages_past_the_first_thousand() -> anyhow::Result<()> {
             .map(|n| publish(&format!("aaa-{n:04}")))
             .collect();
         packages.push(publish("zzz-Target-tool"));
-        append_blocks(&s.chain, [("node", packages)])?;
+        // Keep the full search range under both the count and encoded byte limits.
+        let blocks = packages.chunks(100).map(|chunk| ("node", chunk.to_vec()));
+        append_blocks(&s.chain, blocks)?;
     }
     let app = app_with(&state, p2p, tx);
     let title = "npm:zzz-Target-tool@1.0.0";
