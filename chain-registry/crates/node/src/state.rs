@@ -5,7 +5,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -143,25 +146,43 @@ pub struct PackageRound {
     pub first_vote_at: DateTime<Utc>,
     pub last_vote_at: DateTime<Utc>,
     signatures: Vec<common::ValidatorSignature>,
+    /// The content hash each of `signatures` was given for, in the same order.
+    content_hashes: Vec<String>,
     /// Committee certificate signatures gossiped with votes (ADR-019),
     /// one per (domain, validator id); the latest wins.
     qc_signatures: BTreeMap<(String, String), crate::committee_qc::QcVoteSignature>,
     /// Signed `creg-vote-v4` envelopes (ADR-019 3c), one per validator id.
     v4_votes: BTreeMap<String, common::VoteV4Envelope>,
-    /// Grows with everything recorded in this round.
+    /// Changes with the recorded votes and signatures. No two rounds share a
+    /// value, so a round that was dropped and opened again looks changed too.
     revision: u64,
 }
 
+fn next_round_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether two values serialize alike. Peers deliver a vote more than once.
+fn is_same<T: Serialize>(a: &T, b: &T) -> bool {
+    matches!((serde_json::to_vec(a), serde_json::to_vec(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 impl PackageRound {
-    pub fn from_vote(subject: impl Into<String>, vote: common::ValidatorSignature) -> Self {
+    pub fn from_vote(
+        subject: impl Into<String>,
+        content_hash: impl Into<String>,
+        vote: common::ValidatorSignature,
+    ) -> Self {
         let mut round = Self {
             subject: subject.into(),
             first_vote_at: Utc::now(),
             last_vote_at: Utc::now(),
             signatures: vec![vote],
+            content_hashes: vec![content_hash.into()],
             qc_signatures: BTreeMap::new(),
             v4_votes: BTreeMap::new(),
-            revision: 0,
+            revision: next_round_revision(),
         };
         round.refresh_timestamps();
         round
@@ -177,11 +198,12 @@ impl PackageRound {
         if !crate::committee_qc::ROUND_QC_DOMAINS.contains(&entry.domain.as_str()) {
             return;
         }
-        self.revision += 1;
-        self.qc_signatures.insert(
-            (entry.domain.clone(), entry.signature.validator_id.clone()),
-            entry,
-        );
+        let key = (entry.domain.clone(), entry.signature.validator_id.clone());
+        if self.qc_signatures.get(&key) == Some(&entry) {
+            return;
+        }
+        self.revision = next_round_revision();
+        self.qc_signatures.insert(key, entry);
     }
 
     pub fn qc_signatures(&self) -> impl Iterator<Item = &crate::committee_qc::QcVoteSignature> {
@@ -189,7 +211,11 @@ impl PackageRound {
     }
 
     pub fn record_v4_vote(&mut self, envelope: common::VoteV4Envelope) {
-        self.revision += 1;
+        let known = self.v4_votes.get(&envelope.validator_id);
+        if known.is_some_and(|known| is_same(known, &envelope)) {
+            return;
+        }
+        self.revision = next_round_revision();
         self.v4_votes
             .insert(envelope.validator_id.clone(), envelope);
     }
@@ -199,18 +225,52 @@ impl PackageRound {
         self.v4_votes.values().cloned().collect()
     }
 
-    pub fn record_vote(&mut self, vote: common::ValidatorSignature) {
-        self.revision += 1;
+    pub fn record_vote(
+        &mut self,
+        content_hash: impl Into<String>,
+        vote: common::ValidatorSignature,
+    ) {
+        let content_hash = content_hash.into();
         let unique_key = package_round_vote_key(&vote);
-        if let Some(existing) = self
+        let known = self
             .signatures
-            .iter_mut()
-            .find(|existing| package_round_vote_key(existing) == unique_key)
-        {
+            .iter()
+            .position(|existing| package_round_vote_key(existing) == unique_key);
+        if let Some(index) = known {
+            let existing = &mut self.signatures[index];
+            // `signed_at` is the time of arrival.
+            let repeated = common::ValidatorSignature {
+                signed_at: existing.signed_at,
+                ..vote.clone()
+            };
+            if self.content_hashes[index] != content_hash || !is_same(existing, &repeated) {
+                self.revision = next_round_revision();
+            }
             *existing = vote;
+            self.content_hashes[index] = content_hash;
         } else {
+            self.revision = next_round_revision();
             self.signatures.push(vote);
+            self.content_hashes.push(content_hash);
         }
+        self.refresh_timestamps();
+    }
+
+    /// Forget what was recorded for any other content.
+    fn keep_only(&mut self, content_hash: &str) {
+        let keep: Vec<bool> = self
+            .content_hashes
+            .iter()
+            .map(|hash| hash == content_hash)
+            .collect();
+        let mut kept = keep.iter();
+        self.signatures.retain(|_| kept.next() == Some(&true));
+        self.content_hashes.retain(|hash| hash == content_hash);
+        self.qc_signatures
+            .retain(|_, entry| entry.content_hash == content_hash);
+        self.v4_votes
+            .retain(|_, envelope| envelope.content_hash == content_hash);
+        self.revision = next_round_revision();
         self.refresh_timestamps();
     }
 
@@ -515,6 +575,7 @@ impl NodeState {
     pub fn record_package_vote(
         &mut self,
         subject: impl Into<String>,
+        content_hash: &str,
         vote: common::ValidatorSignature,
     ) {
         let subject = subject.into();
@@ -529,13 +590,15 @@ impl NodeState {
             matches!(&vote.vote, common::ValidatorVote::Approve),
         );
         if let Some(round) = self.package_rounds.get_mut(&subject) {
-            round.record_vote(vote);
+            round.record_vote(content_hash, vote);
         } else {
+            // A pending package needs its votes until it is decided. The pool
+            // holds fewer packages than this, so there is always another round.
             while self.package_rounds.len() >= MAX_PACKAGE_ROUNDS {
                 let oldest = self
                     .package_rounds
                     .iter()
-                    .min_by_key(|(_, r)| r.first_vote_at)
+                    .min_by_key(|(k, r)| (self.pending_pool.contains(k), r.first_vote_at))
                     .map(|(k, _)| k.clone());
                 match oldest {
                     Some(k) => {
@@ -545,8 +608,10 @@ impl NodeState {
                     None => break,
                 }
             }
-            self.package_rounds
-                .insert(subject.clone(), PackageRound::from_vote(subject, vote));
+            self.package_rounds.insert(
+                subject.clone(),
+                PackageRound::from_vote(subject, content_hash, vote),
+            );
         }
         if !repeated {
             self.chain.emit_registry_event(event);
@@ -581,6 +646,17 @@ impl NodeState {
 
     pub fn clear_package_round(&mut self, subject: &str) {
         self.package_rounds.remove(subject);
+    }
+
+    /// The package was submitted again with this content: drop the votes on
+    /// the old one. Peers that were quicker may have voted on the new one.
+    pub(crate) fn keep_package_votes_for(&mut self, subject: &str, content_hash: &str) {
+        if let Some(round) = self.package_rounds.get_mut(subject) {
+            round.keep_only(content_hash);
+            if round.vote_count() == 0 {
+                self.package_rounds.remove(subject);
+            }
+        }
     }
 
     /// Reconcile only rounds whose exact block is already canonically stored.
@@ -813,16 +889,14 @@ mod tests {
     fn package_round_replaces_duplicate_validator_votes() {
         let mut round = PackageRound::from_vote(
             "npm:test@1.0.0",
+            "hash",
             sig("validator-1", ValidatorVote::Approve, "creg-detect-v1.0.0"),
         );
 
-        round.record_vote(sig(
-            "validator-1",
-            ValidatorVote::Reject {
-                reason: "malicious".to_string(),
-            },
-            "creg-detect-v2.0.0",
-        ));
+        let reject = ValidatorVote::Reject {
+            reason: "malicious".to_string(),
+        };
+        round.record_vote("hash", sig("validator-1", reject, "creg-detect-v2.0.0"));
 
         assert_eq!(round.subject, "npm:test@1.0.0");
         assert_eq!(round.vote_count(), 1);

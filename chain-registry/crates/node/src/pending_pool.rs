@@ -18,6 +18,9 @@ pub struct PendingEntry {
     /// Set by [`PendingPool::retry_later`]: do not pick this up before then.
     /// Not persisted, so a restart retries at once.
     pub retry_at: Option<DateTime<Utc>>,
+    /// Set by [`PendingPool::mark_overdue`]. Not persisted, a restart opens a
+    /// new vote round.
+    pub overdue: bool,
 
     // === HYBRID ANALYSIS COMMITTEE (mandatory + voluntary support) ===
     /// Populated at admission. Contains the deterministically selected mandatory committee.
@@ -83,6 +86,7 @@ impl PendingPool {
                                 // Stuck in_progress entries become eligible again after restart.
                                 in_progress: false,
                                 retry_at: None,
+                                overdue: false,
                                 analysis_committee: persisted.analysis_committee,
                             },
                         );
@@ -204,6 +208,7 @@ impl PendingPool {
                 attempt_count: 0,
                 in_progress: false,
                 retry_at: None,
+                overdue: false,
                 analysis_committee: None, // set later by admission or first processor
             },
         );
@@ -341,6 +346,22 @@ impl PendingPool {
         Some(attempts)
     }
 
+    /// The package's vote round has passed its time limit.
+    pub fn mark_overdue(&mut self, canonical: &str) {
+        if let Some(entry) = self.entries.get_mut(canonical) {
+            entry.overdue = true;
+        }
+    }
+
+    /// Other packages that validators may still have to check. An overdue one
+    /// only waits for votes.
+    pub fn others_to_check(&self, canonical: &str) -> usize {
+        self.entries
+            .iter()
+            .filter(|(other, entry)| *other != canonical && !entry.overdue)
+            .count()
+    }
+
     /// Returns entries ready for validation (not in progress, or stuck > 5 min)
     /// that are not waiting for a retry. An entry that `is_running` is not
     /// stuck, however old it is.
@@ -444,6 +465,23 @@ mod tests {
         let pool = PendingPool::open(dir.path());
         assert!(pool.contains(canonical));
         assert_eq!(pool.len(), 1);
+    }
+
+    /// The time limit of a round counts these packages, and half of it delays
+    /// the larger committee. One that only waits for votes must not add to it.
+    #[test]
+    fn an_overdue_package_is_not_counted_as_still_to_check() {
+        let mut pool = PendingPool::new();
+        for name in ["a", "b", "c"] {
+            pool.insert(sample_request(name, "hash-a"));
+        }
+        assert_eq!(pool.others_to_check("npm:a@1.0.0"), 2);
+        pool.mark_overdue("npm:b@1.0.0");
+        assert_eq!(pool.others_to_check("npm:a@1.0.0"), 1);
+        assert_eq!(pool.others_to_check("npm:b@1.0.0"), 2);
+
+        pool.insert(sample_request("b", "hash-b"));
+        assert_eq!(pool.others_to_check("npm:a@1.0.0"), 2, "other content");
     }
 
     #[test]
