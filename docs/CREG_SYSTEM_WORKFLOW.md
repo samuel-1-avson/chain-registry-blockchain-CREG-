@@ -980,6 +980,8 @@ Observer nodes keep packages in **pending** until validators reach consensus. If
 
 ### 9.2 Validator Lifecycle (Before Runtime)
 
+> This diagram and table describe legacy enrollment. For R9.1, follow the [operator guide](./VALIDATOR_ONBOARDING_R9.md) and coordinate a certified roster transition.
+
 ```mermaid
 flowchart TD
     A[Generate Ed25519 validator key] --> B["Stake >= 100 tCREG on Sepolia"]
@@ -999,7 +1001,7 @@ flowchart TD
 | 1 | `creg keygen validator` | Generate Ed25519 consensus keypair (`validator.key`) |
 | 2 | `stake-validator --stake` | Stake ≥ 100 tCREG on Sepolia `Staking.sol` (`0x30604Aa6f763fbde6aDCffbd8960af3031037331`) |
 | 3 | Governance Approval | 2-of-3 multisig (`0x0fC1448b11D005a30eb6aC2d54e488f7b58c5D4E`) signs `approveValidator` |
-| 4 | Dual-Sign Registration | `register-validator-identity`: dual-sign payload with EVM EIP-191 + Ed25519 |
+| 4 | Dual-Sign Registration | The legacy `register-validator-identity` helper is retired. |
 | 5 | Node Identity Broadcast | `POST /v1/validators/register` broadcasts registration across P2P gossip |
 | 6 | Consensus Participation | Node joins live committee, signs package votes and PBFT blocks |
 
