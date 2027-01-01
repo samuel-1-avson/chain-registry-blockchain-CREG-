@@ -610,6 +610,78 @@ pub fn verification_set_at(
     verification_set_at_with_checkpoint(data_dir, height, trusted_bootstrap, checkpoint.as_ref())
 }
 
+/// The set that voted at `height`, for a vote recovered from this validator's
+/// journal at startup, or `None` when that set was pruned.
+///
+/// `decided_set_hash` is the set that the canonical block at `height` names, or
+/// `None` while the height is open. A node may keep only the configured
+/// checkpoint and its descendants, while its journal still holds votes for
+/// earlier heights. Those heights are decided, so the caller only has to
+/// compare the recorded value with the canonical block. Every other height
+/// needs its authority.
+///
+/// A pruned history alone does not show that something is missing: the
+/// checkpoint may follow the bootstrap set directly, or follow a return to it.
+/// The canonical block does.
+pub fn recovered_vote_authority_at(
+    data_dir: &Path,
+    height: u64,
+    decided_set_hash: Option<&str>,
+    trusted_bootstrap: &ValidatorSet,
+) -> Result<Option<ValidatorSet>, String> {
+    let authority = verification_set_at(data_dir, height, trusted_bootstrap);
+    if let (Some(decided), Some(checkpoint)) = (decided_set_hash, checkpoint_from_env()?) {
+        let is_known = authority.as_ref().is_ok_and(|set| {
+            common::canonical_validator_set_hash(set).eq_ignore_ascii_case(decided)
+        });
+        if !is_known
+            && height < checkpoint.effective_from_height
+            && lacks_history_before(data_dir, trusted_bootstrap, &checkpoint)
+                .map_err(|error| format!("validator-set history unavailable: {error}"))?
+        {
+            return Ok(None);
+        }
+    }
+    authority.map(Some)
+}
+
+/// The set that voted at `height` until a transition for exactly that height
+/// replaced it, or `None` when the set does not change there.
+pub fn superseded_vote_authority_at(
+    data_dir: &Path,
+    height: u64,
+    trusted_bootstrap: &ValidatorSet,
+) -> Result<Option<ValidatorSet>, String> {
+    let current = verification_set_at(data_dir, height, trusted_bootstrap)?;
+    let previous = verification_set_at(data_dir, height.saturating_sub(1), trusted_bootstrap)?;
+    let has_changed = common::canonical_validator_set_hash(&current)
+        != common::canonical_validator_set_hash(&previous);
+    Ok(has_changed.then_some(previous))
+}
+
+/// Whether the local history holds `checkpoint` with valid descendants, but no
+/// transitions that lead to it from the deployment bootstrap set.
+fn lacks_history_before(
+    data_dir: &Path,
+    trusted_bootstrap: &ValidatorSet,
+    checkpoint: &AuthenticatedValidatorSetSnapshot,
+) -> anyhow::Result<bool> {
+    let at_checkpoint = authenticated_at_from_checkpoint_checked(
+        data_dir,
+        checkpoint.effective_from_height,
+        checkpoint,
+    )?;
+    let first = load_checked(data_dir)?
+        .into_iter()
+        .find_map(|entry| entry.certificate);
+    Ok(at_checkpoint.is_some()
+        && first.is_some_and(|first| {
+            first.effective_from_height >= checkpoint.effective_from_height
+                || first.previous_validator_set_hash
+                    != common::canonical_validator_set_hash(trusted_bootstrap)
+        }))
+}
+
 /// Return the highest-height certified validator-set transition in `data_dir`.
 pub fn latest_certified_transition(
     data_dir: &Path,
@@ -754,9 +826,13 @@ fn authenticated_signing_certificate_at(
     }
 }
 
-/// A new signing node must already have verified the chain block anchoring its
-/// admission and the preceding validators' quorum certificate. L1 status and
-/// unsigned history alone cannot enable a local signing key.
+/// A signing node must be active in the set certified for `next_height`, and
+/// must already have verified the chain block anchoring that certificate. L1
+/// status and unsigned history alone cannot enable a local signing key.
+///
+/// The bootstrap set counts only while nothing certified governs
+/// `next_height`: a genesis validator that a transition or the configured
+/// checkpoint removed must not sign again.
 pub(crate) fn require_phase_c_signing_membership(
     data_dir: &Path,
     next_height: u64,
@@ -772,9 +848,6 @@ pub(crate) fn require_phase_c_signing_membership(
                 && common::validator_status_is_active(&validator.status)
         })
     };
-    if matches(trusted_bootstrap) {
-        return Ok(());
-    }
     let checkpoint = checkpoint_from_env().map_err(anyhow::Error::msg)?;
     let Some(certificate) = authenticated_signing_certificate_at(
         data_dir,
@@ -783,10 +856,24 @@ pub(crate) fn require_phase_c_signing_membership(
         checkpoint.as_ref(),
     )?
     else {
+        if let Some(checkpoint) = checkpoint
+            .as_ref()
+            .filter(|checkpoint| next_height >= checkpoint.effective_from_height)
+        {
+            anyhow::bail!(
+                "the configured weak-subjectivity checkpoint at height {} is not in the local validator-set history; run this node as an observer until it has synced the checkpoint",
+                checkpoint.effective_from_height
+            );
+        }
+        if matches(trusted_bootstrap) {
+            return Ok(());
+        }
         anyhow::bail!("local Phase C signing identity has no certified validator admission");
     };
     if !matches(&certificate.validators) {
-        anyhow::bail!("local Phase C signing identity is outside the certified validator set");
+        anyhow::bail!(
+            "local Phase C signing identity is outside the certified validator set for height {next_height}, so this node can only run as an observer"
+        );
     }
     let parent_height = certificate
         .effective_from_height
@@ -831,6 +918,19 @@ pub(crate) fn verification_set_at_with_checkpoint(
     }
 }
 
+/// Whether this node follows certified validator-set authority: it has a
+/// configured checkpoint, or its history holds a certified transition. L1 state
+/// must then neither replace the active set nor be recorded in the history.
+///
+/// This does not verify the certificates. Use [`verification_set_at`] for that.
+pub fn has_certified_authority(data_dir: &Path) -> anyhow::Result<bool> {
+    let checkpoint = checkpoint_from_env().map_err(anyhow::Error::msg)?;
+    Ok(checkpoint.is_some()
+        || load_checked(data_dir)?
+            .iter()
+            .any(|entry| entry.certificate.is_some()))
+}
+
 pub fn certified_committees_required() -> bool {
     std::env::var("CREG_REQUIRE_CERTIFIED_COMMITTEES")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
@@ -855,6 +955,8 @@ pub fn validate_transition_at_tip(
 
 /// Record `set` as effective from `effective_from_height`, but only if its
 /// membership differs from the most recent snapshot (dedup). Atomic write.
+///
+/// The entry is unsigned, so it is refused at or after a certified transition.
 pub fn record(
     data_dir: &Path,
     effective_from_height: u64,
@@ -876,6 +978,11 @@ pub fn record(
         if membership_key(&last.validators) == membership_key(set) {
             return Ok(()); // unchanged membership — nothing to record
         }
+    }
+    if snapshots.iter().any(|snapshot| {
+        snapshot.effective_from_height < effective_from_height && snapshot.certificate.is_some()
+    }) {
+        anyhow::bail!("legacy validator-set update cannot follow a certified transition");
     }
 
     // If a snapshot already exists for this exact height, replace it (a later
@@ -940,6 +1047,9 @@ pub fn record_authenticated(
     hybrid_activation_height: Option<u64>,
 ) -> Result<(), RecordAuthenticatedError> {
     let _write_guard = history_write_guard().map_err(RecordAuthenticatedError::persistence)?;
+    #[cfg(test)]
+    failpoint::on_record(snapshot.effective_from_height)
+        .map_err(RecordAuthenticatedError::persistence)?;
     snapshot
         .validate_against(previous, hybrid_activation_height)
         .map_err(|error| RecordAuthenticatedError::InvalidCertificate(error.to_string()))?;
@@ -1072,8 +1182,39 @@ fn record_configured_checkpoint_against(
     persist_history_bytes(data_dir, &bytes).map_err(RecordAuthenticatedError::persistence)
 }
 
+/// Local storage errors on demand, for the tests of this thread.
 #[cfg(test)]
-mod tests {
+pub(crate) mod failpoint {
+    use std::cell::Cell;
+
+    thread_local! {
+        static RECORD_AT: Cell<Option<u64>> = const { Cell::new(None) };
+        static REFRESH: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Fail every attempt to record a transition for `height`.
+    pub fn fail_record_at(height: Option<u64>) {
+        RECORD_AT.set(height);
+    }
+
+    /// Fail every refresh of the running validator set.
+    pub fn fail_refresh(fail: bool) {
+        REFRESH.set(fail);
+    }
+
+    pub fn on_record(height: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(RECORD_AT.get() != Some(height), "injected write error");
+        Ok(())
+    }
+
+    pub fn on_refresh() -> anyhow::Result<()> {
+        anyhow::ensure!(!REFRESH.get(), "injected read error");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
     use common::{Validator, VALIDATOR_SNAPSHOT_SCHEMA_VERSION};
     use ed25519_dalek::{Signer, SigningKey};
@@ -1104,7 +1245,7 @@ mod tests {
         )
     }
 
-    fn keyed_set(keys: &[SigningKey]) -> ValidatorSet {
+    pub(crate) fn keyed_set(keys: &[SigningKey]) -> ValidatorSet {
         ValidatorSet::new(
             keys.iter()
                 .enumerate()
@@ -1124,10 +1265,27 @@ mod tests {
         next: &ValidatorSet,
         signing_keys: &[SigningKey],
     ) -> AuthenticatedValidatorSetSnapshot {
+        let previous_block_hash = format!("{:064x}", effective_from_height.saturating_sub(1));
+        anchored_transition(
+            effective_from_height,
+            previous_block_hash,
+            previous,
+            next,
+            signing_keys,
+        )
+    }
+
+    pub(crate) fn anchored_transition(
+        effective_from_height: u64,
+        previous_block_hash: String,
+        previous: &ValidatorSet,
+        next: &ValidatorSet,
+        signing_keys: &[SigningKey],
+    ) -> AuthenticatedValidatorSetSnapshot {
         let mut snapshot = AuthenticatedValidatorSetSnapshot {
             schema_version: VALIDATOR_SNAPSHOT_SCHEMA_VERSION,
             effective_from_height,
-            previous_block_hash: format!("{:064x}", effective_from_height.saturating_sub(1)),
+            previous_block_hash,
             previous_validator_set_hash: common::canonical_validator_set_hash(previous),
             validators: next.clone(),
             validator_set_hash: common::canonical_validator_set_hash(next),
@@ -1148,7 +1306,17 @@ mod tests {
         snapshot
     }
 
-    fn write_history(data_dir: &Path, snapshots: &[ValidatorSetSnapshot]) {
+    pub(crate) fn certified_entry(
+        certificate: &AuthenticatedValidatorSetSnapshot,
+    ) -> ValidatorSetSnapshot {
+        ValidatorSetSnapshot {
+            effective_from_height: certificate.effective_from_height,
+            validators: certificate.validators.clone(),
+            certificate: Some(certificate.clone()),
+        }
+    }
+
+    pub(crate) fn write_history(data_dir: &Path, snapshots: &[ValidatorSetSnapshot]) {
         std::fs::write(
             history_path(data_dir),
             serde_json::to_vec_pretty(snapshots).expect("serialize history"),
@@ -1256,6 +1424,121 @@ mod tests {
         require(22, &candidate.pubkey, &certificate.previous_block_hash).unwrap();
     }
 
+    /// Whether `member` may sign at `height` on a chain whose block hashes are
+    /// the ones [`signed_transition`] anchors to.
+    fn signing_membership(
+        data_dir: &Path,
+        height: u64,
+        bootstrap: &ValidatorSet,
+        member: &Validator,
+    ) -> anyhow::Result<()> {
+        require_phase_c_signing_membership(
+            data_dir,
+            height,
+            bootstrap,
+            &member.id,
+            &member.pubkey,
+            |parent_height| Ok(Some(format!("{parent_height:064x}"))),
+        )
+    }
+
+    #[tokio::test]
+    async fn removed_bootstrap_validator_cannot_sign_after_its_certified_removal() {
+        with_checkpoint_env_override(None, async {
+            let data = tempfile::tempdir().unwrap();
+            let keys: Vec<_> = (0..5).map(|_| SigningKey::generate(&mut OsRng)).collect();
+            let bootstrap = keyed_set(&keys);
+            let remaining = ValidatorSet::new(bootstrap.validators[1..].to_vec());
+            let (removed, kept) = (&bootstrap.validators[0], &bootstrap.validators[1]);
+            let may_sign =
+                |height, member| signing_membership(data.path(), height, &bootstrap, member);
+
+            record(data.path(), 0, &bootstrap).unwrap();
+            may_sign(1, removed).unwrap();
+
+            let removal = signed_transition(5, &bootstrap, &remaining, &keys);
+            record_authenticated(data.path(), removal, &bootstrap, None).unwrap();
+            may_sign(4, removed).expect("the removal is not in effect yet");
+            for height in [5, 6] {
+                let error = may_sign(height, removed)
+                    .expect_err("a removed genesis validator must not sign")
+                    .to_string();
+                assert!(
+                    error.contains("outside the certified validator set"),
+                    "{error}"
+                );
+                may_sign(height, kept).unwrap();
+            }
+
+            // A genesis validator that stays is held to the same anchor rule as
+            // an admitted one.
+            assert!(require_phase_c_signing_membership(
+                data.path(),
+                6,
+                &bootstrap,
+                &kept.id,
+                &kept.pubkey,
+                |_| Ok(Some("f".repeat(64))),
+            )
+            .is_err());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_decides_whether_a_bootstrap_validator_may_sign() {
+        let data = tempfile::tempdir().unwrap();
+        let keys: Vec<_> = (0..5).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let bootstrap = keyed_set(&keys);
+        let remaining = ValidatorSet::new(bootstrap.validators[1..].to_vec());
+        let (removed, kept) = (&bootstrap.validators[0], &bootstrap.validators[1]);
+        let checkpoint = signed_transition(7, &bootstrap, &remaining, &keys);
+
+        with_checkpoint_env_override(Some(serde_json::to_string(&checkpoint).unwrap()), async {
+            let may_sign =
+                |height, member| signing_membership(data.path(), height, &bootstrap, member);
+
+            // Rebuilding from genesis: the checkpoint governs from height 7,
+            // and until it is installed nothing below proves membership there.
+            record(data.path(), 0, &bootstrap).unwrap();
+            may_sign(1, kept).unwrap();
+            for member in [removed, kept] {
+                let error = may_sign(8, member)
+                    .expect_err("the bootstrap set must not replace a missing checkpoint")
+                    .to_string();
+                assert!(error.contains("checkpoint"), "{error}");
+            }
+
+            write_history(data.path(), &[certified_entry(&checkpoint)]);
+            may_sign(8, removed).expect_err("the checkpoint removed this genesis validator");
+            may_sign(8, kept).unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unsigned_update_cannot_follow_a_certified_transition() {
+        with_checkpoint_env_override(None, async {
+            let data = tempfile::tempdir().unwrap();
+            let keys: Vec<_> = (0..5).map(|_| SigningKey::generate(&mut OsRng)).collect();
+            let bootstrap = keyed_set(&keys);
+            let remaining = ValidatorSet::new(bootstrap.validators[1..].to_vec());
+            record(data.path(), 0, &bootstrap).unwrap();
+            let removal = signed_transition(5, &bootstrap, &remaining, &keys);
+            record_authenticated(data.path(), removal, &bootstrap, None).unwrap();
+            let before = std::fs::read(history_path(data.path())).unwrap();
+
+            record(data.path(), 9, &bootstrap)
+                .expect_err("an unsigned set must not follow certified authority");
+            record(data.path(), 9, &remaining).expect("an unchanged set needs no entry");
+            record(data.path(), 0, &bootstrap).expect("startup re-seeds the bootstrap set");
+
+            assert_eq!(std::fs::read(history_path(data.path())).unwrap(), before);
+            assert!(authenticated_at_checked(data.path(), 9, &bootstrap).is_ok());
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn checkpoint_descendant_admission_accepts_pruned_pre_checkpoint_prefix() {
         // V06: a node that synced from a later configured weak-subjectivity
@@ -1328,6 +1611,101 @@ mod tests {
         )
         .await;
         assert!(wrong_block.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pruned_node_restarts_with_votes_from_before_its_checkpoint() {
+        // Found by the R9.1 binary rehearsal: the node voted at height 3,
+        // pruned its history to the checkpoint at height 7, and then refused
+        // to start because nothing could verify its old vote.
+        let data = tempfile::tempdir().unwrap();
+        let keys: Vec<_> = (0..9).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let bootstrap = keyed_set(&keys[..4]);
+        let intermediate = keyed_set(&keys[4..8]);
+        let latest = keyed_set(&keys[4..9]);
+        let first = signed_transition(3, &bootstrap, &intermediate, &keys[..4]);
+        let checkpoint = signed_transition(7, &intermediate, &latest, &keys[4..8]);
+        let entry = |certificate: &AuthenticatedValidatorSetSnapshot| ValidatorSetSnapshot {
+            effective_from_height: certificate.effective_from_height,
+            validators: certificate.validators.clone(),
+            certificate: Some(certificate.clone()),
+        };
+        let configured = Some(serde_json::to_string(&checkpoint).unwrap());
+        let (directory, trusted) = (data.path(), &bootstrap);
+        let authority = |height, decided: Option<&ValidatorSet>| {
+            let decided = decided.map(common::canonical_validator_set_hash);
+            with_checkpoint_env_override(configured.clone(), async move {
+                recovered_vote_authority_at(directory, height, decided.as_deref(), trusted)
+            })
+        };
+        let (at_three, at_seven) = (Some(&intermediate), Some(&latest));
+
+        write_history(data.path(), &[entry(&checkpoint)]);
+        assert_eq!(
+            authority(3, at_three).await.map(|set| set.is_none()),
+            Ok(true)
+        );
+        // From the checkpoint on, and for a height that is still open, the
+        // authority is required.
+        let hash = |set: Result<Option<ValidatorSet>, String>| {
+            set.map(|set| set.map(|set| common::canonical_validator_set_hash(&set)))
+        };
+        let latest_hash = common::canonical_validator_set_hash(&latest);
+        assert_eq!(hash(authority(7, at_seven).await), Ok(Some(latest_hash)));
+        assert!(authority(5, None).await.is_err());
+
+        // With the earlier history present, old votes are still verified.
+        write_history(data.path(), &[entry(&first), entry(&checkpoint)]);
+        let intermediate_hash = common::canonical_validator_set_hash(&intermediate);
+        assert_eq!(
+            hash(authority(3, at_three).await),
+            Ok(Some(intermediate_hash.clone()))
+        );
+
+        // Without the configured checkpoint a gap is never accepted.
+        write_history(data.path(), &[entry(&checkpoint)]);
+        let unconfigured = with_checkpoint_env_override(None, async {
+            recovered_vote_authority_at(data.path(), 3, Some(&intermediate_hash), &bootstrap)
+        })
+        .await;
+        assert!(unconfigured.is_err());
+    }
+
+    /// bootstrap -> other -> bootstrap -> latest, with the last one as the
+    /// checkpoint: its prior set is the bootstrap set, although the history
+    /// before it is gone.
+    #[tokio::test]
+    async fn a_pruned_node_restarts_after_the_set_returned_to_the_bootstrap_set() {
+        let data = tempfile::tempdir().unwrap();
+        let keys: Vec<_> = (0..5).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let bootstrap = keyed_set(&keys[..4]);
+        let other = keyed_set(&keys[1..5]);
+        let latest = keyed_set(&keys);
+        let checkpoint = signed_transition(7, &bootstrap, &latest, &keys[..4]);
+        write_history(
+            data.path(),
+            &[ValidatorSetSnapshot {
+                effective_from_height: checkpoint.effective_from_height,
+                validators: checkpoint.validators.clone(),
+                certificate: Some(checkpoint.clone()),
+            }],
+        );
+        let configured = Some(serde_json::to_string(&checkpoint).unwrap());
+        let (directory, trusted) = (data.path(), &bootstrap);
+        let authority = |height, decided: &ValidatorSet| {
+            let decided = common::canonical_validator_set_hash(decided);
+            with_checkpoint_env_override(configured.clone(), async move {
+                recovered_vote_authority_at(directory, height, Some(&decided), trusted)
+                    .map(|set| set.map(|set| common::canonical_validator_set_hash(&set)))
+            })
+        };
+        // Block 3 was made under the other set, which is no longer known here.
+        assert_eq!(authority(3, &other).await, Ok(None));
+        // Block 6 was made under the bootstrap set, so its votes are verified.
+        assert_eq!(
+            authority(6, &bootstrap).await,
+            Ok(Some(common::canonical_validator_set_hash(&bootstrap)))
+        );
     }
 
     #[test]

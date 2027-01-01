@@ -23,6 +23,7 @@ Read it together with the two canonical references:
 | Signed chain spec | `https://spec.testnet.cregnet.dev/r9/chain-spec.json` |
 | Public API / explorer | `https://api.testnet.cregnet.dev` / `https://explorer.testnet.cregnet.dev` |
 | Node image (pinned digest) | `ghcr.io/samuel-1-avson/creg-node@sha256:18b3f59b9c852cbc56bbf38cc24877a541e7f1a0036ee63d10b29fc9b54f5d6d` (R9.1 build, tag `r9.1-8ff7851`) |
+| Kubo image (pinned digest) | `ipfs/kubo:v0.43.2@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b` |
 | Current validator set | 5 validators (4 in the signed genesis spec + `r9-val-5` admitted by certified transition) |
 | Signature scheme | Hybrid **Ed25519 + ML-DSA-44**; the signed spec sets `hybrid_signature_activation_height = 1`, so hybrid signatures are mandatory at every height |
 | Spec trust anchor | Pinned in the node build; the genesis hash must match the value above. Do not edit or re-sign the published chain spec. |
@@ -64,21 +65,42 @@ chain spec, and the node accepts a certificate only for the exact next block.
 If the tip advances before submission, rebuild at the new tip and re-collect
 the prior-set witnesses; never edit the snapshot by hand or re-sign the spec.
 
+## Start with the read-only preflight
+
+Run `creg validator preflight` (add `--output json` for automation). If the
+command is missing, update the CLI; older builds use `creg validator onboard`
+for R7 wallet enrollment. In `creg console`, press `:` and choose **Check R9.1
+validator onboarding**. In **Validator Console → Zones & Runtime**, select
+**Run R9.1 candidate preflight**. The Windows console is not a local validator installer.
+
+Preflight verifies the pinned R9.1 spec's Ed25519 signature and checks that
+the HTTPS public API reports the expected network and block-0 hash. The API
+stats are not signed chain evidence or a finality proof. Preflight also checks
+whether the current workstation is a Linux x86_64 host and can query a Linux
+Docker engine. Success means the spec signature and API consistency checks
+passed, not that the workstation can run a validator or that your membership
+was approved. It does not create keys, open a wallet, or start containers.
+Confirm prerequisites and approval with the operators before proceeding below.
+R7 wallet enrollment is legacy only and requires explicit opt-in and selection
+of an R7 endpoint.
+
 ## Host and key prerequisites
 
 | Requirement | Guidance |
 | --- | --- |
-| OS / runtime | Linux x86_64; Docker Engine; persistent data directory. Pin the node image by digest, not a mutable tag (Kubo `ipfs/kubo:latest` in the pilot should be pinned by digest too). |
+| OS / runtime | Linux x86_64; Docker Engine; persistent data directory. Pin the node and Kubo images by digest, as listed above, never by a mutable tag such as `latest`. |
 | CPU / RAM / disk | The live GCP fleet uses `e2-standard-2` instances (2 vCPU, 8 GB RAM). The legacy checklist recommends 4 vCPU / 8 GB for headroom. Use a 50 GB+ SSD and leave space for snapshots and scanner databases. |
 | Network | Stable public IP; inbound **TCP 9001** for libp2p (the R9.1 P2P listen is `/ip4/0.0.0.0/tcp/9001`). Keep node RPC/gRPC/operator ports private: bind `CREG_LISTEN` to loopback or private interface, use a firewall, and never expose the operator API or port **8081** to the public internet. The public edge TLS proxy is operator-managed. |
 | Time sync | NTP/chrony active and healthy; consensus deadlines and certificate timestamps depend on it. |
-| Sandbox | Real nsjail/gVisor scanner isolation must pass the node's sandbox self-check. **Never** set `CREG_DEV_SANDBOX=true` in production, and do not fake scanner outputs. The node executes untrusted package code during verification. |
+| Sandbox | Real nsjail/gVisor scanner isolation must pass the node's sandbox self-check. **Never** set `CREG_DEV_SANDBOX=true` in production, and do not fake scanner outputs. The node executes untrusted package code during verification. Newer node images refuse to sign without a working sandbox, whether or not `CREG_PUBLIC_VALIDATOR` is set. Docker on stock Ubuntu 24.04 needs extra options for nsjail: see the [test results](testnet-heal-evidence/2026-12-30-single-container-nsjail/README.md). |
 | Kubo | Run `ipfs/kubo` on the validator host with gateway/API bound to loopback (`127.0.0.1:8080`, `127.0.0.1:5001`). Validators use it to fetch publisher CIDs. Do not expose the Kubo API publicly. |
 | Filesystem ownership | The node runs as **uid/gid 10002**. Own the data directory and mounted key files with `10002:10002`; key files mode `0600`, read-only mount. Seed files and mnemonic backups must never be world-readable or committed to git. |
 
 > **Hard-won failure modes from the live rollout**
-> - `finalized` lags `tip` in normal operation; a boundary height computed from
->   the tip can be skipped. Always derive the boundary from the finalised head.
+> - Build from the current canonical **tip**, not the finalized head. The
+>   certificate is for `tip_height + 1`, anchored to `tip_hash`. Re-check both
+>   before signing and submission; if the tip changed, rebuild and collect a
+>   new set of signatures.
 > - With more validators than the libp2p default per-subnet cap, meshes
 >   partition and the chain stalls. Set `CREG_P2P_MAX_PEERS_PER_SUBNET` (and
 >   the sub-cap env `CREG_SUB_CAP_V4`) above the fleet size (for example 8).
@@ -92,6 +114,145 @@ the prior-set witnesses; never edit the snapshot by hand or re-sign the spec.
 
 ## Phase 1 — Generate the hybrid validator identity
 
+### Offline candidate profile
+
+If your build includes `creg validator candidate`, you can prepare and
+verify an applicant identity offline. Agree on a unique node ID first.
+Use local copies of the R9.1 spec and detached signature. The CLI checks
+them against its R9.1 pins before opening any credentials.
+
+Use a fresh, separate EVM wallet file containing the 32-byte secp256k1
+secret as hex. The CLI checks its address locally and retains only the
+file reference and public address. It cannot establish prior use or
+funding. Keep the wallet and passphrase in separate, owner-only files
+outside any checkout. On Unix use mode `0600` for files and `0700` for
+profile directories. On Windows restrict access to your account, SYSTEM
+and local administrators. Omit `--passphrase-file` to use a hidden prompt.
+
+```bash
+creg validator candidate init --profile operator-one \
+  --node-id "$AGREED_NODE_ID" --evm-key-file "$WALLET_FILE" \
+  --spec chain-spec.json --signature chain-spec.json.sig \
+  --passphrase-file "$PASSPHRASE_FILE"
+creg validator candidate verify --profile operator-one --passphrase-file "$PASSPHRASE_FILE"
+creg validator candidate show --profile operator-one --passphrase-file "$PASSPHRASE_FILE" --json
+creg validator candidate export --profile operator-one --passphrase-file "$PASSPHRASE_FILE" \
+  --out candidate.json
+```
+
+The default directory is `~/.creg/validators/operator-one/`. Use the same
+`--profiles-dir` on every command if you choose a different parent.
+Back up `profile.enc`, `identity.enc` and the external wallet securely.
+Keep the passphrase separately. Preserve the profile name, wallet path
+and the associated `data/` directory on restore. Initialization refuses
+an existing profile. If verification fails, check the original files
+and credentials before proceeding. Never generate replacement keys for
+an existing application.
+
+Each command supports `--json`. A successful check confirms local identity
+continuity only. It makes no claim about admission or voting. Only
+`export` writes public keys and the binding proof. It refuses to replace
+an existing file. Include the agreed `--stake` and an explicit
+`--public-p2p-endpoint` (public IP and port) if needed. Verify those
+values and the wallet address separately with the operators. The hybrid
+proof binds the signing keys, node ID and chain ID. The enrollment file
+is input for operator review, not a complete `--add-validator` roster entry.
+
+### Run the encrypted profile on one Linux host
+
+Use this path instead of generating the two seed files below. Never run
+two copies of a signing identity. Local locks cannot detect a second host.
+Coordinate with incumbents before starting or stopping a member. This flow
+does not stake, submit a registration or bypass node admission checks.
+
+Use a dedicated Linux x86_64 account with UID 10002, a trusted local Docker
+engine at the standard Unix socket, and a private profile outside Git.
+Docker access is privileged. Require tmpfs at `/dev/shm` and protect swap,
+crash dumps and backups. Have the operator validate and pre-load the
+matching Phase C `node-runtime` image by digest. Start never pulls it.
+Keep the external wallet and passphrase files outside all mounts.
+
+In the profile directory, prepare these local inputs from the matching
+operator release. Never paste their contents into issue reports.
+
+- Create owner-only `runtime.json` (mode 0600). Replace the placeholders
+  with the trusted image repository and its 64 lowercase hex digest.
+  The port publishes TCP to the host and must be available.
+
+  ```json
+  {"image":"<repository>@sha256:<digest>","p2p_port":9001}
+  ```
+
+- Create owner-only `node.env` (0600), one literal `NAME=value` per line.
+  Supply `CREG_ETH_RPC`, `CREG_PEERS`, `CREG_P2P_SEEDS`, `CREG_IPFS_URL`,
+  `CREG_OPERATOR_API_KEY` and `CREG_SCANNER_PROFILE_DIGEST`. Use endpoints
+  reachable from the Docker bridge. Container loopback does not reach a
+  host Kubo service. Keep Kubo private. Optional settings are
+  `CREG_ETH_RPC_FALLBACKS`, `CREG_P2P_MAX_PEERS_PER_SUBNET`,
+  `CREG_OSV_SNAPSHOT_EPOCH`, `CREG_OSV_CONSENSUS` and `CREG_OSV_BLOCK_CRITICAL`.
+  Match the fleet settings in Phase 2. The engine retains these environment
+  values in container metadata, including on exited containers. Restrict
+  access. Never supply wallet, passphrase or signing material here.
+- Place only the reviewed scanner bundle in `scanner/`, including
+  `rules/supply_chain.yar`, `known_malicious_hashes.json` and
+  `osv_snapshot.json`. Verify the bundle and image with the operators.
+  File presence alone cannot establish provenance or detect configuration
+  drift. Preserve the profile's existing `data/` directory for chain state.
+
+Run the following on the signing host with the verified CLI. Omit the
+passphrase option for an interactive prompt. Do not set legacy signer,
+role, chain, Docker host or Docker context overrides.
+
+```bash
+creg validator candidate inspect --profile operator-one --passphrase-file "$PASSPHRASE_FILE" --json
+creg validator candidate start --profile operator-one --passphrase-file "$PASSPHRASE_FILE" --json
+```
+
+Start requests observer mode with admission auto-activation enabled. A
+previously admitted member can resume voting. Wait for sync and check
+membership and finalized votes separately before treating it as ready.
+HTTP is published on a dynamic host loopback port. The CLI verifies
+local health, node ID and reported network pins. Use the recorded full ID
+with `docker port "$CONTAINER_ID" 8081/tcp` to find the endpoint.
+Continue with the sync checks in Phase 2. Skip manual container creation.
+
+The Bash and PowerShell launchers delegate explicit profile operations
+to the installed `creg` on PATH. Verify the binary first. For example,
+use `start-external-validator.sh --profile operator-one --action inspect`
+or `.\start-external-validator.ps1 -Profile operator-one -Action inspect`.
+The default profile action is start. Without a profile the original R7
+workflow remains separate. Windows supports verification and public export.
+It cannot start or stop the Linux runtime or transfer a signer.
+
+#### Controlled restart and recovery
+
+1. Inspect again. Record the public fingerprints, full container ID and
+   finalized height. Coordinate downtime and confirm no other signer is
+   active. Set `CONTAINER_ID` to that exact ID.
+2. Run `creg validator candidate stop --profile operator-one --expected-container "$CONTAINER_ID"`.
+   Verify that a new inspection reports stopped. Retain `container.id`, the
+   exited container and persistent data. Stopping does not remove membership
+   or unbond stake.
+3. Run the same start command after an explicit unlock, also after a cold
+   reboot. Expect a new ID with unchanged fingerprints, node, network and
+   wallet. Confirm sync catches up from the saved data. Never use Docker
+   restart, delete a receipt to force a retry or generate replacement keys.
+4. A failed startup requests shutdown of the newly created ID only. If
+   shutdown is unconfirmed, inspection fails, or a receipt or container is
+   missing, stop the procedure. Reconcile local engine inventory and profile
+   backups with the operator before retrying. Never start a second copy.
+
+The CLI stages the two seeds in private files on tmpfs. It unlinks the
+host paths after Docker establishes the read-only file mounts. The running
+node and privileged host users can still access the mounted material.
+Forced interruption can leave private staging directories under
+`/dev/shm/creg-candidate-*`. Treat them as sensitive. Have the host
+operator secure them and reconcile running containers before recovery.
+Automatic restart is disabled. Rehearse with a disposable identity and
+isolated engine before using an operational signer.
+
+### Existing two-seed runtime procedure
+
 Use the `validator_pq_keytool` helper (source:
 `chain-registry/crates/cli/examples/validator_pq_keytool.rs`; build it from the
 matching R9.1 source or obtain it from the operator release bundle). It
@@ -103,16 +264,17 @@ validator_pq_keytool keygen \
   --ed-out ~/.creg/validator-ed25519.key \
   --pq-out ~/.creg/validator-mldsa44.key
 
-# Bind the ML-DSA-44 key to the Ed25519 identity under this chain ID.
-# Note the node_id printed by keygen and pass it here.
+# Agree on a unique node ID with the operators. Use it here and in CREG_NODE_ID.
 validator_pq_keytool bind \
-  --node-id r9-val-N \
+  --ed ~/.creg/validator-ed25519.key \
+  --pq ~/.creg/validator-mldsa44.key \
+  --node-id <agreed-node-id> \
   --chain-id creg-r9-testnet-2026-12-21
 ```
 
-The `bind` command must print `ok` and emit the `pq_binding_signature` that
-goes into the validator identity. Check that `--ed-out` and `--pq-out` come from
-the same `keygen` run; a mismatched pair fails node boot with
+The `bind` command must report `"binding_self_check": "ok"` and emit the
+`pq_binding_signature` that goes into the validator identity. Pass both seed
+files from the same `keygen` run; a pair that doesn't match the roster fails with
 `hybrid key mismatch` (or `validator_signing_key missing` if a file is absent).
 
 Then:
@@ -137,8 +299,9 @@ uses these variable names (never put secret values in git or image builds):
 
 ```dotenv
 CREG_TESTNET=true
-CREG_NODE_ROLE=validator                    # keep admission gated by the transition; operators may use candidate mode pre-activation
-CREG_ADMISSION_AUTO_ACTIVATE=true           # auto-activate only after a committed valid transition covers this identity
+CREG_NODE_ID=<same-agreed-node-id-used-in-bind>
+CREG_IS_VALIDATOR=false                     # start as a non-voting candidate
+CREG_ADMISSION_AUTO_ACTIVATE=true           # allow promotion only after certified membership covers this identity
 CREG_CHAIN_SPEC_URL=https://spec.testnet.cregnet.dev/r9/chain-spec.json
 CREG_DATA_DIR=/data
 CREG_LISTEN=127.0.0.1:8081                  # private only; do not expose 8081 publicly
@@ -177,6 +340,9 @@ for admission:
 - Check logs for a healthy peer mesh, hybrid signature verification, and no
   sandbox/scanner-degraded warnings. Public metrics docs are disabled in the
   fleet.
+- Search the startup log for `This candidate cannot vote until this is fixed`
+  and fix every line. Once admitted, a candidate that fails a check counts
+  toward the quorum but cannot vote.
 - Do not expose the candidate's RPC or gRPC endpoints to the internet.
 - Do not run the validator seed on any other host, even for testing. A second
   signer with the same key violates the operator safety rules.

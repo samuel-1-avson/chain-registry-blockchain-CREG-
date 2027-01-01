@@ -9,7 +9,7 @@ use common::{
     Block, BlockSignature, PreparedBlockHeader, PreparedCertificate, ReproposalProof,
     ViewChangeVote,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Default maximum time a round can stay in any single phase before it is
@@ -36,6 +36,14 @@ pub const MAX_TRACKED_ROUNDS: usize = 256;
 pub const MAX_VIEW_CHANGE_BUCKETS: usize = 256;
 pub const MAX_CERTIFIED_VIEWS: usize = 256;
 pub const MAX_EQUIVOCATED_VIEW_VOTERS: usize = 4_096;
+/// Votes kept per validator and phase for proposals this node has not seen.
+/// Only the next height is ever voted on, so a few are enough; the oldest
+/// gives way to the newest.
+pub const MAX_EARLY_VOTES_PER_VALIDATOR: usize = 8;
+/// The same votes over all validators, half of them for each phase. A larger
+/// validator set gets room for one vote per validator and phase instead
+/// (see [`PbftEngine::keep_early_vote`]).
+pub const MAX_EARLY_VOTES: usize = 1_024;
 
 const PBFT_SIGNATURE_DOMAIN: &str = "creg-pbft-v1";
 
@@ -448,20 +456,30 @@ impl PbftRound {
             self.quorum()
         );
 
-        if self.prepare_sigs.len() >= self.quorum() {
-            self.phase = PbftPhase::Commit;
-            self.phase_entered_at = Instant::now();
-            tracing::info!("[PBFT] PREPARE quorum reached — moving to COMMIT");
-            return Ok(true); // caller should now broadcast COMMIT
+        // On `true` the caller should now broadcast COMMIT.
+        Ok(self.enter_commit_on_quorum())
+    }
+
+    /// PREPARE → COMMIT once a quorum of PREPAREs is held.
+    fn enter_commit_on_quorum(&mut self) -> bool {
+        if self.phase != PbftPhase::Prepare || self.prepare_sigs.len() < self.quorum() {
+            return false;
         }
-        Ok(false)
+        self.phase = PbftPhase::Commit;
+        self.phase_entered_at = Instant::now();
+        tracing::info!("[PBFT] PREPARE quorum reached — moving to COMMIT");
+        true
     }
 
     // ── Phase 3: COMMIT ──────────────────────────────────────────────────────
     /// A validator sends its COMMIT signature. Once quorum is reached the
     /// block is finalised and can be written to the chain.
+    ///
+    /// A peer that saw the PREPARE quorum first sends its COMMIT while this
+    /// node still collects PREPAREs. Gossip delivers it once, so it is kept
+    /// and counts as soon as the round is prepared here.
     pub fn receive_commit(&mut self, validator_id: &str, sig: BlockSignature) -> Result<bool> {
-        if self.phase != PbftPhase::Commit {
+        if self.phase != PbftPhase::Prepare && self.phase != PbftPhase::Commit {
             bail!("Not in COMMIT phase");
         }
         self.verify_block_signature("commit", validator_id, &sig)?;
@@ -471,30 +489,21 @@ impl PbftRound {
             self.commit_sigs.len(),
             self.quorum()
         );
+        Ok(self.finalise_on_quorum())
+    }
 
-        if self.commit_sigs.len() >= self.quorum() {
-            let approvals = self.commit_sigs.len();
-
-            if approvals >= self.quorum() {
-                self.phase = PbftPhase::Finalised;
-                tracing::info!(
-                    "[PBFT] FINALISED block {} ({} approvals / {} commits)",
-                    &self.block.hash()[..12],
-                    approvals,
-                    self.commit_sigs.len()
-                );
-                return Ok(true);
-            } else {
-                self.phase = PbftPhase::Failed;
-                tracing::warn!(
-                    "[PBFT] FAILED — insufficient approvals ({}/{})",
-                    approvals,
-                    self.quorum()
-                );
-                return Ok(false);
-            }
+    /// COMMIT → FINALISED once a quorum of COMMITs is held.
+    fn finalise_on_quorum(&mut self) -> bool {
+        if self.phase != PbftPhase::Commit || self.commit_sigs.len() < self.quorum() {
+            return false;
         }
-        Ok(false)
+        self.phase = PbftPhase::Finalised;
+        tracing::info!(
+            "[PBFT] FINALISED block {} ({} commits)",
+            &self.block.hash()[..12],
+            self.commit_sigs.len()
+        );
+        true
     }
 
     /// Pipelined fast-path helper: If prepare quorum is met and the caller provides
@@ -569,6 +578,15 @@ impl PbftRound {
     }
 }
 
+/// A vote that arrived before the proposal it is for.
+struct EarlyVote {
+    block_hash: String,
+    /// [`PbftPhase::Prepare`] or [`PbftPhase::Commit`].
+    phase: PbftPhase,
+    signature: BlockSignature,
+    received_at: Instant,
+}
+
 /// Top-level engine managing multiple concurrent PBFT rounds (one per pending block).
 pub struct PbftEngine {
     rounds: HashMap<String, PbftRound>, // block_hash → round
@@ -579,6 +597,9 @@ pub struct PbftEngine {
     /// ADR-017 transition fences: height → the validator-set hash this
     /// validator approved for it (see [`PbftEngine::fence_transition`]).
     transition_fences: BTreeMap<u64, String>,
+    /// Votes for proposals not seen yet, oldest first
+    /// (see [`PbftEngine::keep_early_vote`]).
+    early_votes: VecDeque<EarlyVote>,
 }
 
 fn quorum_threshold(validator_count: usize, allow_small_cluster_quorum: bool) -> usize {
@@ -1071,6 +1092,7 @@ impl PbftEngine {
             equivocated_view_change_voters: HashSet::new(),
             certified_views: HashMap::new(),
             transition_fences: BTreeMap::new(),
+            early_votes: VecDeque::new(),
         }
     }
 
@@ -1125,6 +1147,26 @@ impl PbftEngine {
             );
         }
         None
+    }
+
+    /// Whether a quorum of PREPARE votes reached this validator for a block at
+    /// `height` on `prev_hash` that commits to a set other than
+    /// `validator_set_hash`. Such a block may be committed elsewhere.
+    pub fn has_prepared_outside_set(
+        &self,
+        height: u64,
+        prev_hash: &str,
+        validator_set_hash: &str,
+    ) -> bool {
+        self.rounds.values().any(|round| {
+            let header = &round.block.header;
+            header.height == height
+                && header.prev_hash == prev_hash
+                && !header
+                    .validator_set_hash
+                    .eq_ignore_ascii_case(validator_set_hash)
+                && round.prepare_sigs.len() >= round.quorum()
+        })
     }
 
     /// Fence `height` for `validator_set_hash` before this validator signs a
@@ -1259,12 +1301,176 @@ impl PbftEngine {
                 .unwrap_or(0);
             if proposal_view > current_view {
                 self.evict_view_change_state_if_needed();
-                self.certified_views.insert(context, proposal_certificate);
+                self.adopt_certified_view(context, proposal_certificate);
             }
         }
         self.evict_rounds_if_needed();
         self.rounds.insert(hash.clone(), round);
+        self.count_early_votes(&hash);
         Ok(hash)
+    }
+
+    /// Make `certificate`, a verified quorum certificate, the certified view
+    /// of its height, and end every round of an earlier view there.
+    fn adopt_certified_view(&mut self, context: (u64, String), certificate: Vec<ViewChangeVote>) {
+        let Some(view) = certificate.first().map(|vote| vote.new_view) else {
+            return;
+        };
+        for round in self.rounds.values_mut().filter(|round| {
+            round.block.header.height == context.0
+                && round.block.header.prev_hash == context.1
+                && round.view_number < view
+                && round.phase != PbftPhase::Finalised
+        }) {
+            round.phase = PbftPhase::Failed;
+        }
+        self.certified_views.insert(context, certificate);
+    }
+
+    /// Whether `certificate` proves that the fleet left the view of every
+    /// round still open at this height, so that a proposal for `view` may
+    /// replace them. The proposal itself is checked when its round starts,
+    /// including that it carries the highest prepared value.
+    pub fn certificate_ends_open_rounds(
+        &self,
+        header: &common::BlockHeader,
+        view: u32,
+        certificate: &[ViewChangeVote],
+        validator_set: &ValidatorSet,
+    ) -> bool {
+        let all_older = self
+            .rounds
+            .values()
+            .filter(|round| !round.is_terminal() && round.block.header.height == header.height)
+            .all(|round| {
+                round.block.header.prev_hash == header.prev_hash && round.view_number < view
+            });
+        if !all_older {
+            return false;
+        }
+        let mut certified = header.clone();
+        certified.view_number = view;
+        certified.view_change_certificate = certificate.to_vec();
+        verify_view_change_certificate(&certified, validator_set, self.config.rules()).is_ok()
+    }
+
+    /// Keep a vote for a proposal this node has not seen. Gossip delivers a
+    /// vote once and does not order it against the proposal, so a dropped
+    /// one would be lost. It is verified when the round opens.
+    ///
+    /// `validators` is the size of the validator set. Each phase has its own
+    /// budget of at least that many votes, so neither phase of a proposal can
+    /// push out the quorum of the other. A vote is dropped after the
+    /// stale-round time limit, so a replayed one does not stay. Anything but
+    /// a PREPARE or COMMIT is ignored.
+    ///
+    /// [`PbftEngine::prepare`] and [`PbftEngine::commit`] still refuse a vote
+    /// without a round: restart recovery depends on that.
+    pub fn keep_early_vote(
+        &mut self,
+        block_hash: &str,
+        phase: PbftPhase,
+        signature: BlockSignature,
+        validators: usize,
+    ) {
+        if !matches!(phase, PbftPhase::Prepare | PbftPhase::Commit) {
+            return;
+        }
+        self.expire_early_votes();
+        let same_voter = |held: &EarlyVote| {
+            held.phase == phase && held.signature.validator_id == signature.validator_id
+        };
+        self.early_votes
+            .retain(|held| !(same_voter(held) && held.block_hash == block_hash));
+        if self
+            .early_votes
+            .iter()
+            .filter(|held| same_voter(held))
+            .count()
+            >= MAX_EARLY_VOTES_PER_VALIDATOR
+        {
+            if let Some(oldest) = self.early_votes.iter().position(same_voter) {
+                self.early_votes.remove(oldest);
+            }
+        }
+        let same_phase = |held: &EarlyVote| held.phase == phase;
+        let budget = (MAX_EARLY_VOTES / 2).max(validators);
+        if self
+            .early_votes
+            .iter()
+            .filter(|held| same_phase(held))
+            .count()
+            >= budget
+        {
+            if let Some(oldest) = self.early_votes.iter().position(same_phase) {
+                self.early_votes.remove(oldest);
+            }
+        }
+        self.early_votes.push_back(EarlyVote {
+            block_hash: block_hash.to_owned(),
+            phase,
+            signature,
+            received_at: Instant::now(),
+        });
+    }
+
+    fn expire_early_votes(&mut self) {
+        let ttl = self.config.stale_round_ttl;
+        self.early_votes
+            .retain(|held| held.received_at.elapsed() <= ttl);
+    }
+
+    /// Number of votes held for proposals this node has not seen.
+    pub fn early_vote_count(&self) -> usize {
+        self.early_votes.len()
+    }
+
+    /// Verify and count the votes that arrived before the round of
+    /// `block_hash` opened. The round changes phase only with the next vote,
+    /// or through [`PbftEngine::settle`].
+    fn count_early_votes(&mut self, block_hash: &str) {
+        let (votes, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.early_votes)
+            .into_iter()
+            .partition(|held| held.block_hash == block_hash);
+        self.early_votes = rest;
+        for EarlyVote {
+            phase, signature, ..
+        } in votes
+        {
+            let voter = signature.validator_id.clone();
+            let conflict = match phase {
+                PbftPhase::Commit => self.committed_elsewhere(block_hash, &voter),
+                _ => self.prepared_elsewhere(block_hash, &voter),
+            };
+            let Some(round) = self.rounds.get_mut(block_hash) else {
+                return;
+            };
+            if conflict
+                || round
+                    .verify_block_signature(phase.as_str(), &voter, &signature)
+                    .is_err()
+            {
+                tracing::warn!(validator = %voter, phase = phase.as_str(),
+                    "[PBFT] dropped an early vote that is not valid for its proposal");
+                continue;
+            }
+            match phase {
+                PbftPhase::Commit => round.commit_sigs.insert(voter, signature),
+                _ => round.prepare_sigs.insert(voter, signature),
+            };
+        }
+    }
+
+    /// Move a round on with the votes it already holds: to COMMIT on a
+    /// PREPARE quorum and to finality on a COMMIT quorum. Needed by a node
+    /// that casts no vote of its own, because then no later vote may arrive
+    /// to do it. Returns `true` when this call finalised the block.
+    pub fn settle(&mut self, block_hash: &str) -> bool {
+        let Some(round) = self.rounds.get_mut(block_hash) else {
+            return false;
+        };
+        round.enter_commit_on_quorum();
+        round.finalise_on_quorum()
     }
 
     /// Authorize retransmission of the exact block that a prior view
@@ -1361,22 +1567,38 @@ impl PbftEngine {
             self.rounds.insert(hash.clone(), candidate);
         }
         self.evict_view_change_state_if_needed();
-        self.certified_views.insert(context, certificate);
+        self.adopt_certified_view(context, certificate);
+        self.count_early_votes(&hash);
         Ok(hash)
     }
 
+    /// Whether `vid` PREPARED another block in the view of this round.
+    fn prepared_elsewhere(&self, block_hash: &str, vid: &str) -> bool {
+        self.rounds.get(block_hash).is_some_and(|round| {
+            self.rounds.iter().any(|(other_hash, other)| {
+                other_hash != block_hash
+                    && other.block.header.height == round.block.header.height
+                    && other.block.header.prev_hash == round.block.header.prev_hash
+                    && other.view_number == round.view_number
+                    && other.prepare_sigs.contains_key(vid)
+            })
+        })
+    }
+
+    /// Whether `vid` COMMITTED another block at the height of this round.
+    fn committed_elsewhere(&self, block_hash: &str, vid: &str) -> bool {
+        self.rounds.get(block_hash).is_some_and(|round| {
+            self.rounds.iter().any(|(other_hash, other)| {
+                other_hash != block_hash
+                    && other.block.header.height == round.block.header.height
+                    && other.block.header.prev_hash == round.block.header.prev_hash
+                    && other.commit_sigs.contains_key(vid)
+            })
+        })
+    }
+
     pub fn prepare(&mut self, block_hash: &str, vid: &str, sig: BlockSignature) -> Result<bool> {
-        let round = self
-            .rounds
-            .get(block_hash)
-            .ok_or_else(|| anyhow::anyhow!("No active round for block {}", block_hash))?;
-        if self.rounds.iter().any(|(other_hash, other)| {
-            other_hash != block_hash
-                && other.block.header.height == round.block.header.height
-                && other.block.header.prev_hash == round.block.header.prev_hash
-                && other.view_number == round.view_number
-                && other.prepare_sigs.contains_key(vid)
-        }) {
+        if self.prepared_elsewhere(block_hash, vid) {
             bail!("validator already PREPARED another block in this PBFT view");
         }
         let round = self
@@ -1387,16 +1609,7 @@ impl PbftEngine {
     }
 
     pub fn commit(&mut self, block_hash: &str, vid: &str, sig: BlockSignature) -> Result<bool> {
-        let round = self
-            .rounds
-            .get(block_hash)
-            .ok_or_else(|| anyhow::anyhow!("No active round for block {}", block_hash))?;
-        if self.rounds.iter().any(|(other_hash, other)| {
-            other_hash != block_hash
-                && other.block.header.height == round.block.header.height
-                && other.block.header.prev_hash == round.block.header.prev_hash
-                && other.commit_sigs.contains_key(vid)
-        }) {
+        if self.committed_elsewhere(block_hash, vid) {
             bail!("validator already COMMITTED another block at this height");
         }
         let round = self
@@ -1472,6 +1685,16 @@ impl PbftEngine {
         tracing::info!(height = block.header.height, block_hash = %hash,
             "[PBFT] reconciled round with certified canonical finality");
         Ok(true)
+    }
+
+    /// The finalised block whose parent is `parent_hash`, if this node has one.
+    pub fn finalised_successor(&self, parent_hash: &str) -> Option<String> {
+        self.rounds
+            .iter()
+            .find(|(_, round)| {
+                round.phase == PbftPhase::Finalised && round.block.header.prev_hash == parent_hash
+            })
+            .map(|(hash, _)| hash.clone())
     }
 
     pub fn get_finalised_block(&self, block_hash: &str) -> Option<Block> {
@@ -1686,15 +1909,7 @@ impl PbftEngine {
             .map(|existing| existing.new_view < vote.new_view)
             .unwrap_or(true);
         if should_replace {
-            self.certified_views.insert(context, certificate.clone());
-            for round in self.rounds.values_mut().filter(|round| {
-                round.block.header.height == vote.height
-                    && round.block.header.prev_hash == vote.prev_hash
-                    && round.view_number < vote.new_view
-                    && !matches!(round.phase, PbftPhase::Finalised)
-            }) {
-                round.phase = PbftPhase::Failed;
-            }
+            self.adopt_certified_view(context, certificate.clone());
             tracing::warn!(
                 height = vote.height,
                 view = vote.new_view,
@@ -1736,6 +1951,7 @@ impl PbftEngine {
     /// for longer than the configured stale round TTL. Returns the number of
     /// rounds removed.
     pub fn cleanup_stale_rounds(&mut self) -> usize {
+        self.expire_early_votes();
         let ttl = self.config.stale_round_ttl;
         let finalised_contexts: HashSet<(u64, String)> = self
             .rounds
@@ -2646,6 +2862,288 @@ mod tests {
         let commit2 = signed_block_vote("node-2", &k1, "commit", &block_hash);
         assert!(engine.commit(&block_hash, "node-2", commit2).unwrap());
         assert!(engine.own_votes_for_rebroadcast("node-1").is_empty());
+    }
+
+    /// The four-validator set with its keys, and the proposal the selected
+    /// proposer makes for height 1 in `view`, certified when `view` > 0.
+    fn four_validator_proposal(view: u32) -> (ValidatorSet, Vec<SigningKey>, Block) {
+        let vs = four_validator_set();
+        let keys: Vec<_> = (1u8..=4)
+            .map(|seed| SigningKey::from_bytes(&[seed; 32]))
+            .collect();
+        let prev_hash = "11".repeat(32);
+        let mut block = test_block(&selected_proposer_for_view(&vs, &prev_hash, view).unwrap());
+        block.header.view_number = view;
+        if view > 0 {
+            block.header.view_change_certificate = keys
+                .iter()
+                .take(3)
+                .enumerate()
+                .map(|(index, key)| {
+                    signed_view_change_vote(
+                        common::ViewChangeVote {
+                            height: 1,
+                            prev_hash: prev_hash.clone(),
+                            new_view: view,
+                            validator_id: format!("v{index}"),
+                            prepared: None,
+                            signature: String::new(),
+                        },
+                        key,
+                    )
+                })
+                .collect();
+        }
+        (vs, keys, block)
+    }
+
+    /// A peer that saw the PREPARE quorum first sends its COMMIT while this
+    /// node is still collecting PREPAREs. Gossip delivers it once, so it must
+    /// be kept.
+    #[test]
+    fn a_commit_that_arrives_before_the_prepare_quorum_still_counts() {
+        let (vs, keys, block) = four_validator_proposal(0);
+        let mut engine = super::PbftEngine::new();
+        let hash = engine.start_round(block, vs).unwrap();
+        let vote = |index: usize, phase: &str| {
+            signed_block_vote(&format!("v{index}"), &keys[index], phase, &hash)
+        };
+
+        assert!(!engine.prepare(&hash, "v0", vote(0, "prepare")).unwrap());
+        assert!(!engine.commit(&hash, "v1", vote(1, "commit")).unwrap());
+        assert!(!engine.commit(&hash, "v2", vote(2, "commit")).unwrap());
+        assert!(
+            engine.commit(&hash, "v3", vote(3, "prepare")).is_err(),
+            "an early COMMIT is verified like any other"
+        );
+
+        assert!(!engine.prepare(&hash, "v1", vote(1, "prepare")).unwrap());
+        assert!(engine.prepare(&hash, "v2", vote(2, "prepare")).unwrap());
+        assert!(
+            engine.get_finalised_block(&hash).is_none(),
+            "two COMMITs are below the quorum of three"
+        );
+        assert!(
+            engine.commit(&hash, "v0", vote(0, "commit")).unwrap(),
+            "the third COMMIT finalises the block"
+        );
+        assert_eq!(engine.finalised_sigs(&hash).len(), 3);
+    }
+
+    /// Votes can overtake the proposal they are for.
+    #[test]
+    fn votes_that_arrive_before_the_proposal_still_count() {
+        let (vs, keys, block) = four_validator_proposal(0);
+        let mut engine = super::PbftEngine::new();
+        let hash = block.hash();
+        let vote = |index: usize, phase: &str| {
+            signed_block_vote(&format!("v{index}"), &keys[index], phase, &hash)
+        };
+
+        assert!(
+            engine.commit(&hash, "v1", vote(1, "commit")).is_err(),
+            "restart recovery must still be refused a COMMIT without its round"
+        );
+        for index in [1, 2] {
+            engine.keep_early_vote(&hash, PbftPhase::Prepare, vote(index, "prepare"), 4);
+            engine.keep_early_vote(&hash, PbftPhase::Commit, vote(index, "commit"), 4);
+        }
+        // Not a PREPARE signature, so it must not help to reach the quorum.
+        engine.keep_early_vote(&hash, PbftPhase::Prepare, vote(3, "commit"), 4);
+
+        engine.start_round(block, vs).unwrap();
+        assert!(!engine.settle(&hash), "two valid PREPAREs are no quorum");
+        assert_eq!(engine.observability_snapshot()[0].prepare_count, 2);
+        assert!(
+            engine.prepare(&hash, "v0", vote(0, "prepare")).unwrap(),
+            "the third PREPARE reaches the quorum"
+        );
+        assert!(
+            engine.commit(&hash, "v0", vote(0, "commit")).unwrap(),
+            "the third COMMIT finalises the block"
+        );
+    }
+
+    /// An observer casts no vote, so no later vote moves its round on.
+    #[test]
+    fn a_round_settles_once_with_the_votes_it_already_holds() {
+        let (vs, keys, block) = four_validator_proposal(0);
+        let mut engine = super::PbftEngine::new();
+        let hash = block.hash();
+        for (index, key) in keys.iter().enumerate().take(3) {
+            for phase in [PbftPhase::Commit, PbftPhase::Prepare] {
+                let vote = signed_block_vote(&format!("v{index}"), key, phase.as_str(), &hash);
+                engine.keep_early_vote(&hash, phase, vote, 4);
+            }
+        }
+        assert!(!engine.settle(&hash), "there is no round yet");
+
+        engine.start_round(block, vs).unwrap();
+        assert!(engine.settle(&hash));
+        assert!(engine.get_finalised_block(&hash).is_some());
+        assert!(!engine.settle(&hash), "a block is finalised only once");
+    }
+
+    #[test]
+    fn early_votes_are_bounded_and_keep_the_newest() {
+        use super::{PbftEngine, MAX_EARLY_VOTES, MAX_EARLY_VOTES_PER_VALIDATOR};
+
+        let key = SigningKey::from_bytes(&[1u8; 32]);
+        let mut engine = PbftEngine::new();
+        let keep = |engine: &mut PbftEngine, id: &str, height: usize| {
+            let hash = format!("{height:064x}");
+            let vote = signed_block_vote(id, &key, "prepare", &hash);
+            engine.keep_early_vote(&hash, PbftPhase::Prepare, vote, 4);
+        };
+
+        keep(&mut engine, "v1", 0);
+        for height in 0..MAX_EARLY_VOTES_PER_VALIDATOR + 3 {
+            keep(&mut engine, "v0", height);
+            keep(&mut engine, "v0", height);
+        }
+        let held = |engine: &PbftEngine, id: &str| -> Vec<String> {
+            engine
+                .early_votes
+                .iter()
+                .filter(|held| held.signature.validator_id == id)
+                .map(|held| held.block_hash.clone())
+                .collect()
+        };
+        let newest: Vec<_> = (3..MAX_EARLY_VOTES_PER_VALIDATOR + 3)
+            .map(|height| format!("{height:064x}"))
+            .collect();
+        assert_eq!(held(&engine, "v0"), newest);
+        assert_eq!(
+            held(&engine, "v1").len(),
+            1,
+            "one validator cannot push out the votes of another"
+        );
+
+        for voter in 0..MAX_EARLY_VOTES + 10 {
+            keep(&mut engine, &format!("many-{voter}"), 1);
+        }
+        assert_eq!(engine.early_vote_count(), MAX_EARLY_VOTES / 2);
+        for voter in 0..MAX_EARLY_VOTES + 10 {
+            let hash = "11".repeat(32);
+            let vote = signed_block_vote(&format!("many-{voter}"), &key, "commit", &hash);
+            engine.keep_early_vote(&hash, PbftPhase::Commit, vote, 4);
+        }
+        assert_eq!(engine.early_vote_count(), MAX_EARLY_VOTES);
+    }
+
+    /// The quorum of 615 validators is 411. With one budget for both phases,
+    /// the PREPAREs would push out the COMMITs that arrived first.
+    #[test]
+    fn a_large_fleet_keeps_every_early_vote_of_both_phases() {
+        const VALIDATORS: usize = 615;
+        let key = SigningKey::from_bytes(&[1u8; 32]);
+        let hash = "11".repeat(32);
+        let mut engine = super::PbftEngine::new();
+        for phase in [PbftPhase::Commit, PbftPhase::Prepare] {
+            let vote = signed_block_vote("v", &key, phase.as_str(), &hash);
+            for index in 0..VALIDATORS {
+                let vote = BlockSignature {
+                    validator_id: format!("v{index}"),
+                    ..vote.clone()
+                };
+                engine.keep_early_vote(&hash, phase.clone(), vote, VALIDATORS);
+            }
+        }
+        for phase in [PbftPhase::Commit, PbftPhase::Prepare] {
+            let held = engine.early_votes.iter().filter(|held| held.phase == phase);
+            assert_eq!(held.count(), VALIDATORS, "{}", phase.as_str());
+        }
+    }
+
+    #[test]
+    fn only_prepares_and_commits_are_kept_early() {
+        let (vs, keys, block) = four_validator_proposal(0);
+        let hash = block.hash();
+        let mut engine = super::PbftEngine::new();
+        for (index, phase) in [
+            PbftPhase::PrePrepare,
+            PbftPhase::Finalised,
+            PbftPhase::Failed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("v{index}");
+            let vote = signed_block_vote(&id, &keys[index], phase.as_str(), &hash);
+            engine.keep_early_vote(&hash, phase, vote, 4);
+        }
+        engine.start_round(block, vs).unwrap();
+        assert_eq!(engine.observability_snapshot()[0].prepare_count, 0);
+        assert!(!engine.settle(&hash));
+    }
+
+    #[test]
+    fn early_votes_expire() {
+        let key = SigningKey::from_bytes(&[1u8; 32]);
+        let mut engine = super::PbftEngine::with_config(super::PbftConfig {
+            stale_round_ttl: std::time::Duration::from_millis(20),
+            ..super::PbftConfig::default()
+        });
+        let keep = |engine: &mut super::PbftEngine, height: u64| {
+            let hash = format!("{height:064x}");
+            let vote = signed_block_vote("v0", &key, "prepare", &hash);
+            engine.keep_early_vote(&hash, PbftPhase::Prepare, vote, 4);
+        };
+        keep(&mut engine, 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        keep(&mut engine, 2);
+        assert_eq!(engine.early_vote_count(), 1, "the old vote is gone");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        engine.cleanup_stale_rounds();
+        assert_eq!(engine.early_vote_count(), 0);
+    }
+
+    /// Only a quorum certificate for a later view may end an open round.
+    #[test]
+    fn only_a_quorum_certificate_ends_an_open_round() {
+        let (vs, _, old) = four_validator_proposal(0);
+        let (_, _, next) = four_validator_proposal(1);
+        let mut engine = super::PbftEngine::new();
+        engine.start_round(old.clone(), vs.clone()).unwrap();
+        let certificate = &next.header.view_change_certificate;
+
+        assert!(engine.certificate_ends_open_rounds(&next.header, 1, certificate, &vs));
+        assert!(
+            !engine.certificate_ends_open_rounds(&next.header, 1, &certificate[..2], &vs),
+            "two of four votes are no quorum"
+        );
+        assert!(
+            !engine.certificate_ends_open_rounds(&next.header, 2, certificate, &vs),
+            "the votes are for view 1"
+        );
+        assert!(
+            !engine.certificate_ends_open_rounds(&old.header, 0, &[], &vs),
+            "a second proposal in the same view never replaces the first"
+        );
+        let mut forged = certificate.clone();
+        forged[0].signature = forged[1].signature.clone();
+        assert!(!engine.certificate_ends_open_rounds(&next.header, 1, &forged, &vs));
+    }
+
+    /// A view-1 proposal carries the quorum certificate that ends view 0, so
+    /// it must end the view-0 round even when the single view-change votes
+    /// have not arrived yet.
+    #[test]
+    fn a_certified_proposal_ends_the_round_of_the_view_it_leaves() {
+        let (vs, _, old) = four_validator_proposal(0);
+        let (_, _, next) = four_validator_proposal(1);
+        let mut engine = super::PbftEngine::new();
+        engine.start_round(old, vs.clone()).unwrap();
+
+        let next_hash = engine.start_round(next, vs).unwrap();
+
+        let live: Vec<_> = engine
+            .observability_snapshot()
+            .into_iter()
+            .filter(|round| round.phase != "failed")
+            .map(|round| round.block_hash)
+            .collect();
+        assert_eq!(live, vec![next_hash], "only the certified round stays open");
     }
 
     #[test]

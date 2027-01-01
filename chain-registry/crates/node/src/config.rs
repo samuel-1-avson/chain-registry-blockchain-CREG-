@@ -836,6 +836,12 @@ impl NodeConfig {
     /// Validate the configuration and return a list of human-readable errors.
     /// Call this at startup before opening any resources.
     pub fn validate(&self) -> Vec<String> {
+        self.validate_with(&PolicyEnv::from_env())
+    }
+
+    /// Policy form of [`Self::validate`] with explicit environment switches,
+    /// shared with the fail-closed pre-vote gate.
+    pub(crate) fn validate_with(&self, env: &PolicyEnv) -> Vec<String> {
         let mut errors = self.namespace_authority_config_errors.clone();
         errors.extend(self.secrets_config_errors.iter().cloned());
         errors.extend(self.publisher_allowlist_config_errors.iter().cloned());
@@ -1006,7 +1012,7 @@ impl NodeConfig {
             Ok(Some(_)) => {}
         }
 
-        if let Some(error) = self.validator_missing_p2p_seeds_error() {
+        if let Some(error) = self.validator_missing_p2p_seeds_error(env) {
             errors.push(error);
         }
 
@@ -1048,10 +1054,7 @@ impl NodeConfig {
         if self.grpc_enabled {
             match self.grpc_listen_addr.parse::<std::net::SocketAddr>() {
                 Ok(addr) => {
-                    if creg_public_validator()
-                        && !addr.ip().is_loopback()
-                        && !common::parse_env_bool("CREG_GRPC_ALLOW_PUBLIC")
-                    {
+                    if env.public_validator && !addr.ip().is_loopback() && !env.allow_public_grpc {
                         errors.push(format!(
                             "CREG_GRPC_LISTEN={} exposes plaintext gRPC on a public validator; bind to 127.0.0.1 or set CREG_GRPC_ALLOW_PUBLIC=true behind mTLS",
                             self.grpc_listen_addr
@@ -1111,11 +1114,11 @@ impl NodeConfig {
         errors
     }
 
-    fn validator_missing_p2p_seeds_error(&self) -> Option<String> {
+    fn validator_missing_p2p_seeds_error(&self, env: &PolicyEnv) -> Option<String> {
         if !self.is_validator || !self.p2p_seeds.is_empty() {
             return None;
         }
-        if allow_isolated_empty_p2p_seeds(self.is_testnet) {
+        if env.allows_isolated_validator(self.is_testnet) {
             return None;
         }
         Some(
@@ -1198,16 +1201,18 @@ impl NodeConfig {
     /// validators on any network; the remaining checks apply when
     /// `CREG_TESTNET` is not true.
     pub fn validate_production_security(&self) -> Vec<String> {
+        self.validate_production_security_with(&PolicyEnv::from_env())
+    }
+
+    /// Policy form of [`Self::validate_production_security`] with explicit
+    /// environment switches, shared with the fail-closed pre-vote gate.
+    pub(crate) fn validate_production_security_with(&self, env: &PolicyEnv) -> Vec<String> {
         let mut errors = Vec::new();
 
         // A validator that answers any browser origin is reachable by any page
         // the operator's browser loads. This applies on testnet too: the
         // validator key is live there as well. Observers are unaffected.
-        let wildcard_cors = std::env::var("CREG_CORS_ALLOWED_ORIGINS")
-            .map(|raw| raw.split(',').any(|origin| origin.trim() == "*"))
-            .unwrap_or(false);
-        if self.is_validator && wildcard_cors && !common::parse_env_bool("CREG_ALLOW_WILDCARD_CORS")
-        {
+        if self.is_validator && env.wildcard_cors && !env.allow_wildcard_cors {
             errors.push(
                 "CREG_CORS_ALLOWED_ORIGINS=* on a validator is not allowed - any web page can call \
                  the validator API. List explicit origins or set CREG_ALLOW_WILDCARD_CORS=true to accept it."
@@ -1219,7 +1224,7 @@ impl NodeConfig {
             return errors;
         }
 
-        if common::parse_env_bool("CREG_DEV_SANDBOX") {
+        if env.dev_sandbox {
             errors.push(
                 "CREG_DEV_SANDBOX=true is not allowed when CREG_TESTNET=false — \
                  behavioural sandbox bypass must not run on production networks."
@@ -1227,7 +1232,7 @@ impl NodeConfig {
             );
         }
 
-        if common::parse_env_bool("CREG_PBFT_ALLOW_SMALL_CLUSTER_QUORUM") {
+        if env.small_cluster_quorum {
             errors.push(
                 "CREG_PBFT_ALLOW_SMALL_CLUSTER_QUORUM=true is not allowed when CREG_TESTNET=false — \
                  relaxed PBFT quorum weakens BFT guarantees. Use a full validator set or enable testnet mode."
@@ -1235,9 +1240,7 @@ impl NodeConfig {
             );
         }
 
-        errors.extend(chain_registry_secrets::validate_production_secrets_policy(
-            self.is_testnet,
-        ));
+        errors.extend(env.production_secrets_errors.iter().cloned());
 
         errors
     }
@@ -1471,8 +1474,64 @@ pub(crate) fn mountinfo_has_docker_socket(mountinfo: &str) -> bool {
     mountinfo.lines().any(|line| line.contains("docker.sock"))
 }
 
-pub(crate) fn allow_isolated_empty_p2p_seeds(is_testnet: bool) -> bool {
-    is_testnet && env_flag_true("CREG_ALLOW_EMPTY_P2P_SEEDS") && !creg_public_validator()
+/// Environment switches that the validator policy checks read. Plain data, so
+/// the pre-vote gate can be tested without changing the process environment.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PolicyEnv {
+    pub public_validator: bool,
+    pub dev_sandbox: bool,
+    pub small_cluster_quorum: bool,
+    pub wildcard_cors: bool,
+    pub allow_wildcard_cors: bool,
+    pub allow_empty_p2p_seeds: bool,
+    pub allow_public_grpc: bool,
+    /// What the secrets policy for `CREG_TESTNET=false` finds wrong.
+    pub production_secrets_errors: Vec<String>,
+}
+
+impl PolicyEnv {
+    pub(crate) fn from_env() -> Self {
+        Self {
+            public_validator: creg_public_validator(),
+            dev_sandbox: common::parse_env_bool("CREG_DEV_SANDBOX"),
+            small_cluster_quorum: common::parse_env_bool("CREG_PBFT_ALLOW_SMALL_CLUSTER_QUORUM"),
+            wildcard_cors: std::env::var("CREG_CORS_ALLOWED_ORIGINS")
+                .is_ok_and(|raw| raw.split(',').any(|origin| origin.trim() == "*")),
+            allow_wildcard_cors: common::parse_env_bool("CREG_ALLOW_WILDCARD_CORS"),
+            allow_empty_p2p_seeds: env_flag_true("CREG_ALLOW_EMPTY_P2P_SEEDS"),
+            allow_public_grpc: common::parse_env_bool("CREG_GRPC_ALLOW_PUBLIC"),
+            production_secrets_errors: chain_registry_secrets::validate_production_secrets_policy(
+                false,
+            ),
+        }
+    }
+
+    /// An isolated lab validator may run without P2P seeds and sync peers.
+    pub(crate) fn allows_isolated_validator(&self, is_testnet: bool) -> bool {
+        is_testnet && self.allow_empty_p2p_seeds && !self.public_validator
+    }
+}
+
+/// Split [`NodeConfig::validate`] errors into notices about optional L1
+/// integrations and errors that must stop the node.
+pub(crate) fn partition_config_errors(
+    errors: &[String],
+    is_validator: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut hard_errors = Vec::new();
+    for err in errors {
+        let is_optional_l1_notice = err.starts_with("CREG_REGISTRY_ADDR is the zero address")
+            || err.starts_with("CREG_GOVERNANCE_ADDR is the zero address")
+            || err.starts_with("CREG_TOKEN_ADDR is not set")
+            || (!is_validator && err.starts_with("CREG_STAKING_ADDR is not set"));
+        if is_optional_l1_notice {
+            warnings.push(err.clone());
+        } else {
+            hard_errors.push(err.clone());
+        }
+    }
+    (warnings, hard_errors)
 }
 
 /// Gossip delivers votes; it cannot rebuild a block we never received.
@@ -1487,17 +1546,27 @@ pub(crate) fn allow_isolated_empty_p2p_seeds(is_testnet: bool) -> bool {
 // library copy of this function has no caller.
 #[allow(dead_code)]
 pub(crate) fn validate_sync_peers_for_validator(config: &NodeConfig) -> anyhow::Result<()> {
-    if config.is_validator
-        && config.peers.is_empty()
-        && !allow_isolated_empty_p2p_seeds(config.is_testnet)
-    {
-        anyhow::bail!(
-            "CREG_IS_VALIDATOR=true requires at least one HTTP sync peer (CREG_PEERS), \
-             or the node cannot backfill blocks it missed. Isolated lab nodes may set \
-             CREG_TESTNET=true and CREG_ALLOW_EMPTY_P2P_SEEDS=true."
-        );
+    match missing_sync_peers_error(config, &PolicyEnv::from_env()) {
+        Some(error) => Err(anyhow::anyhow!(error)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Policy form of [`validate_sync_peers_for_validator`] with explicit
+/// environment switches, shared with the fail-closed pre-vote gate.
+pub(crate) fn missing_sync_peers_error(config: &NodeConfig, env: &PolicyEnv) -> Option<String> {
+    if !config.is_validator
+        || !config.peers.is_empty()
+        || env.allows_isolated_validator(config.is_testnet)
+    {
+        return None;
+    }
+    Some(
+        "CREG_IS_VALIDATOR=true requires at least one HTTP sync peer (CREG_PEERS), \
+         or the node cannot backfill blocks it missed. Isolated lab nodes may set \
+         CREG_TESTNET=true and CREG_ALLOW_EMPTY_P2P_SEEDS=true."
+            .into(),
+    )
 }
 
 fn nonempty_env(name: &str) -> Option<String> {
@@ -1772,6 +1841,20 @@ mod tests {
 
         std::env::remove_var("CREG_PUBLIC_VALIDATOR");
         std::env::remove_var("CREG_DEV_SANDBOX");
+    }
+
+    #[test]
+    fn cors_interval_ipfs_and_secrets_errors_are_always_fatal() {
+        let sample = vec![
+            "CREG_TOKEN_ADDR is not set. Wallet balances...".to_string(),
+            "CREG_CORS_ALLOW_CREDENTIALS=true cannot be used with wildcard".to_string(),
+            "CREG_BLOCK_INTERVAL must be > 0 seconds".to_string(),
+            "CREG_IPFS_URL is empty.".to_string(),
+            "CREG_VALIDATOR_KEY must not be set when CREG_SECRETS_BACKEND=vault".to_string(),
+        ];
+        let (warnings, hard) = partition_config_errors(&sample, false);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(hard.len(), 4);
     }
 
     #[test]

@@ -5,16 +5,35 @@
 # on-chain admission through the validator onboarding checklist.
 # ==============================================================================
 
+[CmdletBinding()]
 param(
     [string]$NodeId = "",
     [string]$EthRpc = "",
     [int]$HttpPort = 8080,
     [int]$P2pPort = 9000,
     [string]$CustomKey = "",
-    [string]$DockerNetwork = $env:CREG_R7_DOCKER_NETWORK
+    [string]$DockerNetwork = $env:CREG_R7_DOCKER_NETWORK,
+    [Alias("Profile")][ValidateNotNullOrEmpty()][string]$CandidateProfile,
+    [ValidateSet("start","inspect","stop")][string]$Action = "start",
+    [ValidateNotNullOrEmpty()][string]$PassphraseFile,
+    [ValidateNotNullOrEmpty()][string]$ProfilesDir
 )
 
 $ErrorActionPreference = "Stop"
+# Dispatch before any R7 defaults, Docker inspection or file writes.
+if ($CandidateProfile) {
+    foreach ($legacy in "NodeId","EthRpc","HttpPort","P2pPort","CustomKey","DockerNetwork") {
+        if ($PSBoundParameters.ContainsKey($legacy)) { throw "Profile mode rejects legacy options." }
+    }
+    $cliArgs = @("validator", "candidate", $Action.ToLowerInvariant(), "--profile", $CandidateProfile)
+    if ($PassphraseFile) { $cliArgs += @("--passphrase-file", $PassphraseFile) }
+    if ($ProfilesDir) { $cliArgs += @("--profiles-dir", $ProfilesDir) }
+    & creg @cliArgs
+    exit $LASTEXITCODE
+}
+if ($PassphraseFile -or $ProfilesDir -or $PSBoundParameters.ContainsKey("Action")) {
+    throw "Candidate options require -Profile."
+}
 $chainId = "creg-phase-c-testnet-2026-09-26-r7"
 $specUrl = "https://spec.testnet.cregnet.dev/phase-c/r7/chain-spec.json"
 if (-not $EthRpc) {

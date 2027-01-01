@@ -501,7 +501,13 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export type CandidateAction = "inspect" | "export" | "start" | "stop";
+
 export const desktopApi = {
+  candidateProfile: (action: CandidateAction, profile: string, passphraseFile: string, expectedContainer?: string) =>
+    invoke<import("../model/candidate").Candidate>("candidate_profile", {
+      action, profile, passphraseFile, expectedContainer: expectedContainer ?? null,
+    }),
   detectEnvironment: () => invoke<EnvironmentInfo>("detect_environment"),
   getBuildInfo: () => invoke<BuildInfo>("get_build_info"),
   getDiagnostics: () => invoke<unknown>("get_diagnostics"),
@@ -509,7 +515,7 @@ export const desktopApi = {
     invoke<ExportResult>("export_logs", { kind, id, tail }),
   createSupportBundle: () => invoke<ExportResult>("create_support_bundle"),
   openValidatorOnboarding: (containerName?: string) =>
-    invoke<void>("open_validator_onboarding", { containerName }),
+    invoke<string | null>("open_validator_onboarding", { containerName }),
   getR7RuntimeStatus: () => invoke<R7RuntimeStatus[]>("get_r7_runtime_status"),
   getR7Admission: () => invoke<R7AdmissionRow[]>("get_r7_admission"),
   resolveRuntimeTarget: (args: {

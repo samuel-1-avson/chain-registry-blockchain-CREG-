@@ -9,6 +9,7 @@
 // same change.
 
 pub const COMMANDS: &[&str] = &[
+    "candidate_profile",
     "detect_environment",
     "open_validator_onboarding",
     "get_r7_runtime_status",

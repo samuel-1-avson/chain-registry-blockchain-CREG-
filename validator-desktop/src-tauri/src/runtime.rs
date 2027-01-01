@@ -451,13 +451,13 @@ pub fn creg_cli_on_disk() -> Option<PathBuf> {
     find_binary_on_disk(find_repo_root().as_deref(), &["creg"]).map(PathBuf::from)
 }
 
-pub async fn open_validator_onboarding(container_name: Option<&str>) -> Result<()> {
+pub async fn open_validator_onboarding(container_name: Option<&str>) -> Result<Option<String>> {
     let repo_root = find_repo_root();
     let bundled_cli = crate::buildinfo::bundled_cli_path();
     let is_bundled = bundled_cli.is_some();
     let cli = bundled_cli
         .or_else(|| find_binary_on_disk(repo_root.as_deref(), &["creg"]).map(PathBuf::from))
-        .context("Install a CREG CLI build that includes 'creg validator onboard'")?;
+        .context("Install a CREG CLI build that includes 'creg validator preflight'")?;
     // A release console only drives the CLI from the same release (audit finding 8).
     if let Some(release) = crate::buildinfo::static_info().release_version {
         let probe = crate::buildinfo::probe_cli(&cli, is_bundled, Some(&release)).await;
@@ -473,12 +473,32 @@ pub async fn open_validator_onboarding(container_name: Option<&str>) -> Result<(
     }
     let mut command = background_command(cli);
     command
-        .args(["validator", "onboard"])
         .env_remove("CREG_NODE_URL")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(container_name) = container_name {
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let Some(container_name) = container_name else {
+        // A distinct verb is essential: an older PATH binary would interpret
+        // `onboard` as R7 wallet enrollment, not the read-only R9.1 check.
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            command.args(["validator", "preflight"]).output(),
+        )
+        .await
+        .context("R9.1 validator preflight timed out")?
+        .context("Could not run R9.1 validator preflight")?;
+        if !output.status.success() {
+            let reason: String = String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(400)
+                .collect();
+            anyhow::bail!("R9.1 preflight failed. {reason}");
+        }
+        return Ok(Some(String::from_utf8(output.stdout)?.trim().to_owned()));
+    };
+    {
         let inventory = r7_container_inventory().await?;
         let R7Container { name, node_id, .. } = inventory
             .lines()
@@ -491,12 +511,18 @@ pub async fn open_validator_onboarding(container_name: Option<&str>) -> Result<(
         fetch_r7_health(port, &node_id, R7_CHAIN_ID)
             .await
             .context("Could not verify the selected validator and signed R7 network")?;
+        let local = format!("http://127.0.0.1:{port}");
         command.args([
+            "validator",
+            "onboard",
+            "--legacy-r7",
+            "--node-url",
+            &local,
             "--manage-existing",
             "--node-id",
             &node_id,
             "--local-node-url",
-            &format!("http://127.0.0.1:{port}"),
+            &local,
         ]);
     }
     if let Some(root) = &repo_root {
@@ -526,7 +552,7 @@ pub async fn open_validator_onboarding(container_name: Option<&str>) -> Result<(
         while let Ok(Some(_)) = lines.next_line().await {}
         let _ = child.wait().await;
     });
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

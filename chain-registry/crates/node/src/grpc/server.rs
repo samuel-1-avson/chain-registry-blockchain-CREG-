@@ -64,7 +64,8 @@ fn admission_status(error: crate::package_admission::AdmissionError) -> Status {
         }) => Status::unavailable(message),
         AdmissionError::Scanner(crate::admission_scan::AdmissionScanError::PayloadTooLarge {
             ..
-        }) => Status::resource_exhausted(message),
+        })
+        | AdmissionError::RequestTooLarge(_) => Status::resource_exhausted(message),
         AdmissionError::Scanner(
             crate::admission_scan::AdmissionScanError::RulesUnavailable
             | crate::admission_scan::AdmissionScanError::ExtractionFailed { .. },

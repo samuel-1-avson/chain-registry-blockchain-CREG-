@@ -218,6 +218,10 @@ struct WireNetwork {
     tip_height: Option<u64>,
     #[serde(default)]
     finalized_height: Option<u64>,
+    /// Set when the node could not read its certified validator set. The
+    /// applicant rows then say nothing about membership.
+    #[serde(default)]
+    authority_error: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -355,7 +359,9 @@ pub fn observe(
             return (observation, None);
         }
     };
+    let mut authority_error = None;
     if let Some(network) = report.network {
+        authority_error = network.authority_error;
         observation.chain_id = network.chain_id.filter(|id| !id.is_empty());
         observation.tip_height = network.tip_height;
         observation.finalized_height = network.finalized_height;
@@ -367,6 +373,12 @@ pub fn observe(
             };
             return (observation, None);
         }
+    }
+    if let Some(error) = authority_error {
+        observation.outcome = ObservationOutcome::Unavailable {
+            reason: format!("it cannot read its certified validator set ({error})"),
+        };
+        return (observation, None);
     }
 
     let chain_id = observation.chain_id.clone();
@@ -866,6 +878,42 @@ mod tests {
         );
         let view = reconcile(target(), local, public, None, Vec::new());
         assert_eq!(view.state, AdmissionState::NoApplication);
+        assert!(view.selected.is_none());
+    }
+
+    #[test]
+    fn unreadable_certified_set_is_unavailable_not_a_missing_membership() {
+        // The node answers 200, but it could not load its certified set, so its
+        // "not a member" rows only mean that membership is unknown.
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&report(23, vec![applicant("awaiting_l1", KEY, WALLET)]))
+                .unwrap();
+        body["network"]["authority_error"] = "cannot parse validator-set-history.json".into();
+        let body = serde_json::to_vec(&body).unwrap();
+
+        let local = obs(AdmissionSource::LocalNode, 1, Ok((200, body.clone())));
+        let ObservationOutcome::Unavailable { reason } = &local.outcome else {
+            panic!("expected an unavailable source, got {:?}", local.outcome);
+        };
+        assert!(reason.contains("validator-set-history.json"), "{reason}");
+
+        // A healthy source is still used, even when it is at a lower height.
+        let public = obs(
+            AdmissionSource::PublicObserver,
+            2,
+            Ok((
+                200,
+                report(22, vec![applicant("active_voting", KEY, WALLET)]),
+            )),
+        );
+        let view = reconcile(target(), local.clone(), public, None, Vec::new());
+        assert_eq!(view.selected_source, Some(AdmissionSource::PublicObserver));
+        assert!(view.selected.unwrap().certified_member);
+
+        // With no healthy source the state is unknown, not "no application".
+        let public = obs(AdmissionSource::PublicObserver, 2, Ok((200, body)));
+        let view = reconcile(target(), local, public, None, Vec::new());
+        assert_eq!(view.state, AdmissionState::Unavailable);
         assert!(view.selected.is_none());
     }
 

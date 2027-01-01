@@ -40,9 +40,11 @@ mod stake;
 mod supply_chain;
 mod testnet;
 mod update;
+mod validator_candidate;
 mod validator_concentration;
 mod validator_onboarding;
 mod validator_ops;
+mod validator_preflight;
 mod validator_transition;
 mod verify;
 mod watch;
@@ -204,6 +206,11 @@ enum Commands {
         /// IPFS API URL for upload/pin. Overrides `CREG_IPFS_URL` and config file.
         #[arg(long, env = "CREG_IPFS_URL")]
         ipfs_url: Option<String>,
+        /// Ethereum RPC URL for the early on-chain publisher stake preflight
+        /// (runs before any IPFS upload; when omitted, SEPOLIA_RPC_URL or
+        /// CREG_ETH_RPC is used if set, otherwise the check is skipped with a warning).
+        #[arg(long)]
+        rpc_url: Option<String>,
         /// Offline signing: produce a signed JSON file instead of
         /// submitting to the node.  Use `creg submit-signed <file>` later.
         #[arg(long)]
@@ -356,10 +363,10 @@ enum Commands {
         /// Role to stake as.
         #[arg(short, long, value_enum, default_value_t = stake::StakeRole::Publisher)]
         role: stake::StakeRole,
-        /// Staking contract address (0x…). Defaults to the R7 testnet contract.
+        /// Staking contract address (0x…). Required via this flag or CREG_STAKING_ADDR; use contracts.staking from the signed chain spec (no built-in default).
         #[arg(long, env = "CREG_STAKING_ADDR")]
         staking_addr: Option<String>,
-        /// CREG token (ERC-20) address for the approve step (0x…).
+        /// tCREG (ERC-20) address for the approve step (0x…). Required via this flag or CREG_TOKEN_ADDR; must match the staking contract's cregToken().
         #[arg(long, env = "CREG_TOKEN_ADDR")]
         token_addr: Option<String>,
         /// EVM RPC URL.
@@ -650,18 +657,26 @@ enum AiCommands {
 
 #[derive(Subcommand, Debug, Clone)]
 enum ValidatorCommands {
-    /// Open guided R7 wallet staking and dual-signed validator registration.
+    /// Manage an R9.1 applicant identity and its local Linux runtime.
+    Candidate {
+        #[command(subcommand)]
+        command: validator_candidate::Command,
+    },
+    /// Run the read-only R9.1 candidate preflight; legacy R7 is opt-in.
     Onboard {
-        /// Existing operator node ID. Omit to derive an ID from the local validator key.
+        /// Open the legacy wallet flow for an explicitly selected R7 endpoint only.
         #[arg(long)]
+        legacy_r7: bool,
+        /// Existing operator node ID. Omit to derive an ID from the local validator key.
+        #[arg(long, requires = "legacy_r7")]
         node_id: Option<String>,
 
         /// Existing runtime Ed25519 key file. The default is managed in your home directory.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", requires = "legacy_r7")]
         key_file: Option<std::path::PathBuf>,
 
         /// Override the automatically detected local validator HTTP origin.
-        #[arg(long, value_name = "URL")]
+        #[arg(long, value_name = "URL", requires = "legacy_r7")]
         local_node_url: Option<String>,
 
         /// Manage the selected identity using its existing key and local node.
@@ -675,10 +690,12 @@ enum ValidatorCommands {
         #[arg(long, requires = "manage_existing")]
         rotate_pq_key: bool,
 
-        /// Print the local session link without opening it.
-        #[arg(long)]
+        /// Print the legacy session link without opening it.
+        #[arg(long, requires = "legacy_r7")]
         no_browser: bool,
     },
+    /// Check the pinned R9.1 public network and workstation without opening a wallet.
+    Preflight,
     /// Show live validator admission progress, approvals, Sepolia tx, activation height, and first vote.
     Status {
         /// Public or validator node HTTP URL (defaults to https://explorer.testnet.cregnet.dev or --node-url).
@@ -1159,7 +1176,7 @@ async fn async_main() -> Result<()> {
     let cli = Cli::parse();
 
     if let Err(e) = Box::pin(run(cli)).await {
-        error_help::print_error_with_help(&e.to_string());
+        error_help::print_error_with_help(&format!("{e:#}"));
         std::process::exit(1);
     }
     Ok(())
@@ -1379,6 +1396,7 @@ async fn run(cli: Cli) -> Result<()> {
             shield,
             publisher_address,
             ipfs_url,
+            rpc_url,
             offline,
         } => {
             let (key_str, resolved_publisher_address) = profile::resolve_publisher_credentials(
@@ -1403,6 +1421,7 @@ async fn run(cli: Cli) -> Result<()> {
                     shield,
                     ipfs_url.as_deref(),
                     &output_path,
+                    rpc_url.as_deref(),
                 )
                 .await?;
             } else {
@@ -1416,6 +1435,7 @@ async fn run(cli: Cli) -> Result<()> {
                     cli.grpc_url.as_deref(),
                     ipfs_url.as_deref(),
                     shield,
+                    rpc_url.as_deref(),
                 )
                 .await?;
             }
@@ -1542,7 +1562,11 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Validator { command } => {
             let global_json = matches!(cli.output, OutputFormat::Json);
             match command {
+                ValidatorCommands::Candidate { command } => {
+                    validator_candidate::run(command, global_json).await?;
+                }
                 ValidatorCommands::Onboard {
+                    legacy_r7,
                     node_id,
                     key_file,
                     local_node_url,
@@ -1550,16 +1574,23 @@ async fn run(cli: Cli) -> Result<()> {
                     rotate_pq_key,
                     no_browser,
                 } => {
-                    validator_onboarding::run(
-                        node_id,
-                        key_file,
-                        cli.node_url,
-                        local_node_url,
-                        manage_existing,
-                        rotate_pq_key,
-                        no_browser,
-                    )
-                    .await?;
+                    if legacy_r7 {
+                        validator_onboarding::run(
+                            node_id,
+                            key_file,
+                            cli.node_url,
+                            local_node_url,
+                            manage_existing,
+                            rotate_pq_key,
+                            no_browser,
+                        )
+                        .await?;
+                    } else {
+                        validator_preflight::run(cli.node_url.as_deref(), global_json).await?;
+                    }
+                }
+                ValidatorCommands::Preflight => {
+                    validator_preflight::run(cli.node_url.as_deref(), global_json).await?;
                 }
                 ValidatorCommands::Status {
                     node_url,

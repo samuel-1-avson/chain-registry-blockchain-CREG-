@@ -1042,7 +1042,7 @@ pub mod paths {
         responses(
             (status = 202, body = ValidatorSetTransitionAccepted),
             (status = 401, body = ApiError, description = "Invalid or insufficient prior-set certificate"),
-            (status = 409, body = ApiError, description = "Stale height, replay/checkpoint conflict, or local fork-anchor mismatch"),
+            (status = 409, body = ApiError, description = "Stale height, replay/checkpoint conflict, local fork-anchor mismatch, or a block this validator already committed or signed COMMIT for at that height under another set"),
             (status = 413, description = "Transition body exceeds the 1 MiB endpoint limit"),
             (status = 500, body = ApiError, description = "Local validator-history read, retention, serialization, or durable persistence failure"),
             (status = 503, body = ApiError, description = "Configured weak-subjectivity checkpoint is malformed"),
@@ -1227,6 +1227,11 @@ pub mod paths {
     pub async fn bridge_anchors() {}
 
     /// Governance proposal list mirrored from Governance.sol via L1 eth_call.
+    ///
+    /// `status` is `active`, `queued`, `executed` or `cancelled`. A `queued`
+    /// proposal is approved but not executed; it carries `execute_after` and
+    /// `expires_at` (Unix seconds). Contracts deployed before the execution
+    /// delay never report `queued`.
     #[utoipa::path(
         get,
         path = "/v1/governance/proposals",
@@ -1269,13 +1274,17 @@ pub mod paths {
             (status = 401, description = "Missing or invalid operator credentials", body = ApiError),
             (status = 403, description = "CREG_GOVERNANCE_KEY is not a contract signer", body = ApiError),
             (status = 404, description = "Proposal does not exist", body = ApiError),
-            (status = 409, description = "Proposal already executed or cancelled", body = ApiError),
+            (status = 409, description = "Proposal already approved, executed or cancelled", body = ApiError),
             (status = 503, description = "Operator ACL, signer key, or L1 RPC unavailable", body = ApiError),
         ),
     )]
     pub async fn governance_vote() {}
 
-    /// Approval vote that triggers Governance.sol auto-execute at threshold.
+    /// Execute an approved Governance.sol proposal once its delay has passed.
+    ///
+    /// Contracts deployed before the execution delay have no separate execute
+    /// step. For those this casts an approval vote, which executes the proposal
+    /// if it reaches the threshold.
     #[utoipa::path(
         post,
         path = "/v1/operator/governance/proposals/{id}/execute",
@@ -1283,11 +1292,11 @@ pub mod paths {
         security(("OperatorKey" = []), ("OperatorBearer" = [])),
         params(("id" = u64, Path, description = "Proposal id")),
         responses(
-            (status = 200, description = "L1 approval vote accepted; execution is automatic at threshold", body = Object),
+            (status = 200, description = "Proposal executed or, on a contract without the delay, L1 approval vote accepted", body = Object),
             (status = 401, description = "Missing or invalid operator credentials", body = ApiError),
             (status = 403, description = "CREG_GOVERNANCE_KEY is not a contract signer", body = ApiError),
             (status = 404, description = "Proposal does not exist", body = ApiError),
-            (status = 409, description = "Proposal already executed or cancelled", body = ApiError),
+            (status = 409, description = "Proposal not approved yet, still waiting, expired, already executed or cancelled, or its call failed", body = ApiError),
             (status = 503, description = "Operator ACL, signer key, or L1 RPC unavailable", body = ApiError),
         ),
     )]
@@ -1439,8 +1448,9 @@ pub mod paths {
 
     /// Equivocation evidence observed by this node (ADR-016, detection only).
     /// Lists self-contained proofs that a validator signed two conflicting PBFT
-    /// blocks, plus detector counters. `detection_enabled` is false unless the
-    /// node runs with `CREG_EQUIVOCATION_DETECTION=true`.
+    /// blocks, plus detector counters. `detection_enabled` is always true on
+    /// validators in fleet builds; other nodes set
+    /// `CREG_EQUIVOCATION_DETECTION=true`.
     #[utoipa::path(
         get,
         path = "/v1/public/evidence/equivocation",
@@ -1481,6 +1491,7 @@ pub mod paths {
         responses(
             (status = 200, body = Object),
             (status = 400, body = ApiError),
+            (status = 413, description = "Publish request exceeds 128 KiB", body = ApiError),
         ),
     )]
     pub async fn submit_package() {}

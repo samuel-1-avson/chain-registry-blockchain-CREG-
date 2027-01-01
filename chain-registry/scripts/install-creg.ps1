@@ -2,6 +2,8 @@
 # Chain Registry (CREG) -- Universal Remote Installer for Windows
 # ==============================================================================
 # Installs the Phase C CLI. Validator nodes use the reviewed node deployment.
+# Release binaries are installed only when cosign verifies their signature:
+#   winget install Sigstore.Cosign
 #
 # Quick remote install (PowerShell):
 #   irm https://spec.testnet.cregnet.dev/install.ps1 | iex
@@ -21,6 +23,15 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Releases are signed by this workflow, run from the release's own tag. The
+# identity is fixed on purpose: a mirror or CREG_GITHUB_REPO cannot change it.
+$releaseIssuer = 'https://token.actions.githubusercontent.com'
+$releaseIdentity = "https://github.com/samuel-1-avson/chain-registry-blockchain-CREG-/.github/workflows/release-binaries.yml@refs/tags/$Version"
+# R9.1. The retired R7 network's spec has the same signing key, so the
+# signature alone does not tell the two networks apart.
+$specPath = '/r9/chain-spec.json'
+$specGenesisHash = '0xc17ee2114b73bfa74f66a92383cd9227df6e1b68b9c377a9f7a2b9bae14925ad'
 
 function Invoke-CregDownload {
     param(
@@ -105,8 +116,13 @@ $asset = "chain-registry-$Version-windows-amd64.zip"
 $specUrl = "$specHost/dist/$asset"
 $ghUrl = "https://github.com/$githubRepo/releases/download/$Version/$asset"
 
+if (-not (Get-Command cosign -CommandType Application -ErrorAction SilentlyContinue)) {
+    throw 'cosign 3 or newer is required to verify the release signature. Install it (winget install Sigstore.Cosign), open a new terminal and run this again.'
+}
+
 $zip = Join-Path $env:TEMP $asset
 $checksums = Join-Path $env:TEMP "creg-$Version-SHA256SUMS"
+$checksumBundle = "$checksums.bundle"
 $checksumUrl = $null
 
 Write-Host "Fetching CREG $Version for Windows (x86_64)..." -ForegroundColor Cyan
@@ -140,6 +156,23 @@ try {
     Remove-Item $zip -Force -ErrorAction SilentlyContinue
     throw "Failed to download SHA256SUMS for ${asset}: $($_.Exception.Message)"
 }
+try {
+    Invoke-CregDownload -Uri "$checksumUrl.bundle" -OutFile $checksumBundle -GitHubRelease:$downloadedFromGitHub
+} catch {
+    Remove-Item $zip, $checksums -Force -ErrorAction SilentlyContinue
+    throw "Security Error: release $Version is not signed (SHA256SUMS.bundle could not be downloaded: $($_.Exception.Message)). Choose a signed release with -Version."
+}
+
+# Whoever can replace the archive can also replace SHA256SUMS, so nothing in it
+# is trusted before the signature is verified.
+& cosign verify-blob --bundle $checksumBundle --certificate-identity $releaseIdentity --certificate-oidc-issuer $releaseIssuer $checksums
+$signatureValid = $LASTEXITCODE -eq 0
+Remove-Item $checksumBundle -Force -ErrorAction SilentlyContinue
+if (-not $signatureValid) {
+    Remove-Item $zip, $checksums -Force -ErrorAction SilentlyContinue
+    throw "Security Error: the signature on SHA256SUMS is not from the CREG release workflow for $Version. Nothing was installed."
+}
+Write-Host "[OK] Release signature verified" -ForegroundColor Green
 
 $checksumPattern = "^\s*([0-9a-fA-F]{64})\s+\*?" + [regex]::Escape($asset) + "\s*$"
 $checksumLine = (Get-Content $checksums -Raw -ErrorAction SilentlyContinue) -split "`r?`n" |
@@ -171,8 +204,8 @@ if (Test-Path $checksums) {
 # Fetch signed testnet chain spec
 Write-Host "Syncing testnet chain specification..." -ForegroundColor Cyan
 try {
-    Invoke-WebRequest -Uri "$specHost/phase-c/r7/chain-spec.json" -OutFile (Join-Path $stageDir "chain-spec.sepolia.json") -UseBasicParsing
-    Invoke-WebRequest -Uri "$specHost/phase-c/r7/chain-spec.json.sig" -OutFile (Join-Path $stageDir "chain-spec.sepolia.json.sig") -UseBasicParsing
+    Invoke-WebRequest -Uri "$specHost$specPath" -OutFile (Join-Path $stageDir "chain-spec.sepolia.json") -UseBasicParsing
+    Invoke-WebRequest -Uri "$specHost$specPath.sig" -OutFile (Join-Path $stageDir "chain-spec.sepolia.json.sig") -UseBasicParsing
 } catch {
     throw "Could not download the required signed chain specification: $($_.Exception.Message)"
 }
@@ -183,8 +216,12 @@ $stagedVersion = & $stagedCli --version
 if ($LASTEXITCODE -ne 0 -or $stagedVersion.Trim() -ne ('creg ' + $Version.TrimStart('v'))) {
     throw "Release version mismatch: requested $Version, received $stagedVersion. Existing installation was not changed."
 }
-& $stagedCli chain-spec validate $stagedSpec --signature $stagedSignature --require-signature --pubkey 3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01
+$specReport = & $stagedCli chain-spec validate $stagedSpec --signature $stagedSignature --require-signature --pubkey 3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01
 if ($LASTEXITCODE -ne 0) { throw 'Signed chain-spec verification failed; installation is not configured.' }
+$specReport | Out-Host
+if (-not ($specReport -join "`n").Contains($specGenesisHash)) {
+    throw "Security Error: $specHost$specPath is not the R9.1 chain specification."
+}
 $installedCli = Join-Path $InstallDir 'creg.exe'
 $installedSpec = Join-Path $ConfigDir 'chain-spec.sepolia.json'
 $installedSignature = Join-Path $ConfigDir 'chain-spec.sepolia.json.sig'

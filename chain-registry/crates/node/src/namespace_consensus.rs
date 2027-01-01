@@ -226,7 +226,8 @@ pub fn validate_block(
     Ok(effects)
 }
 
-/// [`validate_block`] without the header's `status_root` check. Block
+/// [`validate_block`] without the header's `status_root` check, but with the
+/// block limits ([`common::Block::check_limits`]). Block
 /// producers seal a block with the commitment from
 /// `effects.status.status_root`.
 pub fn validate_block_body(
@@ -234,6 +235,7 @@ pub fn validate_block_body(
     block: &common::Block,
     config: &NamespaceConsensusConfig,
 ) -> Result<NamespaceBlockEffects> {
+    block.check_limits()?;
     validate_block_inner(chain, block, config, true)
 }
 

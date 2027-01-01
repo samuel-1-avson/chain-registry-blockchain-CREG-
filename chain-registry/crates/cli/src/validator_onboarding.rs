@@ -196,6 +196,10 @@ pub struct NetworkAdmissionSummary {
     pub validator_set_epoch: Option<u64>,
     #[serde(default)]
     pub rpc_error: Option<String>,
+    /// Set when the node could not read its certified validator set. Membership,
+    /// approval and quorum fields are then unknown, not false.
+    #[serde(default)]
+    pub authority_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -282,6 +286,37 @@ pub struct AdmissionStatusReport {
     pub applicants: Vec<AdmissionProgressView>,
 }
 
+impl AdmissionStatusReport {
+    /// Why this report says nothing about membership, if it doesn't.
+    pub(crate) fn authority_issue(&self) -> Option<String> {
+        self.network.authority_error.as_ref().map(|error| {
+            format!(
+                "the node cannot read its certified validator set, so membership and approvals are unknown: {error}"
+            )
+        })
+    }
+
+    /// The progress of one validator identity, if the node lists it. Fails when
+    /// the node cannot tell who is a member.
+    fn progress_of(
+        &self,
+        node_id: &str,
+        ed25519_pubkey: &str,
+    ) -> std::result::Result<Option<AdmissionProgressView>, String> {
+        if let Some(issue) = self.authority_issue() {
+            return Err(issue);
+        }
+        Ok(self
+            .applicants
+            .iter()
+            .find(|entry| {
+                entry.node_id == node_id
+                    && entry.ed25519_pubkey.eq_ignore_ascii_case(ed25519_pubkey)
+            })
+            .cloned())
+    }
+}
+
 #[derive(Deserialize)]
 struct RecentBlocks {
     blocks: Vec<ObservedBlock>,
@@ -316,7 +351,7 @@ fn api_error(status: StatusCode, error: impl Into<String>) -> ApiError {
     (status, Json(serde_json::json!({ "error": error.into() })))
 }
 
-fn validate_node_id(node_id: &str) -> Result<()> {
+pub(crate) fn validate_node_id(node_id: &str) -> Result<()> {
     if node_id.is_empty()
         || node_id.len() > 64
         || !node_id
@@ -651,23 +686,28 @@ fn normalize_address(address: &str) -> Result<String, ApiError> {
     Ok(address.to_ascii_lowercase())
 }
 
+async fn get_json<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    node: &Url,
+    path: &str,
+) -> Result<T> {
+    Ok(client
+        .get(node.join(path)?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
 impl Enrollment {
     async fn get<T: serde::de::DeserializeOwned>(&self, node: &Url, path: &str) -> Result<T> {
-        Ok(self
-            .client
-            .get(node.join(path)?)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        get_json(&self.client, node, path).await
     }
 
     async fn network_stats(&self) -> Result<ChainStats> {
         let stats: ChainStats = self.get(&self.network, "/v1/public/chain/stats").await?;
-        if stats.chain_id != self.config.chain_id || !stats.spec_signature_verified {
-            bail!("The selected node is not serving the signed R7 network");
-        }
+        require_r7_network(&stats, &self.config.chain_id)?;
         Ok(stats)
     }
 
@@ -700,12 +740,16 @@ impl Enrollment {
     }
 
     async fn certified_identity(&self, lookup: &str) -> Result<Option<ValidatorIdentity>> {
-        let response = self
-            .client
-            .get(
-                self.network
-                    .join(&format!("/v1/public/validators/{lookup}"))?,
-            )
+        Self::fetch_certified_identity(&self.client, &self.network, lookup).await
+    }
+
+    async fn fetch_certified_identity(
+        client: &Client,
+        network: &Url,
+        lookup: &str,
+    ) -> Result<Option<ValidatorIdentity>> {
+        let response = client
+            .get(network.join(&format!("/v1/public/validators/{lookup}"))?)
             .send()
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
@@ -778,19 +822,17 @@ impl Enrollment {
         network_height: u64,
         admitted: bool,
     ) -> &'static str {
-        let (stats, health) = tokio::join!(
-            self.get::<ChainStats>(local_node, "/v1/public/chain/stats"),
-            self.get::<LocalHealth>(local_node, "/v1/health")
-        );
-        let (Ok(stats), Ok(health)) = (stats, health) else {
-            return LOCAL_NODE_UNAVAILABLE;
-        };
-        if stats.chain_id != self.config.chain_id
-            || !stats.spec_signature_verified
-            || health.node_id != self.config.node_id
+        let (stats, health) = match inspect_local_r7(
+            &self.client,
+            local_node,
+            &self.config.chain_id,
+            &self.config.node_id,
+        )
+        .await
         {
-            return LOCAL_NODE_MISMATCH;
-        }
+            Ok(details) => details,
+            Err(status) => return status,
+        };
         if stats.validator_set_sync_state != "synced"
             || stats.finalized_height < network_height
             || stats.peer_count == 0
@@ -1056,15 +1098,11 @@ async fn status(
                 }
             }
             report
-                .applicants
-                .iter()
-                .find(|entry| {
-                    entry.node_id == identity.node_id
-                        && entry
-                            .ed25519_pubkey
-                            .eq_ignore_ascii_case(&identity.ed25519_pubkey)
+                .progress_of(&identity.node_id, &identity.ed25519_pubkey)
+                .unwrap_or_else(|reason| {
+                    admission_unavailable_reason = Some(reason);
+                    None
                 })
-                .cloned()
         }
         Err(Some(StatusCode::NOT_FOUND)) => {
             admission_unavailable_reason = Some(
@@ -1081,15 +1119,8 @@ async fn status(
     };
     let local_view = match &local_admission_res {
         Some(Ok(report)) => report
-            .applicants
-            .iter()
-            .find(|entry| {
-                entry.node_id == identity.node_id
-                    && entry
-                        .ed25519_pubkey
-                        .eq_ignore_ascii_case(&identity.ed25519_pubkey)
-            })
-            .cloned(),
+            .progress_of(&identity.node_id, &identity.ed25519_pubkey)
+            .unwrap_or_default(),
         _ => None,
     };
     let admission = merge_admission_progress(net_view, local_view);
@@ -1302,6 +1333,31 @@ fn app(state: Enrollment) -> Router {
         .with_state(state)
 }
 
+fn require_r7_network(stats: &ChainStats, expected_chain: &str) -> Result<()> {
+    anyhow::ensure!(
+        stats.chain_id == expected_chain && stats.spec_signature_verified,
+        "The selected node is not serving the signed R7 network"
+    );
+    Ok(())
+}
+
+async fn inspect_local_r7(
+    client: &Client,
+    local_node: &Url,
+    expected_chain: &str,
+    expected_node_id: &str,
+) -> Result<(ChainStats, LocalHealth), &'static str> {
+    let (stats, health) = tokio::try_join!(
+        get_json::<ChainStats>(client, local_node, "/v1/public/chain/stats"),
+        get_json::<LocalHealth>(client, local_node, "/v1/health")
+    )
+    .map_err(|_| LOCAL_NODE_UNAVAILABLE)?;
+    if require_r7_network(&stats, expected_chain).is_err() || health.node_id != expected_node_id {
+        return Err(LOCAL_NODE_MISMATCH);
+    }
+    Ok((stats, health))
+}
+
 pub async fn run(
     node_id: Option<String>,
     key_file: Option<PathBuf>,
@@ -1316,16 +1372,49 @@ pub async fn run(
     }
     let storage_id = node_id.as_deref().unwrap_or(DEFAULT_NODE_ID);
     validate_node_id(storage_id)?;
-    let network = node_origin(node_url.as_deref().unwrap_or(R7_API), false)?;
+    let network = node_origin(
+        node_url
+            .as_deref()
+            .context("Select an R7 node with --node-url")?,
+        false,
+    )?;
     let local_node = node_origin(local_node_url.as_deref().unwrap_or(LOCAL_NODE), true)?;
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let spec: ChainSpec = serde_json::from_str(R7_SPEC)?;
+    spec.verify_signature(R7_SIGNATURE.trim(), R7_SPEC_SIGNER)
+        .context("The bundled R7 chain specification could not be verified")?;
+    let stats: ChainStats = get_json(&client, &network, "/v1/public/chain/stats").await?;
+    // Check before loading or creating keys, binding a listener or starting the wallet flow.
+    require_r7_network(&stats, &spec.chain_id)?;
+    let certified = if manage_existing {
+        let selected = node_id
+            .as_deref()
+            .filter(|_| local_node_url.is_some())
+            .context("Managing an existing validator requires its node ID and local HTTP URL")?;
+        inspect_local_r7(&client, &local_node, &spec.chain_id, selected)
+            .await
+            .map_err(|status| {
+                anyhow::anyhow!("Could not verify the selected local R7 node: {status}")
+            })?;
+        let binding = Enrollment::fetch_certified_identity(&client, &network, selected).await?;
+        anyhow::ensure!(
+            binding
+                .as_ref()
+                .is_none_or(|binding| binding.node_id == selected),
+            "The network returned a different certified node ID"
+        );
+        binding
+    } else {
+        None
+    };
     let key_path = match &key_file {
         Some(path) => path.clone(),
         None if node_id.is_none() => runtime_key_path(storage_id)?.with_file_name("onboarding.key"),
         None => runtime_key_path(storage_id)?,
     };
-    if manage_existing && (node_id.is_none() || local_node_url.is_none()) {
-        bail!("Managing an existing validator requires its node ID and local HTTP URL");
-    }
     let key = runtime_key(&key_path, key_file.is_none() && !manage_existing)?;
     let node_id = node_id.unwrap_or_else(|| {
         format!(
@@ -1335,6 +1424,15 @@ pub async fn run(
     });
     let mut config = browser_config(node_id, &key)?;
     config.manage_existing = manage_existing;
+    if let Some(binding) = certified {
+        anyhow::ensure!(
+            config
+                .public_key
+                .eq_ignore_ascii_case(&binding.ed25519_pubkey),
+            "The local key file does not match the certified public key for {}",
+            config.node_id
+        );
+    }
     // ADR-017: a new or existing validator gets an independent ML-DSA-44 seed
     // and proves possession of it with its registration. A rotation keeps the
     // current seed and registers a new one next to it.
@@ -1363,10 +1461,7 @@ pub async fn run(
         signing_key: Arc::new(key),
         pq_binding: Some(Arc::new(pq_binding)),
         pq_rotation: None,
-        client: Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .build()?,
+        client,
         network,
         local_node,
         config,
@@ -1377,44 +1472,22 @@ pub async fn run(
         launcher,
         launch_status: Arc::new(Mutex::new("idle")),
     };
-    if manage_existing {
-        let (network, local_status, binding) = tokio::join!(
-            state.network_stats(),
-            state.local_status(&state.local_node, 0, false),
-            state.certified_identity(&state.config.node_id),
-        );
-        network?;
-        anyhow::ensure!(
-            !matches!(local_status, LOCAL_NODE_UNAVAILABLE | LOCAL_NODE_MISMATCH),
-            "Could not verify the selected local R7 node"
-        );
-        if let Some(binding) = binding? {
-            anyhow::ensure!(
-                state
-                    .config
-                    .public_key
-                    .eq_ignore_ascii_case(&binding.ed25519_pubkey),
-                "The local key file does not match the certified public key for {}",
-                state.config.node_id
-            );
-        }
-        if rotate_pq_key {
-            let current_seed = runtime_seed(&current_pq_path, false, "current ML-DSA-44 seed")?;
-            let certified = state.certified_pq_pubkey(&state.config.node_id).await?;
-            let binding = state
-                .pq_binding
-                .as_deref()
-                .context("missing ML-DSA-44 key binding")?;
-            let rotation = pq_key_rotation(
-                &state.signing_key,
-                &current_seed,
-                certified.as_deref(),
-                binding,
-                &state.config.node_id,
-                &state.config.chain_id,
-            )?;
-            state.pq_rotation = Some(Arc::new(rotation));
-        }
+    if rotate_pq_key {
+        let current_seed = runtime_seed(&current_pq_path, false, "current ML-DSA-44 seed")?;
+        let certified = state.certified_pq_pubkey(&state.config.node_id).await?;
+        let binding = state
+            .pq_binding
+            .as_deref()
+            .context("missing ML-DSA-44 key binding")?;
+        let rotation = pq_key_rotation(
+            &state.signing_key,
+            &current_seed,
+            certified.as_deref(),
+            binding,
+            &state.config.node_id,
+            &state.config.chain_id,
+        )?;
+        state.pq_rotation = Some(Arc::new(rotation));
     }
     let url = format!("{}/#{}", state.origin, state.session);
     if !no_browser {
@@ -1581,6 +1654,7 @@ pub async fn show_status(
     }
 
     let report: AdmissionStatusReport = resp.error_for_status()?.json().await?;
+    let authority_issue = report.authority_issue();
     if json {
         let out = serde_json::json!({
             "node_url": network.as_str(),
@@ -1589,6 +1663,11 @@ pub async fn show_status(
             "local_health": local_health_json,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
+    }
+    if let Some(issue) = authority_issue {
+        bail!("{}: {issue}", network.as_str().trim_end_matches('/'));
+    }
+    if json {
         return Ok(());
     }
 
@@ -1698,6 +1777,58 @@ mod tests {
     use super::*;
     use ed25519_dalek::Verifier;
     use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn rejects_the_wrong_managed_node_before_loading_key_files() {
+        let spec: ChainSpec = serde_json::from_str(R7_SPEC).unwrap();
+        let router = Router::new()
+            .route(
+                "/v1/public/chain/stats",
+                get(move || {
+                    let chain_id = spec.chain_id.clone();
+                    async move {
+                        Json(json!({
+                            "chain_id": chain_id, "spec_signature_verified": true,
+                            "finalized_height": 5, "peer_count": 2,
+                            "validator_set_sync_state": "synced"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/health",
+                get(|| async {
+                    Json(json!({
+                        "node_id": "different-validator", "is_validator": true,
+                        "sandbox": { "isolated": true, "dev_bypass": false, "degraded": false },
+                        "sync": { "lag_blocks": 0 }
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let error = run(
+            Some("selected-validator".into()),
+            Some(dir.path().join("missing")),
+            Some(origin.clone()),
+            Some(origin),
+            true,
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        server.abort();
+        assert!(
+            error
+                .to_string()
+                .contains("Could not verify the selected local R7 node"),
+            "{error:#}"
+        );
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
 
     #[test]
     fn discovers_only_the_matching_docker_loopback_port() {
@@ -2111,6 +2242,72 @@ mod tests {
 
         enrollment.abort();
         server.abort();
+    }
+
+    /// Serve a report from a node that cannot read its certified validator set.
+    /// It lists the applicant as an outsider only because membership is unknown.
+    async fn serve_report_without_authority(node_id: &str, pubkey: &str) -> Url {
+        let report = json!({
+            "local_node": { "node_id": "v1", "is_validator": true, "admission_signer_configured": true },
+            "network": {
+                "chain_id": "creg-r9-testnet-2026-12-21",
+                "tip_height": 5,
+                "finalized_height": 5,
+                "active_validators": 4,
+                "authority_error": "cannot parse validator-set-history.json"
+            },
+            "applicants": [{
+                "applicant": "0x1111111111111111111111111111111111111111",
+                "node_id": node_id,
+                "ed25519_pubkey": pubkey,
+                "stage": "awaiting_l1_approvals",
+                "stage_reason": "Not certified"
+            }]
+        });
+        let node = Router::new().route(
+            "/v1/public/validator/admission-status",
+            get(move || {
+                let report = report.clone();
+                async move { Json(report) }
+            }),
+        );
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", mock.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(mock, node).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn status_fails_when_the_node_cannot_read_its_certified_set() {
+        let url = serve_report_without_authority("fixture-validator", "aa").await;
+        for json in [false, true] {
+            let error = show_status(Some(url.as_str()), None, None, None, json)
+                .await
+                .expect_err("unknown membership must not look like a successful check");
+            assert!(
+                error.to_string().contains("validator-set-history.json"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn admission_progress_is_unknown_without_certified_authority() {
+        let mut report = AdmissionStatusReport {
+            applicants: vec![AdmissionProgressView {
+                node_id: "fixture-validator".into(),
+                ed25519_pubkey: "AA".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let found = report.progress_of("fixture-validator", "aa").unwrap();
+        assert_eq!(found.unwrap().node_id, "fixture-validator");
+        assert!(report.progress_of("someone-else", "aa").unwrap().is_none());
+
+        report.network.authority_error = Some("cannot parse validator-set-history.json".into());
+        let reason = report.progress_of("fixture-validator", "aa").unwrap_err();
+        assert!(reason.contains("validator-set-history.json"), "{reason}");
     }
 
     #[tokio::test]

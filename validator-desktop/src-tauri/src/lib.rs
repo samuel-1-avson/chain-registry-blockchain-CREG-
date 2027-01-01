@@ -1,6 +1,7 @@
 pub mod admission;
 pub mod applog;
 pub mod buildinfo;
+mod candidate;
 pub mod chain_client;
 pub mod command;
 pub mod http;
@@ -25,12 +26,30 @@ use zone_ipc::ProviderProbeReportV1;
 use zones::{AgentConfigRevision, AiConfigDocument, DesktopDoctorReport};
 
 #[tauri::command]
+async fn candidate_profile(
+    action: candidate::Action,
+    profile: String,
+    passphrase_file: String,
+    expected_container: Option<String>,
+) -> Result<candidate::PublicProfile, String> {
+    candidate::run(
+        action,
+        &profile,
+        &passphrase_file,
+        expected_container.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn detect_environment() -> EnvironmentInfo {
     runtime::detect_environment().await
 }
 
 #[tauri::command]
-async fn open_validator_onboarding(container_name: Option<String>) -> Result<(), String> {
+async fn open_validator_onboarding(
+    container_name: Option<String>,
+) -> Result<Option<String>, String> {
     runtime::open_validator_onboarding(container_name.as_deref())
         .await
         .map_err(|error| format!("{error:#}"))
@@ -563,6 +582,7 @@ pub fn run() {
         .manage(runtime_state)
         .manage(sse_handle)
         .invoke_handler(tauri::generate_handler![
+            candidate_profile,
             detect_environment,
             open_validator_onboarding,
             get_r7_runtime_status,

@@ -78,7 +78,8 @@ pub(crate) fn rest_admission_error(error: crate::package_admission::AdmissionErr
         ) => StatusCode::SERVICE_UNAVAILABLE,
         AdmissionError::Scanner(crate::admission_scan::AdmissionScanError::PayloadTooLarge {
             ..
-        }) => StatusCode::PAYLOAD_TOO_LARGE,
+        })
+        | AdmissionError::RequestTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
         AdmissionError::AlreadyVerified(_)
         | AdmissionError::AlreadyPending(_)
         | AdmissionError::NamespaceOwned(_) => StatusCode::CONFLICT,

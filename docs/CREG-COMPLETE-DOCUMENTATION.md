@@ -645,7 +645,7 @@ The next proposer is chosen by a **VRF-seeded ranking** of the validator set. If
 
 ### 5.6 Censorship resistance
 
-A **forced-inclusion tracker** watches for transactions that proposers keep leaving out. After a delay (default 5 blocks, `CREG_FORCED_INCLUSION_DELAY`) an omitted transaction can be flagged as evidence of griefing.
+A **forced-inclusion tracker** watches for transactions that proposers keep leaving out. After a delay (default 5 blocks, `CREG_FORCED_INCLUSION_DELAY`) an omitted transaction can be flagged as evidence of griefing. In the source, but not yet on the live network, overdue work goes into the next block first, oldest first, and a transaction that did not fit within the block limits is not counted as omitted.
 
 ### 5.7 Who is in the validator set
 
@@ -833,7 +833,7 @@ A governance **emergency** approve/reject path exists and can be disabled perman
 
 Slashed tokens go to a **slash pool** (they are not burned) and can be redistributed to honest active validators. Validators stay slashable while unbonding, so they cannot misbehave and instantly exit.
 
-> **Detection only, on one observer.** Nothing triggers a slash today, so a validator that double-signs suffers no penalty. Detection itself now exists: a node started with `CREG_EQUIVOCATION_DETECTION=true` records self-contained, independently verifiable evidence, serves it at `/v1/public/evidence/equivocation`, exports metrics and raises a critical alert. It never slashes. Since 2026-11-15 it runs on **observer-3 only** (the r34 image). Because the chain is idle, it has not yet seen a PBFT round. The design, the penalty paths and the observer-3 canary procedure are in [ADR-016](./adr/ADR-016-EQUIVOCATION-SLASHING.md) (§18).
+> **Detection only, on one observer.** Nothing triggers a slash today, so a validator that double-signs suffers no penalty. Detection itself now exists: a node started with `CREG_EQUIVOCATION_DETECTION=true` records self-contained, independently verifiable evidence, serves it at `/v1/public/evidence/equivocation`, exports metrics and raises a critical alert. It never slashes. Since 2026-11-15 it runs on **observer-3 only** (the r34 image). Because the chain is idle, it has not yet seen a PBFT round. Fleet builds made after 2026-12-30 run it on every validator, with no switch to turn it off; observers still opt in. The design, the penalty paths and the observer-3 canary procedure are in [ADR-016](./adr/ADR-016-EQUIVOCATION-SLASHING.md) (§18).
 
 ### 6.9 Requirements and configuration
 
@@ -1013,7 +1013,7 @@ On 2026-09-29 the treasury sent 92,000 tCREG to the faucet (on top of the earlie
 | Treasury balance | One EOA (≈ 19.9 million tCREG after the faucet top-up; verify on-chain) |
 | Staking contract `owner` | The **deployer EOA** — not the multisig |
 | PinningRewards admin and verifier roles | The deployer EOA |
-| Governance delay | **None.** Approved proposals execute immediately (no timelock) |
+| Governance delay | **None** on the deployed contract: approved proposals execute immediately. A 48-hour delay is in the source **[BUILT]** and needs a contract migration |
 
 A 2-of-3 pair of Governance signers can therefore mint up to the cap, and one EOA controls the existing balance and several economic settings. This is acceptable for a maintainer-run testnet and must be fixed before mainnet.
 
@@ -1036,7 +1036,7 @@ A 2-of-3 pair of Governance signers can therefore mint up to the cap, and one EO
 
 1. Publish a real allocation and custody policy: separate wallets or vesting contracts, signers, spending limits, reporting.
 2. Ship reward contract v2: one payout per `(chain, finalized package, finalization hash)`, bounded inputs, exact pre-funding, durable dispatcher in the node.
-3. Wire and prove equivocation slashing; add a governance **timelock**; transfer Staking ownership to Governance.
+3. Wire and prove equivocation slashing; deploy the governance **execution delay** (built, not deployed); transfer Staking ownership to Governance.
 4. Model security budget: validator costs, expected package volume, treasury runway, abuse cases.
 5. Decide whether burning should reopen mint headroom (a cumulative cap needs a new token version).
 6. External audit of token, staking, registry, rewards and governance, and a legal review of any distribution.
@@ -1087,7 +1087,7 @@ Proof-of-concept tests confirmed three bugs; fixes are in the working tree but *
 | AUD-08 | Slash-pool shares are computed from a shrinking pool (order-dependent payouts; can block the next epoch) | Epoch snapshot with carry-over |
 | AUD-09 | A publisher who self-revokes gets the bond released without a slash | Bond stays reserved for the 30-day window |
 
-Other open items: no governance timelock; an emergency admission path that remains enabled; silent `try/catch` blocks hide accounting failures in `Registry`.
+Other open items: the governance execution delay is built but not deployed; an emergency admission path that remains enabled; silent `try/catch` blocks hide accounting failures in `Registry`.
 
 ---
 
@@ -1256,6 +1256,8 @@ sequenceDiagram
 
 ## 10. Validator flow
 
+> **R9.1 operators** should follow the [R9.1 onboarding guide](./VALIDATOR_ONBOARDING_R9.md) and [certified transition runbook](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md). Confirm any separate staking requirement before spending funds. The stake and registration sequence below describes the legacy network.
+
 > **In plain words.** To run a validator you stake 100 tCREG, set up a server that can safely open untrusted software, register your keys, get admitted by the existing validators, and then keep the server healthy and honest. In return you help secure the registry; today there is no payout, because rewards are not live.
 
 > **Heads-up.** External validator onboarding is documented but **not yet rehearsed with an independent operator**, and the live set is four maintainer-run validators. Admission needs two-thirds of the *existing* validators to sign an attestation, so a new operator coordinates with them.
@@ -1312,7 +1314,7 @@ creg stake 100 --role validator \
 
 Your state becomes `Pending`. You have **7 days** to be admitted before the application expires and the stake is refunded. (Helper scripts also exist: `testnet/stake-validator.sh|.cmd`.)
 
-**Step 4 — Register your dual-signed identity.** This binds your EVM address, node ID and Ed25519 public key with both signatures and a replay-protecting nonce, via `POST /v1/validators/register` on a reachable node. The helper script is `testnet/register-validator-identity.sh` (also `.cmd` and `.js`); `GET /v1/runtime/config` shows the exact payload in `validator_registration_note`.
+**Step 4 — Legacy identity registration.** The `testnet/register-validator-identity` helper is retired. Its old completion message did not prove that a node accepted the registration.
 
 **Step 5 — Get admitted.** Active validators evaluate your application and sign attestations; any node with two thirds submits `approveByConsensus`. Governance has an emergency path, but the design goal is that no foundation key is needed. Confirm admission in the explorer's validator list.
 
@@ -1460,7 +1462,7 @@ Pinners keep package bytes available on IPFS (content addressing proves bytes ar
 
 ### 12.4 Governance signer
 
-Three signers control the 2-of-3 `Governance` contract: submit, vote and execute proposals such as parameter changes, emergency pause and token mints. There is currently **no timelock**, so signer key hygiene is critical. See §14.
+Three signers control the 2-of-3 `Governance` contract: submit, vote and execute proposals such as parameter changes, emergency pause and token mints. The deployed contract has **no execution delay**, so signer key hygiene is critical. See §14.
 
 ### 12.5 Service operators
 
@@ -1503,7 +1505,7 @@ The **faucet** (PostgreSQL-backed, fail-closed, reconciles against Sepolia trans
 
 - **Single-operator control** — all validators belong to one party, so this is not yet independent BFT.
 - **Scanner depth** — rule-and-hash detection; limited threat intel (a 100-record MalwareBazaar sample); false positives on popular packages; novel malware can pass.
-- **Governance immediacy** — no timelock; any two compromised signers act at once.
+- **Governance immediacy** — the deployed contract has no execution delay; any two compromised signers act at once. The delay that is built gives 48 hours of warning, but two signers of three still decide.
 - **Economic enforcement** — no slashing, rewards or fees in operation.
 - **External audit** — contracts, consensus and sandbox have not had an independent review.
 - **Hardening gaps** — one shared operator API key; permissive CORS on faucet and relayer; the dependency audit in CI is advisory only. (Ed25519 consensus signatures are now verified with `verify_strict` in source, which rejects weak keys; this is not yet deployed, and a mixed fleet only disagrees on signatures honest signers never produce.)
@@ -1514,14 +1516,14 @@ The **faucet** (PostgreSQL-backed, fail-closed, reconciles against Sepolia trans
 
 | Aspect | Today |
 |---|---|
-| **Structure** | `Governance.sol`: 2-of-3 multisig; submit → vote → execute |
+| **Structure** | `Governance.sol`: 2-of-3 multisig; submit → vote → execute (the vote that reaches the threshold executes) |
 | **Powers** | Token mint, minimum stakes, slashing, revocation, emergency pause and (while enabled) emergency validator admission |
 | **Validator admission** | Mechanical via `approveByConsensus` (two-thirds of active validators); governance emergency path still enabled on R7 |
-| **Delay** | None — approved proposals execute immediately |
+| **Delay** | None on the deployed contract — approved proposals execute immediately. **[BUILT]**: 48 hours, with cancellation by as many signers as approve and a 14-day expiry; see [the governance model](./governance/GOVERNANCE_MODEL.md) |
 | **Other owners** | `Staking.owner` and PinningRewards admin and verifier roles are the deployer EOA |
 | **Off-chain** | Operators coordinate through GitHub and the operator channels; chain-spec updates are re-signed |
 
-**Principles for maturing governance** (from the roadmap): add an execution delay with a cancel path; disable the emergency admission path once consensus admission is proven end to end; move all owner roles to the multisig (or a successor); separate signer custody across independent people; publish a proposal and incident process.
+**Principles for maturing governance** (from the roadmap): deploy the execution delay and its cancel path; disable the emergency admission path once consensus admission is proven end to end; move all owner roles to the multisig (or a successor); separate signer custody across independent people; publish a proposal and incident process.
 
 ---
 
@@ -1833,6 +1835,9 @@ See §17.4 for the list of stale addresses, flags and claims.
 | Max reorg depth | 64 blocks | `sync.rs` |
 | Max committee slots per EVM address | 4 | committee selection |
 | Forced-inclusion delay | 5 blocks | `forced_inclusion.rs` |
+| Transactions per block | 500 **[BUILT]** | `common/src/block.rs` |
+| Transaction bytes per block | 512 KiB **[BUILT]** | `common/src/block.rs` |
+| Publish request size | 128 KiB **[BUILT]** | `package_admission.rs` |
 | Live proposal clock window | 60 s | PBFT validation |
 | Risk thresholds | block 85 · review 55 · LLM 40 | `risk.rs` |
 | Publisher stake | 1 tCREG | `Staking.sol` |

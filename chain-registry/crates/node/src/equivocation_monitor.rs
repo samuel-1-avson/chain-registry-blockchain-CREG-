@@ -4,8 +4,9 @@
 //! **Detection only.** This module never signs, never changes PBFT behaviour
 //! and never triggers a slash. It watches PBFT votes that ingress has already
 //! validated, and the block headers they name, and records self-contained
-//! evidence when one validator signs two conflicting blocks. Off by default;
-//! enable on one node at a time with `CREG_EQUIVOCATION_DETECTION=true`.
+//! evidence when one validator signs two conflicting blocks. Always on for
+//! validators in fleet builds (`phase-c-real-fleet`); every other node opts in
+//! with `CREG_EQUIVOCATION_DETECTION=true`.
 //!
 //! A signed PBFT vote carries only `(phase, block_hash)`, so proving which slot
 //! it belongs to needs the block header. The monitor keeps a bounded cache of
@@ -27,21 +28,36 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Environment switch. Detection is opt-in (ADR-016 section 4): it runs
-/// only when this is `true`, `1`, `on` or `yes` (case-insensitive).
+/// Environment switch for nodes that are not fleet validators (ADR-016
+/// section 4): detection runs there only when this is `true`, `1`, `on` or
+/// `yes` (case-insensitive).
 pub const ENABLE_ENV: &str = "CREG_EQUIVOCATION_DETECTION";
 
 /// Parse [`ENABLE_ENV`]. Unset, empty and unrecognized values are off, so a
-/// typo never silently enables detection fleet-wide.
+/// typo never silently enables detection.
 fn detection_enabled(value: Option<&str>) -> bool {
     matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("true" | "1" | "on" | "yes")
     )
 }
+
+/// Whether a node watches for equivocation. A validator in a fleet build
+/// always does, whatever [`ENABLE_ENV`] says (ADR-016 decision 7).
+fn should_detect(value: Option<&str>, fleet_build: bool, is_validator: bool) -> bool {
+    (fleet_build && is_validator) || detection_enabled(value)
+}
+
 /// Directory under the node data directory that holds persisted evidence.
 pub const EVIDENCE_DIR: &str = "equivocation-evidence";
 
+/// Longest total text of a header worth caching; a real one is about 500
+/// bytes. Headers are observed before validation and can come from any peer.
+const MAX_HEADER_BYTES: usize = 4 * 1024;
+/// Offenses recorded per validator key. Each is a synced file written under
+/// the node state lock, so a hostile validator must not create them without
+/// limit. The contract ejects at the third slash.
+const MAX_EVIDENCE_PER_VALIDATOR: usize = 32;
 const MAX_CACHED_HEADERS: usize = 1_024;
 const MAX_HEADERS_PER_HEIGHT: usize = 16;
 const MAX_PENDING_VOTES: usize = 1_024;
@@ -56,15 +72,18 @@ const WINDOW_AHEAD: u64 = 4;
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct MonitorStats {
     pub votes_observed: u64,
-    /// Votes the detector refused (bad signature or a header mismatch).
+    /// Votes refused (malformed hash, bad signature or a header mismatch).
     pub votes_rejected: u64,
     /// Votes dropped because their header never arrived in time or the
     /// waiting queue was full.
     pub votes_unresolved_dropped: u64,
-    /// Proposal headers ignored as outside the tip window or over the
-    /// per-height cap.
+    /// Proposal headers ignored as outside the tip window, oversized or over
+    /// the per-height cap.
     pub headers_ignored: u64,
     pub persist_failures: u64,
+    /// Votes not checked because the signer already has
+    /// `MAX_EVIDENCE_PER_VALIDATOR` recorded offenses.
+    pub votes_skipped: u64,
 }
 
 struct PendingVote {
@@ -108,13 +127,23 @@ impl EquivocationMonitor {
         self
     }
 
-    /// Build from `CREG_EQUIVOCATION_DETECTION` (off by default; set to
-    /// `true`/`1`/`on`/`yes` to enable) and reload saved evidence, checked
-    /// against `hybrid_activation_height`.
-    pub fn from_env(data_dir: &Path, hybrid_activation_height: Option<u64>) -> Self {
-        let enabled = detection_enabled(std::env::var(ENABLE_ENV).ok().as_deref());
-        if !enabled {
+    /// Build the monitor for this node and reload saved evidence, checked
+    /// against `hybrid_activation_height`. Validators in fleet builds always
+    /// detect; other nodes only with `CREG_EQUIVOCATION_DETECTION=true`.
+    pub fn from_env(
+        data_dir: &Path,
+        hybrid_activation_height: Option<u64>,
+        is_validator: bool,
+    ) -> Self {
+        let value = std::env::var(ENABLE_ENV).ok();
+        let fleet_build = cfg!(feature = "phase-c-real-fleet");
+        if !should_detect(value.as_deref(), fleet_build, is_validator) {
             return Self::disabled();
+        }
+        if value.is_some_and(|value| !value.trim().is_empty() && !detection_enabled(Some(&value))) {
+            tracing::warn!(
+                "{ENABLE_ENV} is ignored: equivocation detection is always on for fleet validators (ADR-016)"
+            );
         }
         let mut monitor = Self::new(true, Some(data_dir.join(EVIDENCE_DIR)))
             .with_hybrid_activation_height(hybrid_activation_height);
@@ -192,10 +221,15 @@ impl EquivocationMonitor {
         self.expire_pending(now);
         let in_window = header.height.saturating_add(WINDOW_BEHIND) >= tip_height
             && header.height <= tip_height.saturating_add(WINDOW_AHEAD);
-        if !in_window {
+        if !in_window || header_text_len(header) > MAX_HEADER_BYTES {
             self.stats.headers_ignored += 1;
             return Vec::new();
         }
+        // The certificate can be large and is not part of the block hash.
+        let header = &BlockHeader {
+            view_change_certificate: Vec::new(),
+            ..header.clone()
+        };
         let hash = header_hash(header);
         if !self.cache_header(&hash, header) {
             return Vec::new();
@@ -244,6 +278,10 @@ impl EquivocationMonitor {
         }
         self.stats.votes_observed += 1;
         self.expire_pending(now);
+        if block_hash.len() != 64 || !block_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            self.stats.votes_rejected += 1;
+            return Vec::new();
+        }
         let vote = SignedVote {
             validator_id: signature.validator_id.clone(),
             pubkey_hex: signature.pubkey.clone(),
@@ -352,7 +390,21 @@ impl EquivocationMonitor {
         self.stats.votes_unresolved_dropped += (before - self.pending.len()) as u64;
     }
 
+    /// Whether `pubkey` already has as much evidence as is worth keeping.
+    fn has_enough_evidence(&self, pubkey: &str) -> bool {
+        let pubkey = pubkey.trim_start_matches("0x");
+        self.detector
+            .evidence()
+            .filter(|evidence| evidence.pubkey_hex.eq_ignore_ascii_case(pubkey))
+            .count()
+            >= MAX_EVIDENCE_PER_VALIDATOR
+    }
+
     fn record(&mut self, vote: SignedVote, header: BlockHeader) -> Vec<EquivocationEvidence> {
+        if self.has_enough_evidence(&vote.pubkey_hex) {
+            self.stats.votes_skipped += 1;
+            return Vec::new();
+        }
         match self.detector.record_vote(vote, header) {
             Ok(Some(evidence)) => {
                 self.persist(&evidence);
@@ -398,6 +450,16 @@ impl EquivocationMonitor {
             );
         }
     }
+}
+
+/// Total length of the peer-supplied text that ends up in the cache.
+fn header_text_len(header: &BlockHeader) -> usize {
+    header.prev_hash.len()
+        + header.merkle_root.len()
+        + header.proposer_id.len()
+        + header.validator_set_hash.len()
+        + header.vrf_output.as_ref().map_or(0, String::len)
+        + header.vrf_proof.as_ref().map_or(0, String::len)
 }
 
 #[cfg(test)]
@@ -452,6 +514,35 @@ mod tests {
         for on in ["true", "1", "on", "yes", "TRUE", " True "] {
             assert!(detection_enabled(Some(on)), "{on:?} is on");
         }
+    }
+
+    #[test]
+    fn fleet_validators_always_detect_and_other_nodes_opt_in() {
+        for value in [None, Some(""), Some("false"), Some("off"), Some("tru")] {
+            assert!(
+                should_detect(value, true, true),
+                "{value:?}: fleet validator"
+            );
+            assert!(!should_detect(value, true, false), "{value:?}: observer");
+            assert!(
+                !should_detect(value, false, true),
+                "{value:?}: dev validator"
+            );
+        }
+        assert!(should_detect(Some("true"), true, false));
+        assert!(should_detect(Some("true"), false, true));
+    }
+
+    #[test]
+    fn from_env_enables_detection_for_validators_in_fleet_builds() {
+        if std::env::var_os(ENABLE_ENV).is_some() {
+            return; // The developer's own setting decides; nothing to check.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let validator = EquivocationMonitor::from_env(dir.path(), None, true);
+        assert_eq!(validator.is_enabled(), cfg!(feature = "phase-c-real-fleet"));
+        let observer = EquivocationMonitor::from_env(dir.path(), None, false);
+        assert!(!observer.is_enabled());
     }
 
     #[test]
@@ -603,6 +694,117 @@ mod tests {
 
         monitor.observe_header(&header(11, 0, "next"), 10);
         assert_eq!(monitor.cached_headers(), 1);
+    }
+
+    /// Proposals are observed before they are validated, so any peer can send
+    /// these headers; a gossip message may be 4 MiB.
+    #[test]
+    fn oversized_headers_are_not_cached() {
+        let mut monitor = EquivocationMonitor::new(true, None);
+        let huge = "x".repeat(MAX_HEADER_BYTES);
+        let set: [fn(&mut BlockHeader, String); 6] = [
+            |h, v| h.prev_hash = v,
+            |h, v| h.merkle_root = v,
+            |h, v| h.proposer_id = v,
+            |h, v| h.validator_set_hash = v,
+            |h, v| h.vrf_output = Some(v),
+            |h, v| h.vrf_proof = Some(v),
+        ];
+        for (index, set_field) in set.iter().enumerate() {
+            let mut oversized = header(11, 0, "big");
+            set_field(&mut oversized, huge.clone());
+            monitor.observe_header(&oversized, 10);
+            assert_eq!(monitor.cached_headers(), 0, "field {index}");
+        }
+        assert_eq!(monitor.stats().headers_ignored, set.len() as u64);
+    }
+
+    /// The certificate is not part of the block hash, so the cache drops it and
+    /// the evidence still verifies.
+    #[test]
+    fn view_change_certificates_are_not_kept() {
+        let mut monitor = EquivocationMonitor::new(true, None);
+        let key = key(7);
+        let with_certificate = |tag: &str| {
+            let mut header = header(10, 1, tag);
+            header.view_change_certificate = vec![
+                common::ViewChangeVote {
+                    height: 10,
+                    prev_hash: header.prev_hash.clone(),
+                    new_view: 1,
+                    validator_id: "validator-1".into(),
+                    prepared: None,
+                    signature: "00".repeat(MAX_HEADER_BYTES),
+                };
+                4
+            ];
+            header
+        };
+        let (a, b) = (with_certificate("a"), with_certificate("b"));
+        monitor.observe_header(&a, 9);
+        monitor.observe_header(&b, 9);
+        let (hash_a, sig_a) = signed(&key, VotePhase::Commit, &a);
+        let (hash_b, sig_b) = signed(&key, VotePhase::Commit, &b);
+        monitor.observe_vote(VotePhase::Commit, &hash_a, &sig_a, None);
+        let found = monitor.observe_vote(VotePhase::Commit, &hash_b, &sig_b, None);
+        assert_eq!(found.len(), 1);
+        found[0].verify().unwrap();
+        assert!(found[0].header_a.view_change_certificate.is_empty());
+        assert!(found[0].header_b.view_change_certificate.is_empty());
+    }
+
+    #[test]
+    fn a_vote_for_a_malformed_hash_does_not_wait() {
+        let mut monitor = EquivocationMonitor::new(true, None);
+        let (hash, signature) = signed(&key(7), VotePhase::Commit, &header(10, 0, "a"));
+        for malformed in [String::new(), hash[1..].to_string(), hash.repeat(1_000)] {
+            monitor.observe_vote(VotePhase::Commit, &malformed, &signature, None);
+        }
+        assert_eq!(monitor.pending_votes(), 0);
+        assert_eq!(monitor.stats().votes_rejected, 3);
+        monitor.observe_vote(VotePhase::Commit, &hash, &signature, None);
+        assert_eq!(monitor.pending_votes(), 1, "a real hash still waits");
+    }
+
+    /// Every offense is a synced file written under the node state lock, so one
+    /// hostile validator must not be able to create them without limit.
+    #[test]
+    fn evidence_per_validator_is_limited_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = || {
+            std::fs::read_dir(dir.path().join(EVIDENCE_DIR))
+                .unwrap()
+                .count()
+        };
+        // Two conflicting COMMITs at each height, one offense per height.
+        let offend =
+            |monitor: &mut EquivocationMonitor, key: &SigningKey, heights: std::ops::Range<u64>| {
+                for height in heights {
+                    for tag in ["a", "b"] {
+                        let header = header(height, 0, tag);
+                        monitor.observe_header(&header, height);
+                        let (hash, signature) = signed(key, VotePhase::Commit, &header);
+                        monitor.observe_vote(VotePhase::Commit, &hash, &signature, None);
+                    }
+                }
+            };
+        let limit = MAX_EVIDENCE_PER_VALIDATOR;
+        let mut monitor = enabled_in(dir.path());
+        offend(&mut monitor, &key(7), 10..10 + limit as u64 + 5);
+        assert_eq!(monitor.evidence_count(), limit);
+        assert_eq!(saved(), limit);
+        assert_eq!(monitor.stats().votes_skipped, 10);
+
+        // Other validators are still watched.
+        offend(&mut monitor, &key(8), 10..11);
+        assert_eq!(monitor.evidence_count(), limit + 1);
+
+        // A restart does not reset the limit.
+        let mut restarted = enabled_in(dir.path());
+        assert_eq!(restarted.load_persisted(), limit + 1);
+        offend(&mut restarted, &key(7), 500..501);
+        assert_eq!(restarted.evidence_count(), limit + 1);
+        assert_eq!(saved(), limit + 1);
     }
 
     #[test]

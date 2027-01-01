@@ -576,6 +576,7 @@ fn make_submit_request(req: &PublishRequest) -> SubmitRequest {
     }
 }
 
+mod governance_timelock;
 mod route_a;
 mod route_b;
 mod route_c;

@@ -173,26 +173,104 @@ fn validate_pbft_phase_message(
     })
 }
 
-/// Whether a PBFT vote for `block_hash` must be hybrid: the round's height
-/// when the proposal is known, otherwise the next canonical height, the only
-/// height that accepts votes.
-fn pbft_vote_requires_hybrid(state: &crate::NodeState, block_hash: &str) -> bool {
-    let height = state
-        .pbft_engine
-        .round_context(block_hash)
-        .map(|(height, _, _)| height)
-        .unwrap_or_else(|| {
-            state
-                .chain
-                .tip_height()
-                .unwrap_or_default()
-                .saturating_add(1)
-        });
-    common::validator_signature::hybrid_signatures_required(
-        state.config.vote_v4_activation_height,
-        height,
-    )
+/// Whether a PBFT vote for `block_hash` must be verified as hybrid.
+///
+/// The height of the round decides when the proposal is known. A vote does not
+/// name its height, so without the proposal this node assumes the next
+/// canonical one. A node that is behind would then refuse the first hybrid
+/// votes, so a vote that carries an ML-DSA-44 part is verified as hybrid once
+/// an activation is scheduled. It counts only after the round has verified it
+/// again under the rule of its height.
+fn pbft_vote_requires_hybrid(state: &crate::NodeState, block_hash: &str, is_hybrid: bool) -> bool {
+    let activation = state.config.vote_v4_activation_height;
+    let required_at =
+        |height| common::validator_signature::hybrid_signatures_required(activation, height);
+    match state.pbft_engine.round_context(block_hash) {
+        Some((height, _, _)) => required_at(height),
+        None => {
+            let tip = state.chain.tip_height().unwrap_or_default();
+            required_at(tip.saturating_add(1)) || (is_hybrid && activation.is_some())
+        }
+    }
 }
+
+/// Keep a verified vote whose proposal has not arrived. A vote for a block that
+/// is already on the chain is a late or replayed one: it is of no use, and it
+/// must not take the place of a vote for the next block.
+fn keep_early_vote(
+    state: &mut crate::NodeState,
+    block_hash: &str,
+    phase: consensus::pbft::PbftPhase,
+    signature: common::BlockSignature,
+    validators: usize,
+) {
+    if state.chain.has_block(block_hash).unwrap_or(false) {
+        return;
+    }
+    state
+        .pbft_engine
+        .keep_early_vote(block_hash, phase, signature, validators);
+}
+
+/// View, new leader, view-change certificate and leader signature of a
+/// prepared block that is proposed again.
+type Reproposal = (u32, String, Vec<common::ViewChangeVote>, String);
+
+/// The view a proposal is for, and the votes that certify it.
+fn proposed_view<'a>(
+    block: &'a common::Block,
+    reproposal: Option<&'a Reproposal>,
+) -> (u32, &'a [common::ViewChangeVote]) {
+    match reproposal {
+        Some((view, _, certificate, _)) => (*view, certificate),
+        None => (
+            block.header.view_number,
+            &block.header.view_change_certificate,
+        ),
+    }
+}
+
+/// Open the round of a proposal.
+///
+/// The certificate of a later view is verified and raises the durable view
+/// floor first, as the single votes do. If that write fails, the engine has not
+/// moved: the open round stays, and the proposal can be taken again.
+fn open_proposed_round(
+    state: &mut crate::NodeState,
+    block: &common::Block,
+    reproposal: Option<&Reproposal>,
+    authority: consensus::ValidatorSet,
+) -> anyhow::Result<String> {
+    let (view, certificate) = proposed_view(block, reproposal);
+    if view > 0 && state.config.is_validator {
+        let rules = state.pbft_engine.rules();
+        let mut certified = block.header.clone();
+        certified.view_number = view;
+        certified.view_change_certificate = certificate.to_vec();
+        consensus::pbft::verify_view_change_certificate(&certified, &authority, rules)?;
+        let journal = state.chain.pbft_safety_journal()?;
+        for vote in certificate {
+            journal.record_received_view_change(vote, &authority, rules)?;
+        }
+        journal.record_certified_view(block.header.height, &block.header.prev_hash, view)?;
+    }
+    match reproposal {
+        Some((target_view, leader_id, certificate, leader_signature)) => {
+            state.pbft_engine.repropose_prepared(
+                block.clone(),
+                authority,
+                *target_view,
+                leader_id,
+                certificate.clone(),
+                leader_signature,
+            )
+        }
+        None => state.pbft_engine.start_round(block.clone(), authority),
+    }
+}
+
+/// Largest gossip message a node sends or accepts.
+pub(crate) const MAX_GOSSIP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 fn validate_pbft_pre_prepare_block(
     block: &common::Block,
@@ -205,6 +283,8 @@ fn validate_pbft_pre_prepare_block(
     if block.header.view_number > 0 && !crate::block_producer::PBFT_VIEW_CHANGE_READY {
         anyhow::bail!("PBFT replacement leadership is disabled pending safety recovery");
     }
+    // Checked here as well, before any signature of an oversized proposal.
+    block.check_limits()?;
     if block.header.height != tip_height.saturating_add(1) {
         anyhow::bail!("PBFT proposal is not for the next canonical height");
     }
@@ -322,6 +402,36 @@ async fn sign_and_record_commit(
         },
         finalized,
     ))
+}
+
+/// Finalise and apply a block whose COMMIT quorum is already held. A node that
+/// cast no COMMIT of its own (an observer, or a validator whose journal refused
+/// it) may receive no further vote that would do it.
+fn settle_pbft_round(state: &mut crate::NodeState, block_hash: &str) {
+    if !state.pbft_engine.settle(block_hash) {
+        return;
+    }
+    if let Err(error) = apply_finalized_pbft_block(state, block_hash) {
+        tracing::error!(block_hash, error = %error, "Failed to apply finalized PBFT block");
+    }
+}
+
+/// Apply the block after the tip if its round is finalised here but storing it
+/// failed. No further vote arrives for a finalised round, so without this only
+/// block sync could bring the block back.
+fn retry_finalized_pbft_block(state: &mut crate::NodeState) {
+    let Ok(tip) = state.chain.tip_hash() else {
+        return;
+    };
+    let Some(block_hash) = state.pbft_engine.finalised_successor(&tip) else {
+        return;
+    };
+    match apply_finalized_pbft_block(state, &block_hash) {
+        Ok(()) => tracing::warn!(%block_hash, "Applied a finalized PBFT block on a later attempt"),
+        Err(error) => {
+            tracing::error!(%block_hash, %error, "Failed to apply finalized PBFT block again");
+        }
+    }
 }
 
 fn apply_finalized_pbft_block(
@@ -566,8 +676,8 @@ fn transition_persistence_failure_acceptance(
     }
 }
 
-/// [`validate_and_persist_transition_at`] before hybrid activation, for tests
-/// of the classical rules.
+/// Validate and persist a transition before hybrid activation, for tests of
+/// the classical rules.
 #[cfg(test)]
 fn validate_and_persist_transition(
     data_dir: &std::path::Path,
@@ -577,7 +687,7 @@ fn validate_and_persist_transition(
     tip_hash: &str,
     checkpoint: Option<&common::AuthenticatedValidatorSetSnapshot>,
 ) -> anyhow::Result<gossipsub::MessageAcceptance> {
-    validate_and_persist_transition_at(
+    match validate_transition_at(
         data_dir,
         snapshot,
         trusted_bootstrap,
@@ -585,13 +695,25 @@ fn validate_and_persist_transition(
         tip_hash,
         checkpoint,
         None,
-    )
+    )? {
+        Some(transition) => persist_validated_transition(data_dir, transition, None),
+        None => Ok(gossipsub::MessageAcceptance::Ignore),
+    }
 }
 
-/// Validate a gossiped validator-set transition and persist it. Its
-/// signatures follow ADR-017's height rule for the signed
-/// `hybrid_activation_height`.
-fn validate_and_persist_transition_at(
+/// A gossiped transition whose certificate, anchor and prior set are valid.
+struct ValidatedTransition {
+    snapshot: common::AuthenticatedValidatorSetSnapshot,
+    /// The set that signed it, or `None` for the configured checkpoint, which
+    /// is trusted as configured.
+    previous: Option<common::ValidatorSet>,
+    acceptance: gossipsub::MessageAcceptance,
+}
+
+/// Validate a gossiped validator-set transition without recording it. `None`
+/// means it is already recorded for a height that is decided. Its signatures
+/// follow ADR-017's height rule for the signed `hybrid_activation_height`.
+fn validate_transition_at(
     data_dir: &std::path::Path,
     snapshot: common::AuthenticatedValidatorSetSnapshot,
     trusted_bootstrap: &common::ValidatorSet,
@@ -599,7 +721,7 @@ fn validate_and_persist_transition_at(
     tip_hash: &str,
     checkpoint: Option<&common::AuthenticatedValidatorSetSnapshot>,
     hybrid_activation_height: Option<u64>,
-) -> anyhow::Result<gossipsub::MessageAcceptance> {
+) -> anyhow::Result<Option<ValidatedTransition>> {
     let mut is_configured_checkpoint = false;
     let mut exact_checkpoint_acceptance = gossipsub::MessageAcceptance::Accept;
     if let Some(checkpoint) = checkpoint {
@@ -637,13 +759,13 @@ fn validate_and_persist_transition_at(
                 && common::validator_snapshot_certificate_hash(&existing)
                     == common::validator_snapshot_certificate_hash(&snapshot)
             {
-                return Ok(gossipsub::MessageAcceptance::Ignore);
+                return Ok(None);
             }
         }
     }
     crate::validator_set_history::validate_transition_at_tip(&snapshot, tip_height, tip_hash)?;
-    if is_configured_checkpoint {
-        crate::validator_set_history::record_configured_checkpoint(data_dir, &snapshot)?;
+    let previous = if is_configured_checkpoint {
+        None
     } else {
         let previous_height = snapshot.effective_from_height.saturating_sub(1);
         let previous = match checkpoint {
@@ -672,14 +794,96 @@ fn validate_and_persist_transition_at(
             // the deployment bootstrap set may authorize it.
             .unwrap_or_else(|| trusted_bootstrap.clone()),
         };
-        crate::validator_set_history::record_authenticated(
+        snapshot
+            .validate_against(&previous, hybrid_activation_height)
+            .map_err(|error| {
+                crate::validator_set_history::RecordAuthenticatedError::InvalidCertificate(
+                    error.to_string(),
+                )
+            })?;
+        Some(previous)
+    };
+    Ok(Some(ValidatedTransition {
+        snapshot,
+        previous,
+        acceptance: exact_checkpoint_acceptance,
+    }))
+}
+
+fn persist_validated_transition(
+    data_dir: &std::path::Path,
+    transition: ValidatedTransition,
+    hybrid_activation_height: Option<u64>,
+) -> anyhow::Result<gossipsub::MessageAcceptance> {
+    match &transition.previous {
+        Some(previous) => crate::validator_set_history::record_authenticated(
             data_dir,
-            snapshot,
-            &previous,
+            transition.snapshot,
+            previous,
             hybrid_activation_height,
-        )?;
+        )?,
+        None => crate::validator_set_history::record_configured_checkpoint(
+            data_dir,
+            &transition.snapshot,
+        )?,
     }
-    Ok(exact_checkpoint_acceptance)
+    Ok(transition.acceptance)
+}
+
+/// Validate a gossiped validator-set transition against this node's chain,
+/// record it, and follow the new set. The caller holds the state write lock
+/// throughout, so this validator cannot sign COMMIT for a block under the
+/// superseded set in between.
+pub(crate) fn install_gossiped_transition(
+    state: &mut crate::NodeState,
+    snapshot: common::AuthenticatedValidatorSetSnapshot,
+    checkpoint: Option<&common::AuthenticatedValidatorSetSnapshot>,
+) -> anyhow::Result<gossipsub::MessageAcceptance> {
+    let tip_height = state
+        .chain
+        .tip_height()
+        .map_err(crate::validator_set_history::RecordAuthenticatedError::persistence)?;
+    let tip_hash = state
+        .chain
+        .tip_hash()
+        .map_err(crate::validator_set_history::RecordAuthenticatedError::persistence)?;
+    let hybrid_activation_height = state.config.vote_v4_activation_height;
+    let Some(transition) = validate_transition_at(
+        &state.config.data_dir,
+        snapshot,
+        &state.validator_set_bootstrap,
+        tip_height,
+        &tip_hash,
+        checkpoint,
+        hybrid_activation_height,
+    )?
+    else {
+        return Ok(gossipsub::MessageAcceptance::Ignore);
+    };
+    if let Some(reason) = state
+        .transition_conflict(&transition.snapshot, false)
+        .map_err(crate::validator_set_history::RecordAuthenticatedError::persistence)?
+    {
+        // The relaying peer cannot know what this validator signed.
+        tracing::warn!(
+            effective_from_height = transition.snapshot.effective_from_height,
+            %reason,
+            "Ignored a gossiped validator-set transition"
+        );
+        return Ok(gossipsub::MessageAcceptance::Ignore);
+    }
+    let recorded = transition.snapshot.clone();
+    let acceptance =
+        persist_validated_transition(&state.config.data_dir, transition, hybrid_activation_height)?;
+    // Whatever the peer's copy is worth: an alternate witness of the configured
+    // checkpoint is not passed on, but the checkpoint itself is now recorded.
+    state
+        .follow_recorded_transition(&recorded)
+        .map_err(|error| {
+            tracing::error!("{error:#}");
+            crate::validator_set_history::RecordAuthenticatedError::persistence(error)
+        })?;
+    Ok(acceptance)
 }
 
 /// Combined P2P behaviour.
@@ -738,7 +942,7 @@ impl P2PNode {
                     .heartbeat_interval(gossipsub_heartbeat_interval())
                     .validate_messages()
                     .validation_mode(gossipsub::ValidationMode::Strict)
-                    .max_transmit_size(4 * 1024 * 1024)
+                    .max_transmit_size(MAX_GOSSIP_MESSAGE_BYTES)
                     .message_id_fn(message_id_fn)
                     .build()
                     .map_err(std::io::Error::other)?;
@@ -1363,7 +1567,7 @@ impl P2PNode {
                                 // synchronous history replacement with reorg
                                 // adoption, which holds the state write guard
                                 // through journal commit.
-                                let s = state.read().await;
+                                let mut s = state.write().await;
                                 let checkpoint =
                                     match crate::validator_set_history::checkpoint_from_env() {
                                         Ok(checkpoint) => checkpoint,
@@ -1378,23 +1582,11 @@ impl P2PNode {
                                             continue;
                                         }
                                     };
-                                (|| -> anyhow::Result<gossipsub::MessageAcceptance> {
-                                    let tip_height = s.chain.tip_height().map_err(
-                                        crate::validator_set_history::RecordAuthenticatedError::persistence,
-                                    )?;
-                                    let tip_hash = s.chain.tip_hash().map_err(
-                                        crate::validator_set_history::RecordAuthenticatedError::persistence,
-                                    )?;
-                                    validate_and_persist_transition_at(
-                                        &s.config.data_dir,
-                                        snapshot,
-                                        &s.validator_set_bootstrap,
-                                        tip_height,
-                                        &tip_hash,
-                                        checkpoint.as_ref(),
-                                        s.config.vote_v4_activation_height,
-                                    )
-                                })()
+                                install_gossiped_transition(
+                                    &mut s,
+                                    snapshot,
+                                    checkpoint.as_ref(),
+                                )
                             };
                             match persistence {
                                 Ok(acceptance) => {
@@ -1403,14 +1595,6 @@ impl P2PNode {
                                         admission_store
                                             .record_transition_certified_batch(&snapshot_addresses)
                                             .await;
-                                        {
-                                            let mut s = state.write().await;
-                                            if let Err(error) =
-                                                s.refresh_runtime_validator_set_from_certified_history()
-                                            {
-                                                tracing::warn!(%error, "Failed to refresh runtime validator set after transition gossip");
-                                            }
-                                        }
                                         if let Err(error) =
                                             crate::consensus_admission::try_activate_candidate_validator(&state)
                                                 .await
@@ -1870,16 +2054,28 @@ impl P2PNode {
                                             );
                                             continue;
                                         }
-                                        // Vote lock: at most one proposal per height. A second,
-                                        // different proposal at an already-open height is
+                                        // Vote lock: at most one proposal per height and view. A
+                                        // second, different proposal at an already-open height is
                                         // rejected so this validator never votes twice and two
-                                        // proposals can never both reach quorum.
+                                        // proposals can never both reach quorum. The exception is
+                                        // a proposal that proves, with its 2f+1 view-change votes,
+                                        // that the fleet left the open round's view: it may arrive
+                                        // before the single votes do, and gossip delivers it once.
                                         let incoming_hash = block.hash();
                                         if let Some((locked_hash, phase)) = s
                                             .pbft_engine
                                             .non_terminal_round_at_height(block.header.height)
                                         {
-                                            if locked_hash != incoming_hash {
+                                            let (view, certificate) =
+                                                proposed_view(&block, reproposal.as_ref());
+                                            if locked_hash != incoming_hash
+                                                && !s.pbft_engine.certificate_ends_open_rounds(
+                                                    &block.header,
+                                                    view,
+                                                    certificate,
+                                                    &vs.clone().into(),
+                                                )
+                                            {
                                                 tracing::warn!(
                                                     peer = %peer_id,
                                                     height = block.header.height,
@@ -1904,9 +2100,10 @@ impl P2PNode {
                                                 .round_context(&incoming_hash)
                                                 .map(|(_, _, view)| view)
                                                 .unwrap_or(block.header.view_number);
-                                            if reproposal
-                                                .as_ref()
-                                                .is_none_or(|(target_view, _, _, _)| *target_view <= active_view)
+                                            if locked_hash == incoming_hash
+                                                && reproposal
+                                                    .as_ref()
+                                                    .is_none_or(|(target_view, _, _, _)| *target_view <= active_view)
                                             {
                                                 peer_scores.record_valid_message(&peer_id);
                                                 report_validation_result(
@@ -1920,42 +2117,12 @@ impl P2PNode {
                                         }
                                         // Header validation and PBFT quorum use the
                                         // same authenticated authority snapshot.
-                                        let start_result = (|| -> anyhow::Result<String> {
-                                            if let Some((target_view, leader_id, certificate, leader_signature)) = &reproposal {
-                                                let authority: consensus::ValidatorSet = vs.clone().into();
-                                                if s.config.is_validator {
-                                                    let journal = s.chain.pbft_safety_journal()?;
-                                                    for vote in certificate {
-                                                        journal.record_received_view_change(
-                                                            vote,
-                                                            &authority,
-                                                            s.pbft_engine.rules(),
-                                                        )?;
-                                                    }
-                                                }
-                                                s.pbft_engine.repropose_prepared(
-                                                    block.clone(),
-                                                    authority,
-                                                    *target_view,
-                                                    leader_id,
-                                                    certificate.clone(),
-                                                    leader_signature,
-                                                )
-                                            } else {
-                                                if block.header.view_number > 0 && s.config.is_validator {
-                                                    let journal = s.chain.pbft_safety_journal()?;
-                                                    let authority: consensus::ValidatorSet = vs.clone().into();
-                                                    for vote in &block.header.view_change_certificate {
-                                                        journal.record_received_view_change(
-                                                            vote,
-                                                            &authority,
-                                                            s.pbft_engine.rules(),
-                                                        )?;
-                                                    }
-                                                }
-                                                s.pbft_engine.start_round(block.clone(), vs.clone().into())
-                                            }
-                                        })();
+                                        let start_result = open_proposed_round(
+                                            &mut s,
+                                            &block,
+                                            reproposal.as_ref(),
+                                            vs.clone().into(),
+                                        );
                                         if let Err(error) = start_result {
                                             tracing::warn!(
                                                 peer = %peer_id,
@@ -2041,12 +2208,13 @@ impl P2PNode {
                                                     }
                                             }
                                         }
+                                        settle_pbft_round(&mut s, &incoming_hash);
                                         }
                                     }
                                     common::GossipMessage::PbftPrepare { block_hash, validator_id, signature, pq_signature } => {
                                         let require_hybrid = {
                                             let s = state.read().await;
-                                            pbft_vote_requires_hybrid(&s, &block_hash)
+                                            pbft_vote_requires_hybrid(&s, &block_hash, pq_signature.is_some())
                                         };
                                         let validation = match validate_pbft_phase_message(
                                             &vs_snapshot,
@@ -2137,7 +2305,15 @@ impl P2PNode {
                                             &block_hash,
                                             &sig,
                                         );
-                                        if let Ok(true) = s.pbft_engine.prepare(&block_hash, &validator_id, sig) {
+                                        if s.pbft_engine.round_context(&block_hash).is_none() {
+                                            keep_early_vote(
+                                                &mut s,
+                                                &block_hash,
+                                                consensus::pbft::PbftPhase::Prepare,
+                                                sig,
+                                                vs_snapshot.validators.len(),
+                                            );
+                                        } else if let Ok(true) = s.pbft_engine.prepare(&block_hash, &validator_id, sig) {
                                             if s.config.is_validator {
                                                 if let Ok(Some(signing_keys)) = s.config.validator_signing_keys() {
                                                     let our_id = s.config.node_id.clone();
@@ -2157,12 +2333,13 @@ impl P2PNode {
                                                     }
                                                 }
                                             }
+                                            settle_pbft_round(&mut s, &block_hash);
                                         }
                                     }
                                     common::GossipMessage::PbftCommit { block_hash, validator_id, signature, pq_signature } => {
                                         let require_hybrid = {
                                             let s = state.read().await;
-                                            pbft_vote_requires_hybrid(&s, &block_hash)
+                                            pbft_vote_requires_hybrid(&s, &block_hash, pq_signature.is_some())
                                         };
                                         let validation = match validate_pbft_phase_message(
                                             &vs_snapshot,
@@ -2253,7 +2430,15 @@ impl P2PNode {
                                             &block_hash,
                                             &sig,
                                         );
-                                        if let Ok(true) = s.pbft_engine.commit(&block_hash, &validator_id, sig) {
+                                        if s.pbft_engine.round_context(&block_hash).is_none() {
+                                            keep_early_vote(
+                                                &mut s,
+                                                &block_hash,
+                                                consensus::pbft::PbftPhase::Commit,
+                                                sig,
+                                                vs_snapshot.validators.len(),
+                                            );
+                                        } else if let Ok(true) = s.pbft_engine.commit(&block_hash, &validator_id, sig) {
                                             // Finalized!
                                             tracing::info!("[PBFT] Block {} finalised by quorum", &block_hash[..12]);
                                             if let Some(final_block) = s.pbft_engine.get_finalised_block(&block_hash) {
@@ -2356,6 +2541,7 @@ impl P2PNode {
                     let mut s = state.write().await;
                     s.p2p_status.peers = peers;
                     s.p2p_status.protocols = vec!["Identify".into(), "Ping".into(), "Kademlia".into()];
+                    retry_finalized_pbft_block(&mut s);
                 }
 
                 // ── Identify Storage Responsibility (Sharding) ───────────────
@@ -3223,6 +3409,50 @@ mod tests {
     }
 
     #[test]
+    fn validate_pbft_pre_prepare_rejects_a_block_over_the_limits() {
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        let validator_set = common::ValidatorSet::new(vec![validator("node-pbft", &signing_key)]);
+        let tip_hash = common::Block::genesis().hash();
+        let now = chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap();
+        let revocation = |reason_len: usize| common::Transaction::Revoke {
+            package_canonical: "npm:limit@1.0.0".into(),
+            reason: "r".repeat(reason_len),
+            revoked_by: "node-pbft".into(),
+            evidence_hash: "ab".repeat(32),
+        };
+        let validate = |transactions: Vec<common::Transaction>| {
+            let mut block = common::Block::genesis();
+            block.header.height = 1;
+            block.header.prev_hash = tip_hash.clone();
+            block.header.merkle_root = common::merkle_root(&transactions);
+            block.header.proposer_id = "node-pbft".into();
+            block.header.timestamp = now;
+            block.header.validator_set_hash = common::canonical_validator_set_hash(&validator_set);
+            block.transactions = transactions;
+            let tip_timestamp = now - chrono::Duration::seconds(1);
+            validate_pbft_pre_prepare_block(
+                &block,
+                &validator_set,
+                0,
+                &tip_hash,
+                tip_timestamp,
+                now,
+            )
+        };
+        validate(vec![revocation(1); common::MAX_TXS_PER_BLOCK]).expect("a full block is valid");
+        for transactions in [
+            vec![revocation(1); common::MAX_TXS_PER_BLOCK + 1],
+            vec![revocation(common::MAX_BLOCK_BYTES)],
+        ] {
+            let error = validate(transactions).unwrap_err().to_string();
+            assert!(
+                error.contains("limit") || error.contains("more than"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn validate_pbft_pre_prepare_rejects_backdated_and_future_timestamps() {
         let signing_key = SigningKey::from_bytes(&[10u8; 32]);
         let validator_set = common::ValidatorSet::new(vec![validator("node-time", &signing_key)]);
@@ -3540,6 +3770,297 @@ mod tests {
         let _ = task_b.await;
 
         Ok(())
+    }
+
+    /// Four validators, and the proposal the selected proposer makes on the
+    /// genesis block in `view`, certified when `view` > 0.
+    fn four_validator_proposal(
+        view: u32,
+    ) -> (common::ValidatorSet, Vec<SigningKey>, common::Block) {
+        let keys: Vec<_> = (1u8..=4)
+            .map(|seed| SigningKey::from_bytes(&[seed; 32]))
+            .collect();
+        let set = common::ValidatorSet::new(
+            keys.iter()
+                .enumerate()
+                .map(|(index, key)| validator(&format!("v{index}"), key))
+                .collect(),
+        );
+        let parent = common::Block::genesis().hash();
+        let candidates: Vec<_> = set
+            .validators
+            .iter()
+            .map(|member| consensus::vrf::VrfValidator {
+                id: member.id.clone(),
+                pubkey: member.pubkey.clone(),
+                vrf_output: None,
+                vrf_proof: None,
+            })
+            .collect();
+        let ranking = consensus::vrf::rank_proposers(&candidates, &parent);
+        let certificate = if view == 0 {
+            Vec::new()
+        } else {
+            keys.iter()
+                .take(3)
+                .enumerate()
+                .map(|(index, key)| {
+                    let mut vote = common::ViewChangeVote {
+                        height: 1,
+                        prev_hash: parent.clone(),
+                        new_view: view,
+                        validator_id: format!("v{index}"),
+                        prepared: None,
+                        signature: String::new(),
+                    };
+                    vote.signature =
+                        hex::encode(key.sign(vote.signing_message().as_bytes()).to_bytes());
+                    vote
+                })
+                .collect()
+        };
+        let block = common::Block {
+            header: common::BlockHeader {
+                height: 1,
+                prev_hash: parent,
+                merkle_root: common::merkle_root(&[]),
+                proposer_id: ranking[view as usize].clone(),
+                timestamp: chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0)
+                    .expect("whole seconds"),
+                validator_set_hash: common::canonical_validator_set_hash(&set),
+                vrf_output: None,
+                vrf_proof: None,
+                view_number: view,
+                view_change_certificate: certificate,
+                status_root: None,
+            },
+            transactions: Vec::new(),
+            pbft_signatures: Vec::new(),
+        };
+        (set, keys, block)
+    }
+
+    /// Two connected nodes. `messages` go out from the first one in order;
+    /// returns once `done` holds for the second one's state.
+    async fn gossip_to_peer(
+        state_b: crate::SharedState,
+        messages: Vec<common::GossipMessage>,
+        done: impl Fn(&crate::NodeState) -> bool,
+    ) -> anyhow::Result<()> {
+        let listen_addr_a = reserve_listen_addr();
+        let listen_addr_b = reserve_listen_addr();
+        let (node_a, handle_a) = P2PNode::new(&listen_addr_a)?;
+        let (node_b, _handle_b) = P2PNode::new(&listen_addr_b)?;
+        let bootstrap = state_b.read().await.validator_set_bootstrap.clone();
+        let state_a = make_test_state(bootstrap).await?;
+        let task_a = tokio::spawn(node_a.run(
+            state_a,
+            crate::events::new_event_bus(),
+            crate::consensus_admission::AttestationStore::new(),
+        ));
+        let task_b = tokio::spawn(node_b.run(
+            state_b.clone(),
+            crate::events::new_event_bus(),
+            crate::consensus_admission::AttestationStore::new(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        handle_a
+            .sender
+            .send(P2PCommand::Dial {
+                addr: listen_addr_b.parse()?,
+            })
+            .await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for message in messages {
+            handle_a
+                .sender
+                .send(P2PCommand::Broadcast {
+                    topic: "creg/v1/blocks".into(),
+                    data: serde_json::to_vec(&message)?,
+                })
+                .await?;
+        }
+        let reached = tokio::time::timeout(Duration::from_secs(10), async {
+            while !done(&*state_b.read().await) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        task_a.abort();
+        task_b.abort();
+        reached.map_err(|_| anyhow::anyhow!("the peer never reached the expected state"))
+    }
+
+    /// The proposal of a certified view proves, with the 2f+1 votes in its
+    /// header, that the fleet left the view this node still has a round open
+    /// for. Gossip delivers it once, so refusing it strands the node.
+    #[tokio::test]
+    async fn a_certified_proposal_is_accepted_before_the_view_change_votes() -> anyhow::Result<()> {
+        let (set, _, old) = four_validator_proposal(0);
+        let (_, _, next) = four_validator_proposal(1);
+        let next_hash = next.hash();
+        let state = make_test_state(set.clone()).await?;
+        state
+            .write()
+            .await
+            .pbft_engine
+            .start_round(old, set.into())?;
+
+        gossip_to_peer(
+            state,
+            vec![common::GossipMessage::PbftPrePrepare { block: next }],
+            |state| {
+                state
+                    .pbft_engine
+                    .non_terminal_round_at_height(1)
+                    .is_some_and(|(hash, _)| hash == next_hash)
+            },
+        )
+        .await
+    }
+
+    /// The engine must not move to a view whose durable floor was not written:
+    /// after a restart the validator could vote in the old view again.
+    #[tokio::test]
+    async fn a_failed_view_floor_write_keeps_the_open_round() -> anyhow::Result<()> {
+        let (set, keys, old) = four_validator_proposal(0);
+        let (_, _, next) = four_validator_proposal(1);
+        let (old_hash, parent) = (old.hash(), old.header.prev_hash.clone());
+        let state = make_test_state(set.clone()).await?;
+        let mut state = state.write().await;
+        state.config.is_validator = true;
+        state.chain.initialize_pbft_safety_journal(
+            &parent,
+            "v0",
+            &hex::encode(keys[0].verifying_key().to_bytes()),
+        )?;
+        state.pbft_engine.start_round(old, set.clone().into())?;
+        state
+            .chain
+            .pbft_safety_journal()?
+            .corrupt_view_floor(1, &parent);
+
+        assert!(open_proposed_round(&mut state, &next, None, set.into()).is_err());
+        assert!(state.pbft_engine.round_context(&next.hash()).is_none());
+        assert_eq!(
+            state
+                .pbft_engine
+                .non_terminal_round_at_height(1)
+                .map(|(hash, _)| hash),
+            Some(old_hash)
+        );
+        Ok(())
+    }
+
+    /// A node that finalised a block but failed to store it gets no further
+    /// vote for it. It must try again by itself.
+    #[tokio::test]
+    async fn a_finalized_block_that_was_not_stored_is_applied_later() -> anyhow::Result<()> {
+        let (set, keys, block) = four_validator_proposal(0);
+        let hash = block.hash();
+        let state = make_test_state(set.clone()).await?;
+        {
+            let engine = &mut state.write().await.pbft_engine;
+            engine.start_round(block, set.into())?;
+            for phase in ["prepare", "commit"] {
+                for (index, key) in keys.iter().take(3).enumerate() {
+                    let id = format!("v{index}");
+                    let vote = common::BlockSignature {
+                        validator_id: id.clone(),
+                        pubkey: hex::encode(key.verifying_key().to_bytes()),
+                        signature: pbft_phase_signature(phase, &hash, key),
+                        pq_signature: None,
+                    };
+                    match phase {
+                        "prepare" => engine.prepare(&hash, &id, vote)?,
+                        _ => engine.commit(&hash, &id, vote)?,
+                    };
+                }
+            }
+            assert!(engine.get_finalised_block(&hash).is_some());
+        }
+        gossip_to_peer(state, Vec::new(), |state| {
+            state.chain.tip_hash().is_ok_and(|tip| tip == hash)
+        })
+        .await
+    }
+
+    /// A vote does not name its height, so a node that is a block behind must
+    /// not apply the rule before the activation to the first hybrid votes.
+    #[tokio::test]
+    async fn a_hybrid_vote_without_its_proposal_is_verified_as_hybrid() -> anyhow::Result<()> {
+        let (set, _, block) = four_validator_proposal(0);
+        let state = make_test_state(set.clone()).await?;
+        let mut state = state.write().await;
+        let unknown = "ab".repeat(32);
+
+        assert!(!pbft_vote_requires_hybrid(&state, &unknown, true));
+        state.config.vote_v4_activation_height = Some(2);
+        assert!(pbft_vote_requires_hybrid(&state, &unknown, true));
+        assert!(!pbft_vote_requires_hybrid(&state, &unknown, false));
+        // The height of a known proposal decides, whatever the vote carries.
+        let known = state.pbft_engine.start_round(block, set.into())?;
+        assert!(!pbft_vote_requires_hybrid(&state, &known, true));
+        // From the activation on, a classical vote is refused as before.
+        state.config.vote_v4_activation_height = Some(1);
+        assert!(pbft_vote_requires_hybrid(&state, &unknown, false));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_vote_for_a_block_on_the_chain_is_not_kept() -> anyhow::Result<()> {
+        let (set, keys, _) = four_validator_proposal(0);
+        let state = make_test_state(set).await?;
+        let mut state = state.write().await;
+        let committed = state.chain.tip_hash()?;
+        let mut keep = |hash: &str| {
+            let vote = common::BlockSignature {
+                validator_id: "v0".into(),
+                pubkey: hex::encode(keys[0].verifying_key().to_bytes()),
+                signature: pbft_phase_signature("commit", hash, &keys[0]),
+                pq_signature: None,
+            };
+            keep_early_vote(
+                &mut state,
+                hash,
+                consensus::pbft::PbftPhase::Commit,
+                vote,
+                4,
+            );
+            state.pbft_engine.early_vote_count()
+        };
+        assert_eq!(keep(&committed), 0);
+        assert_eq!(keep(&"ab".repeat(32)), 1);
+        Ok(())
+    }
+
+    /// Votes that overtake their proposal still finalise it, also on a node
+    /// that casts no vote of its own.
+    #[tokio::test]
+    async fn votes_received_before_the_proposal_finalise_the_block() -> anyhow::Result<()> {
+        let (set, keys, block) = four_validator_proposal(0);
+        let hash = block.hash();
+        let mut messages = Vec::new();
+        for (index, key) in keys.iter().take(3).enumerate() {
+            messages.push(common::GossipMessage::PbftCommit {
+                block_hash: hash.clone(),
+                validator_id: format!("v{index}"),
+                signature: pbft_phase_signature("commit", &hash, key),
+                pq_signature: None,
+            });
+            messages.push(common::GossipMessage::PbftPrepare {
+                block_hash: hash.clone(),
+                validator_id: format!("v{index}"),
+                signature: pbft_phase_signature("prepare", &hash, key),
+                pq_signature: None,
+            });
+        }
+        messages.push(common::GossipMessage::PbftPrePrepare { block });
+
+        gossip_to_peer(make_test_state(set).await?, messages, |state| {
+            state.chain.tip_hash().is_ok_and(|tip| tip == hash)
+        })
+        .await
     }
 
     #[tokio::test]

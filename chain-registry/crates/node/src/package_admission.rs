@@ -46,6 +46,9 @@ pub struct AdmissionReceipt {
 #[derive(Debug)]
 pub enum AdmissionError {
     InvalidPackageId(String),
+    /// The request could not be written into a block
+    /// ([`MAX_PUBLISH_REQUEST_BYTES`]).
+    RequestTooLarge(String),
     InvalidPublisherSignature(String),
     Publisher(PublisherAdmissionError),
     Scanner(crate::admission_scan::AdmissionScanError),
@@ -64,6 +67,7 @@ impl std::fmt::Display for AdmissionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidPackageId(message)
+            | Self::RequestTooLarge(message)
             | Self::InvalidPublisherSignature(message)
             | Self::AlreadyVerified(message)
             | Self::Revoked(message)
@@ -99,6 +103,13 @@ impl std::fmt::Display for PublisherAdmissionError {
 }
 
 impl std::error::Error for PublisherAdmissionError {}
+
+/// Largest publish request a node accepts, as JSON. Most of it ends up in the
+/// block, together with the votes and the approval certificate, which take
+/// about 6.5 KB per validator. A package that is quarantined at once is written
+/// twice into the same block. At a quarter of the block, the largest request
+/// still fits that way with about 20 validators.
+pub const MAX_PUBLISH_REQUEST_BYTES: usize = common::MAX_BLOCK_BYTES / 4;
 
 /// How far in the future a publisher proof may be issued.
 pub const MAX_PUBLISHER_PROOF_CLOCK_SKEW_SECS: i64 = 300;
@@ -378,12 +389,25 @@ pub fn update_performance_scores(
     }
 }
 
+fn ensure_fits_into_a_block(request: &PublishRequest) -> Result<(), AdmissionError> {
+    let bytes = serde_json::to_vec(request)
+        .map_err(|error| AdmissionError::InvalidPackageId(error.to_string()))?
+        .len();
+    if bytes > MAX_PUBLISH_REQUEST_BYTES {
+        return Err(AdmissionError::RequestTooLarge(format!(
+            "publish request takes {bytes} bytes; the limit is {MAX_PUBLISH_REQUEST_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn admit_publish_request(
     state: &SharedState,
     request: PublishRequest,
     options: AdmissionOptions,
 ) -> Result<AdmissionReceipt, AdmissionError> {
     validate_package_id(&request)?;
+    ensure_fits_into_a_block(&request)?;
     // G-06 invite-only publishing: check the allowlist first, before any
     // download, IPFS fetch, scan or chain read, so a non-listed publisher
     // costs a node nothing. The advertised key is authenticated later by the
@@ -866,7 +890,8 @@ pub async fn precheck_p2p_submission(
     state: &SharedState,
     request: &PublishRequest,
 ) -> P2pSubmissionPrecheck {
-    if let Err(err) = validate_package_id(request) {
+    if let Err(err) = validate_package_id(request).and_then(|()| ensure_fits_into_a_block(request))
+    {
         return P2pSubmissionPrecheck::Reject(err.to_string());
     }
     if request.content_hash.len() != 64
@@ -1884,6 +1909,43 @@ rule TestMaliciousPayload {{
             )
         ));
         assert!(!state.read().await.pending_pool.contains("npm:test@1.0.0"));
+        Ok(())
+    }
+
+    /// Such a package could pass every check and then never fit into a block.
+    #[tokio::test]
+    async fn admission_rejects_a_request_too_large_for_a_block() -> anyhow::Result<()> {
+        let _guard = env_lock().lock().await;
+        let _legacy = EnvRestore::set("CREG_ALLOW_LEGACY_PUBLISHER_PROOF", "true");
+        let rules = tempfile::tempdir()?;
+        write_rules(rules.path(), 5)?;
+        let _rules = EnvRestore::set("CREG_YARA_RULES_DIR", rules.path().display().to_string());
+        let payload = make_tarball("index.js", "console.log('safe');")?;
+        let ipfs_url = spawn_mock_ipfs(payload.clone(), StatusCode::OK).await;
+        let (state, _tempdir) = make_test_state(1, ipfs_url).await?;
+        // The manifest is not covered by the legacy publisher signature.
+        let request_of = |bytes: usize| {
+            let mut request = signed_request(&payload, common::sha256_hex(&payload), "bafybig");
+            request.manifest.description = Some(String::new());
+            let base = serde_json::to_vec(&request).unwrap().len();
+            request.manifest.description = Some("d".repeat(bytes - base));
+            request
+        };
+        let too_large = request_of(MAX_PUBLISH_REQUEST_BYTES + 1);
+
+        let precheck = precheck_p2p_submission(&state, &too_large).await;
+        assert!(
+            matches!(&precheck, P2pSubmissionPrecheck::Reject(reason) if reason.contains("limit")),
+            "{precheck:?}"
+        );
+        let error = admit_for_test(&state, too_large).await.unwrap_err();
+        assert!(
+            matches!(error, AdmissionError::RequestTooLarge(_)),
+            "{error}"
+        );
+        admit_for_test(&state, request_of(MAX_PUBLISH_REQUEST_BYTES))
+            .await
+            .map_err(anyhow::Error::from)?;
         Ok(())
     }
 

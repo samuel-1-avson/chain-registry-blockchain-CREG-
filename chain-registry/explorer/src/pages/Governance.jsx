@@ -51,6 +51,16 @@ function VoteBar({ yea, nay, abstain, quorum }) {
   )
 }
 
+/* ── When a queued proposal can be executed ────────────────────────────────── */
+function ExecutionWindow({ executeAfter, expiresAt }) {
+  const show = (seconds) => new Date(seconds * 1000).toLocaleString()
+  const now = Date.now() / 1000
+  let text = `Can be executed from ${show(executeAfter)}`
+  if (now > expiresAt) text = `Expired on ${show(expiresAt)}`
+  else if (now >= executeAfter) text = `Can be executed until ${show(expiresAt)}`
+  return <span style={{ color: 'var(--text-tertiary)' }}>{text}</span>
+}
+
 /* ── Proposal card ─────────────────────────────────────────────────────────── */
 function ProposalCard({ proposal }) {
   const p = proposal
@@ -91,6 +101,9 @@ function ProposalCard({ proposal }) {
             <Hash value={p.proposer || p.author} start={6} end={4} />
           </Link>
         </div>
+        {p.status === 'queued' && p.execute_after && (
+          <ExecutionWindow executeAfter={p.execute_after} expiresAt={p.expires_at} />
+        )}
         {p.execution_block && (
           <span style={{ color: 'var(--text-tertiary)' }}>
             Execute at: <Link to={`/block/${p.execution_block}`} style={{ color: 'var(--accent-primary-light)' }}>#{p.execution_block}</Link>
@@ -146,6 +159,7 @@ export default function Governance() {
   // Aggregate stats
   const all = data?.proposals || (Array.isArray(data) ? data : [])
   const active = all.filter((p) => p.status === 'active').length
+  const queued = all.filter((p) => p.status === 'queued').length
   const passed = all.filter((p) => p.status === 'passed' || p.status === 'executed').length
   const totalVotes = all.reduce((s, p) => s + (p.votes_yea ?? 0) + (p.votes_nay ?? 0) + (p.votes_abstain ?? 0), 0)
 
@@ -166,6 +180,7 @@ export default function Governance() {
       <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 'var(--space-4)' }}>
         <GovStat label="Total proposals" value={formatNumber(all.length)} />
         <GovStat label="Active" value={formatNumber(active)} hint="awaiting votes" />
+        <GovStat label="Queued" value={formatNumber(queued)} hint="approved, not executed yet" />
         <GovStat label="Passed" value={formatNumber(passed)} />
         <GovStat label="Total votes cast" value={formatNumber(totalVotes)} />
       </section>

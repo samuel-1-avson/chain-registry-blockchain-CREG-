@@ -15,7 +15,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use alloy::{
     network::EthereumWallet,
-    primitives::{keccak256, Address, Bytes, B256, U256},
+    primitives::{keccak256, Address, Bytes, TxHash, B256, U256},
     providers::{Provider, ProviderBuilder},
     signers::{local::PrivateKeySigner, Signer},
     sol,
@@ -29,6 +29,7 @@ use anyhow::Context;
 use chain_registry_secrets::{HotKeyRole, SecretsProvider};
 use common::crypto::{PublicKey, Signature, SignatureScheme, VerifyMode};
 
+mod l1_approval;
 mod pq_enrollment;
 
 pub(crate) const TOPIC: &str = "creg/v1/admission-attestations";
@@ -44,6 +45,9 @@ const ADMISSION_STATE_FILE: &str = "validator-admission-state.json";
 const DEFAULT_ADMISSION_POLL_SECS: u64 = 3;
 const SUBMITTER_STAGGER_SECS: i64 = 30;
 const PENDING_TX_GRACE_SECS: i64 = 120;
+/// Transactions followed per applicant. Peers can add to them, so they are
+/// bounded; an approval beyond the bound is still found from L1 events.
+const MAX_TX_RECORDS_PER_APPLICANT: usize = 16;
 const MIN_SUBMIT_BALANCE_WEI: u128 = 10_000_000_000_000; // 0.00001 ETH
 
 // ─── Contract interface (read + submit) ───────────────────────────────────────
@@ -254,12 +258,30 @@ pub struct L1TxRecord {
     pub nonce: String,
     pub validator_set_epoch: String,
     pub tx_hash: String,
+    /// `submitted`, `confirmed` (this node read the approval on the L1),
+    /// `reverted`, or `rejected` (mined, but not this applicant's approval).
     pub status: String,
     pub submitter: String,
     pub submitted_at_ms: i64,
     pub confirmed_at_ms: Option<i64>,
     pub confirmed_block: Option<u64>,
     pub last_error: Option<String>,
+}
+
+impl L1TxRecord {
+    fn key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.applicant.to_ascii_lowercase(),
+            self.nonce.to_ascii_lowercase(),
+            self.validator_set_epoch.to_ascii_lowercase()
+        )
+    }
+
+    fn is_for(&self, applicant: &str, nonce: U256) -> bool {
+        self.applicant.eq_ignore_ascii_case(applicant)
+            && self.nonce.eq_ignore_ascii_case(&format!("0x{nonce:x}"))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, utoipa::ToSchema)]
@@ -459,6 +481,8 @@ struct StoreData {
     cached_l1: CachedL1Snapshot,
     signer_override: Option<Option<chain_registry_secrets::SecretString>>,
     finality_lag_override: Option<u64>,
+    /// Approvals found on the L1 and unfinished searches; see `l1_approval`.
+    approval_lookups: HashMap<String, l1_approval::ApprovalLookup>,
     /// ADR-017 key enrollment candidate (next validator-set hash) and when
     /// this node first saw it unchanged; see `pq_enrollment`.
     pq_enrollment_watch: Option<(String, i64)>,
@@ -710,18 +734,126 @@ impl AttestationStore {
     }
 
     async fn latest_confirmed_tx_record(&self, applicant: &str, nonce: U256) -> Option<L1TxRecord> {
-        let applicant_lc = applicant.to_ascii_lowercase();
-        let nonce_hex = format!("0x{:x}", nonce);
         let g = self.inner.lock().await;
         g.tx_records
             .values()
-            .filter(|rec| {
-                rec.applicant.eq_ignore_ascii_case(&applicant_lc)
-                    && rec.nonce.eq_ignore_ascii_case(&nonce_hex)
-                    && rec.status == "confirmed"
-            })
+            .filter(|rec| rec.is_for(applicant, nonce) && rec.status == "confirmed")
             .max_by_key(|rec| rec.confirmed_block.unwrap_or(0))
             .cloned()
+    }
+
+    async fn submitted_tx_records(&self, applicant: &str, nonce: U256) -> Vec<L1TxRecord> {
+        let g = self.inner.lock().await;
+        g.tx_records
+            .values()
+            .filter(|rec| rec.is_for(applicant, nonce) && rec.status == "submitted")
+            .cloned()
+            .collect()
+    }
+
+    /// Follows a transaction that a peer says approves an application.
+    ///
+    /// The notice only says where to look, so it never replaces a transaction
+    /// this node already follows. It also keeps the time of the first notice:
+    /// otherwise one validator could hold back every other submitter by
+    /// repeating false notices.
+    async fn follow_tx_notice(&self, mut notice: L1TxRecord) -> bool {
+        let key = notice.key();
+        let mut g = self.inner.lock().await;
+        let mut known = 0;
+        for record in g.tx_records.values() {
+            if record.applicant.eq_ignore_ascii_case(&notice.applicant) {
+                if record.status == "confirmed" && record.nonce.eq_ignore_ascii_case(&notice.nonce)
+                {
+                    return false;
+                }
+                known += 1;
+            }
+        }
+        match g.tx_records.get(&key) {
+            Some(record) if record.status == "submitted" => return false,
+            Some(record) => notice.submitted_at_ms = record.submitted_at_ms,
+            None if known >= MAX_TX_RECORDS_PER_APPLICANT => return false,
+            None => {}
+        }
+        g.tx_records.insert(key, notice);
+        self.persist_locked(&g);
+        true
+    }
+
+    /// Stops following a transaction that did not approve its application.
+    async fn close_tx_record(&self, record: &L1TxRecord, status: &str) {
+        let mut g = self.inner.lock().await;
+        let Some(stored) = g
+            .tx_records
+            .get_mut(&record.key())
+            .filter(|stored| stored.tx_hash == record.tx_hash)
+        else {
+            return;
+        };
+        tracing::warn!(
+            applicant = %record.applicant,
+            tx_hash = %record.tx_hash,
+            status,
+            "Transaction did not approve the validator application"
+        );
+        stored.status = status.to_owned();
+        stored.confirmed_block = None;
+        stored.confirmed_at_ms = None;
+        self.persist_locked(&g);
+    }
+
+    /// Records the approval that the L1 reported. The contract approves an
+    /// application once, so this replaces every other transaction followed
+    /// for it.
+    async fn record_approval(
+        &self,
+        applicant: &str,
+        nonce: U256,
+        approval: &l1_approval::L1Approval,
+    ) -> L1TxRecord {
+        let tx_hash = approval.tx_hash();
+        let mut g = self.inner.lock().await;
+        let mut known: Vec<_> = g
+            .tx_records
+            .values()
+            .filter(|rec| rec.is_for(applicant, nonce))
+            .cloned()
+            .collect();
+        let count = known.len();
+        known.retain(|rec| rec.tx_hash.eq_ignore_ascii_case(&tx_hash));
+        let record = known.pop();
+        if let Some(record) = record.as_ref().filter(|rec| {
+            count == 1 && rec.status == "confirmed" && rec.confirmed_block == Some(approval.block)
+        }) {
+            return record.clone();
+        }
+        // The epoch and submitter of a transaction found from L1 events are
+        // not known, and nothing needs them once it is confirmed.
+        let mut record = record.unwrap_or_else(|| L1TxRecord {
+            applicant: applicant.to_owned(),
+            nonce: format!("0x{nonce:x}"),
+            tx_hash,
+            submitted_at_ms: now_ms(),
+            ..Default::default()
+        });
+        record.status = "confirmed".into();
+        record.confirmed_block = Some(approval.block);
+        record.confirmed_at_ms = record.confirmed_at_ms.or_else(|| Some(now_ms()));
+        record.last_error = None;
+        g.tx_records.retain(|_, rec| !rec.is_for(applicant, nonce));
+        g.tx_records.insert(record.key(), record.clone());
+        self.persist_locked(&g);
+        record
+    }
+
+    async fn approval_lookup(&self, key: &str) -> Option<l1_approval::ApprovalLookup> {
+        self.inner.lock().await.approval_lookups.get(key).copied()
+    }
+
+    async fn set_approval_lookup(&self, key: String, lookup: l1_approval::ApprovalLookup) {
+        let mut g = self.inner.lock().await;
+        g.approval_lookups.insert(key, lookup);
     }
 
     pub(crate) async fn record_transition_certified_batch(&self, applicants: &[String]) {
@@ -747,12 +879,7 @@ impl AttestationStore {
     }
 
     async fn upsert_tx_record(&self, record: L1TxRecord) {
-        let key = format!(
-            "{}:{}:{}",
-            record.applicant.to_ascii_lowercase(),
-            record.nonce.to_ascii_lowercase(),
-            record.validator_set_epoch.to_ascii_lowercase()
-        );
+        let key = record.key();
         let mut g = self.inner.lock().await;
         let should_replace = !matches!(
             g.tx_records.get(&key),
@@ -960,11 +1087,11 @@ fn admission_finality_lag(is_testnet: bool) -> u64 {
 
 /// V07: fail-closed L1 finality gate for a phase-2 (approved on L1) applicant.
 ///
-/// Promotion to the auto-admission phase-2 set requires a recorded L1
-/// confirmation receipt with a block number, a current L1 head, and a head at
-/// least `finality_lag` blocks past that receipt. Missing receipts or heads,
-/// and a head behind the receipt (shallow reorg), keep the applicant out of
-/// the set instead of admitting it immediately from contract state alone.
+/// Promotion to the auto-admission phase-2 set requires the L1 block that
+/// approved the applicant (see `l1_approval`), a current L1 head, and a head
+/// at least `finality_lag` blocks past that block. A missing block or head,
+/// and a head behind the block (shallow reorg), keep the applicant out of the
+/// set instead of admitting it immediately from contract state alone.
 fn l1_finality_gate(
     confirmed_block: Option<u64>,
     latest_l1_block: Option<u64>,
@@ -1480,15 +1607,16 @@ fn certified_candidate(s: &crate::NodeState) -> anyhow::Result<Option<(String, u
 /// active PBFT validator once its certified transition is anchored to the local
 /// canonical chain.
 pub async fn try_activate_candidate_validator(state: &SharedState) -> anyhow::Result<bool> {
-    {
+    let is_testnet = {
         let s = state.read().await;
         if certified_candidate(&s)?.is_none() {
             return Ok(false);
         }
-    }
+        s.config.is_testnet
+    };
     // Asking the sandbox container can take seconds, so collect the gate's
     // facts before taking the write lock, then check the candidate again.
-    let facts = crate::signing_gate::host_pre_vote_facts().await;
+    let facts = crate::signing_gate::host_pre_vote_facts(is_testnet).await;
     let mut s = state.write().await;
     let Some((validator_pubkey, tip_height)) = certified_candidate(&s)? else {
         return Ok(false);
@@ -1504,6 +1632,15 @@ pub async fn try_activate_candidate_validator(state: &SharedState) -> anyhow::Re
             "candidate validator activation refused by pre-vote security gate: {}",
             gate_errors.join("; ")
         );
+    }
+
+    if s.config.vote_v4_activation_height.is_some() {
+        crate::hybrid_activation::check_configured_pq_key(
+            &s.config,
+            tip_height.saturating_add(1),
+            &s.validator_set_bootstrap,
+        )
+        .context("candidate validator activation refused")?;
     }
 
     let activation_height = crate::validator_set_history::load_checked(&s.config.data_dir)?
@@ -1766,6 +1903,7 @@ async fn auto_tick(
         stake_wei: U256,
         applied_at: u64,
     }
+    let mut log_queries = l1_approval::LOG_QUERIES_PER_TICK;
     let mut phase2_candidates: Vec<CandidateInfo> = Vec::new();
     let mut phase1_candidates: Vec<CandidateInfo> = Vec::new();
 
@@ -1892,17 +2030,22 @@ async fn auto_tick(
         }
 
         if v.state == 2u8 {
-            // V07: only promote after observing the L1 confirmation receipt
-            // and a head at least `finality_lag` blocks past it. Missing
-            // receipts/heads and shallow reorgs fail closed.
-            let tx_rec = store
-                .latest_confirmed_tx_record(&applicant_key, v.appliedAt)
-                .await;
-            if let Err(issue) = l1_finality_gate(
-                tx_rec.as_ref().and_then(|r| r.confirmed_block),
-                latest_l1_block,
-                finality_lag,
-            ) {
+            // V07: only promote after reading the approval block from the L1
+            // and a head at least `finality_lag` blocks past it. A missing
+            // approval or head and shallow reorgs fail closed.
+            let application = l1_approval::Application {
+                provider: &provider,
+                staking: staking_addr,
+                applicant,
+                nonce: v.appliedAt,
+            };
+            let gate = application
+                .locate_approval(store, latest_l1_block, &mut log_queries)
+                .await
+                .and_then(|approval| {
+                    l1_finality_gate(Some(approval.block), latest_l1_block, finality_lag)
+                });
+            if let Err(issue) = gate {
                 l1_issue = Some(issue);
             } else {
                 phase2_candidates.push(CandidateInfo {
@@ -2115,56 +2258,45 @@ async fn auto_tick(
             })
             .await;
 
-        // Check existing tx record to avoid duplicate L1 submissions across restarts or peers.
+        // Do not send a second transaction while one may still be pending,
+        // here or at a peer, or when one already approved the applicant.
         if let Some(existing_tx) = store
             .tx_record(&head.applicant_key, nonce, signing_epoch)
             .await
+            .filter(|tx| matches!(tx.status.as_str(), "submitted" | "confirmed"))
         {
-            if existing_tx.status == "submitted" {
-                if let Ok(tx_hash) = existing_tx.tx_hash.parse::<alloy::primitives::TxHash>() {
-                    if let Ok(Some(receipt)) = provider.get_transaction_receipt(tx_hash).await {
-                        let status = if receipt.status() {
-                            "confirmed"
-                        } else {
-                            "reverted"
-                        };
-                        let confirmed_block = receipt.block_number;
-                        let mut updated = existing_tx.clone();
-                        updated.status = status.to_string();
-                        updated.confirmed_block = confirmed_block;
-                        if receipt.status() {
-                            updated.confirmed_at_ms = Some(now_ms());
-                        } else {
-                            updated.last_error = Some("transaction reverted on-chain".to_string());
-                        }
-                        store.upsert_tx_record(updated.clone()).await;
-                        if receipt.status() {
-                            store
-                                .update_timings(&head.applicant_key, |t| {
-                                    if t.l1_confirmed_at_ms.is_none() {
-                                        t.l1_confirmed_at_ms = updated.confirmed_at_ms;
-                                    }
-                                })
-                                .await;
-                        }
-                        if let Some(ref priv_hex) = validator_privkey {
-                            let _ = broadcast_tx_notice(
-                                p2p,
-                                &node_id,
-                                priv_hex.expose_secret(),
-                                &updated,
-                            )
-                            .await;
-                        }
+            let application = l1_approval::Application {
+                provider: &provider,
+                staking: staking_addr,
+                applicant: head.applicant,
+                nonce,
+            };
+            match application.check_tx(&existing_tx.tx_hash).await {
+                Ok(l1_approval::TxCheck::Approved(approval)) => {
+                    let confirmed = application.record_approval(store, &approval).await;
+                    if let Some(ref priv_hex) = validator_privkey {
+                        let _ = broadcast_tx_notice(
+                            p2p,
+                            &node_id,
+                            priv_hex.expose_secret(),
+                            &confirmed,
+                        )
+                        .await;
+                    }
+                    return Ok(());
+                }
+                Ok(l1_approval::TxCheck::Reverted) => {
+                    store.close_tx_record(&existing_tx, "reverted").await;
+                }
+                Ok(l1_approval::TxCheck::Unrelated) => {
+                    store.close_tx_record(&existing_tx, "rejected").await;
+                }
+                Ok(l1_approval::TxCheck::NotMined) | Err(_) => {
+                    let elapsed_secs = (now_ms() - existing_tx.submitted_at_ms) / 1000;
+                    if elapsed_secs < PENDING_TX_GRACE_SECS {
                         return Ok(());
                     }
                 }
-                let elapsed_secs = (now_ms() - existing_tx.submitted_at_ms) / 1000;
-                if elapsed_secs < PENDING_TX_GRACE_SECS {
-                    return Ok(());
-                }
-            } else if existing_tx.status == "confirmed" {
-                return Ok(());
             }
         }
 
@@ -3291,32 +3423,37 @@ pub(crate) async fn accept_transition_gossip(
             pk.verify(msg.as_bytes(), &sig, VerifyMode::Strict)
                 .map_err(|e| anyhow::anyhow!("tx notice verification failed: {e}"))?;
 
-            let now = now_ms();
-            let applicant_key = applicant.to_ascii_lowercase();
-            store
-                .upsert_tx_record(L1TxRecord {
-                    applicant: applicant_key.clone(),
-                    nonce,
-                    validator_set_epoch,
-                    tx_hash,
-                    status: status.clone(),
-                    submitter: submitter.to_ascii_lowercase(),
-                    submitted_at_ms: now,
-                    confirmed_at_ms: (status == "confirmed").then_some(now),
-                    confirmed_block,
-                    last_error: None,
-                })
-                .await;
-            store
-                .update_timings(&applicant_key, |t| {
-                    if t.l1_tx_submitted_at_ms.is_none() {
-                        t.l1_tx_submitted_at_ms = Some(now);
-                    }
-                    if status == "confirmed" && t.l1_confirmed_at_ms.is_none() {
-                        t.l1_confirmed_at_ms = Some(now);
-                    }
-                })
-                .await;
+            // V07: the signer is one validator, so its status and block are
+            // claims. Keep only the transaction, which the admission tick
+            // checks on the L1 itself. A reverted one needs no following.
+            let applicant_key = format!("0x{:040x}", applicant.parse::<Address>()?);
+            let record = L1TxRecord {
+                applicant: applicant_key.clone(),
+                nonce: format!("0x{:x}", parse_u256(&nonce)?),
+                validator_set_epoch: format!("0x{:x}", parse_u256(&validator_set_epoch)?),
+                tx_hash: tx_hash.parse::<TxHash>()?.to_string(),
+                status: "submitted".into(),
+                submitter: submitter.to_ascii_lowercase(),
+                submitted_at_ms: now_ms(),
+                ..Default::default()
+            };
+            let registered = state
+                .read()
+                .await
+                .validator_registrations
+                .get(&applicant_key)
+                .is_some_and(|r| r.registered_with_node);
+            if !registered {
+                return Ok(false);
+            }
+            let submitted_at = record.submitted_at_ms;
+            if status != "reverted" && store.follow_tx_notice(record).await {
+                store
+                    .update_timings(&applicant_key, |t| {
+                        t.l1_tx_submitted_at_ms = t.l1_tx_submitted_at_ms.or(Some(submitted_at));
+                    })
+                    .await;
+            }
             Ok(true)
         }
     }
@@ -3514,7 +3651,7 @@ pub async fn build_admission_status_report(
         // Find latest matching tx_record for this applicant
         let tx_rec = tx_records
             .values()
-            .filter(|r| r.applicant.eq_ignore_ascii_case(&applicant_addr))
+            .filter(|r| r.applicant.eq_ignore_ascii_case(&applicant_addr) && r.status != "rejected")
             .max_by_key(|r| r.submitted_at_ms)
             .cloned();
 
@@ -4954,7 +5091,7 @@ mod tests {
         let keys: Vec<_> = (1u8..=5)
             .map(|seed| SigningKey::from_bytes(&[seed; 32]))
             .collect();
-        let all_validators: Vec<_> = keys
+        let mut all_validators: Vec<_> = keys
             .iter()
             .enumerate()
             .map(|(i, k)| {
@@ -4965,6 +5102,10 @@ mod tests {
                 )
             })
             .collect();
+        let certified_pq_seed = [0xcc; 32];
+        all_validators[4].pq_pubkey = common::validator_signature::validator_mldsa44_pubkey_hex(
+            &common::crypto::SigningKey::hybrid_from_seeds(&keys[4].to_bytes(), &certified_pq_seed),
+        );
         let bootstrap = common::ValidatorSet::new(all_validators[..4].to_vec());
         let candidate = &all_validators[4];
         let candidate_priv = hex::encode(keys[4].to_bytes());
@@ -5014,7 +5155,9 @@ mod tests {
                 is_validator: false,
                 admission_auto_activate: true,
                 validator_privkey: Some(candidate_priv.into()),
-                ..Default::default()
+                vote_v4_activation_height: Some(100),
+                validator_pq_seed: Some("bb".repeat(32).into()),
+                ..crate::signing_gate::candidate_test_config()
             },
             p2p_status: crate::P2PStatus::default(),
             bridge_status: crate::BridgeStatus::default(),
@@ -5077,7 +5220,7 @@ mod tests {
         // gate. With a failing public-validator sandbox posture, activation is
         // refused and the node stays a non-signing observer.
         let mut denied_facts = crate::signing_gate::PreVoteGateFacts::isolated_test_default();
-        denied_facts.public_validator = true;
+        denied_facts.env.public_validator = true;
         denied_facts.sandbox = Some(validator::sandbox::SandboxStatus {
             engine: "nsjail".into(),
             isolated: false,
@@ -5097,6 +5240,22 @@ mod tests {
             assert!(!s.config.is_validator);
             assert!(s.chain.pbft_safety_journal().is_err());
             assert_eq!(s.validator_set.validators.len(), 4);
+        }
+
+        // The certified set names another ML-DSA-44 key for this candidate, so
+        // its peers would reject every hybrid vote it signs.
+        let refused = try_activate_candidate_validator(&state).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| format!("{error:#}").contains("ML-DSA-44")),
+            "a candidate with the wrong ML-DSA-44 key must not activate: {refused:?}"
+        );
+        {
+            let mut s = state.write().await;
+            assert!(!s.config.is_validator);
+            assert!(s.chain.pbft_safety_journal().is_err());
+            s.config.validator_pq_seed = Some(hex::encode(certified_pq_seed).into());
         }
 
         // With the gate clean, the certified candidate activates exactly once.

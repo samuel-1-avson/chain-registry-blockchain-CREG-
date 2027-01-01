@@ -33,6 +33,45 @@ digests may differ; all evidence remains retrievable. A policy quorum cannot
 turn an unavailable worker into approval. The custom PBFT path is research-only
 until independently specified and reviewed.
 
+## Block limits
+
+A block is valid only if it carries at most **500 transactions**
+(`MAX_TXS_PER_BLOCK`) and its transactions take at most **512 KiB** together
+(`MAX_BLOCK_BYTES`), both in `crates/common/src/block.rs`. Each transaction
+counts with the length of the encoding that its Merkle leaf hash covers. The
+header, the commit signatures and the view-change certificate do not count:
+they are bounded by the validator set, and honest nodes can hold different
+certificates for the same block.
+
+Every node applies the limits in the same places: before it votes on a proposal,
+before it stores any block, and when it downloads one from a peer. A peer that
+serves a block over the limits, or a response over 4 MiB, is passed over.
+
+- **Why 512 KiB.** After a failed leader, the prepared block is sent again in one
+  gossip message that repeats it once per view-change vote: quorum + 1 copies in
+  at most 4 MiB. If that message does not fit, the chain stops at that height.
+  512 KiB always fits with up to eight validators. Larger sets are not
+  guaranteed: it then depends on how much of a block is ML-DSA-44 signatures,
+  which are sent only once. Further failed leaders at the same height multiply
+  the copies and can exceed the message limit even with a small set.
+- **Filling a block.** Overdue work (forced inclusion) comes first, oldest first.
+  The proposer stops at the first transaction that does not fit, and the rest
+  waits for the next block. It is not reported as censorship when a block had no
+  room.
+- **Work that fits into no block** is moved to the dead-letter queue. To keep
+  that from happening to an approved package, a node accepts a publish request
+  of at most 128 KiB (HTTP `413`). Votes and certificates add about 6.5 KB per
+  validator. A package that is quarantined at once needs all of this twice in
+  one block: the largest request then fits with about 20 validators, a normal
+  one with about 40. Beyond that it is set aside and not published.
+- **Changing the limits** is a consensus change for the whole validator set.
+  Raising them keeps old blocks valid. Lowering them can make old blocks
+  invalid.
+
+There is no activation height. All validators of a network have to run a build
+with these limits before blocks get near them: older builds accept larger
+blocks, which newer ones refuse.
+
 ## Authenticated validator-set transitions
 
 `AuthenticatedValidatorSetSnapshot` version 1 is the authority envelope for a
@@ -139,6 +178,10 @@ unsigned authority changes, discontinuous set hashes, invalid descendants, and
 locally available block anchors that do not match the canonical chain. A
 poisoned descendant invalidates the authenticated read; readers may not ignore
 an invalid tail merely because they requested an earlier height.
+
+A node MUST NOT sign at a height governed by a certified transition or by the
+configured checkpoint unless that validator set lists it as active. Membership
+in the bootstrap set is sufficient only while neither governs the height.
 
 Checkpoint installation is atomic. It may remove a conflicting local tail only
 after every retained descendant has been validated against the configured

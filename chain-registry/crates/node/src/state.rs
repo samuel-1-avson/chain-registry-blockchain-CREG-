@@ -345,7 +345,8 @@ pub struct NodeState {
     /// In-memory cache of publisher staked balances: Address -> (staked_balance, cached_at).
     pub publisher_stake_cache: HashMap<Address, (U256, Instant)>,
     /// Detection-only watch for validators signing conflicting PBFT votes
-    /// (ADR-016). Opt-in: disabled unless `CREG_EQUIVOCATION_DETECTION=true`.
+    /// (ADR-016). Always on for validators in fleet builds; other nodes need
+    /// `CREG_EQUIVOCATION_DETECTION=true`.
     pub equivocation: crate::equivocation_monitor::EquivocationMonitor,
 }
 
@@ -365,6 +366,113 @@ impl NodeState {
         self.sync_validator_set_snapshot();
     }
 
+    /// Why `transition` must not be recorded on this node, or `None` when it
+    /// may: the block at its effective height can no longer be one under the
+    /// new set. Either
+    ///
+    /// - a block under another set is committed there, or
+    /// - this validator signed COMMIT for one and can accept no other, or
+    /// - one is prepared here, so a quorum voted for it and it may already be
+    ///   committed elsewhere.
+    ///
+    /// Recording the transition anyway would leave that block without the set
+    /// that verifies it, so this node (and every node that syncs from it)
+    /// would halt there. The transition fence (ADR-017 section 10.9) keeps
+    /// nodes from approving such a transition; approvals signed outside the
+    /// node with `creg validator transition sign` take no fence.
+    ///
+    /// The last case is not final. When the nodes approved the transition
+    /// themselves, the prepared block cannot be committed any more, and the at
+    /// most `f` validators that hold it only wait: `certified_under_new_set`
+    /// says that a peer served the block at that height with a commit quorum of
+    /// the new set, which settles it. A validator that approved the transition
+    /// does not wait either.
+    pub fn transition_conflict(
+        &self,
+        transition: &common::AuthenticatedValidatorSetSnapshot,
+        certified_under_new_set: bool,
+    ) -> anyhow::Result<Option<String>> {
+        let height = transition.effective_from_height;
+        let names_another_set = |block: &common::Block| {
+            !block
+                .header
+                .validator_set_hash
+                .eq_ignore_ascii_case(&transition.validator_set_hash)
+        };
+        if let Some(block) = self.chain.get_block_by_height(height)? {
+            return Ok(names_another_set(&block).then(|| {
+                format!("block {height} is already committed under another validator set")
+            }));
+        }
+        let journal = match self.chain.pbft_safety_journal() {
+            Ok(journal) => Some(journal),
+            // Without its journal a validator cannot know what it signed.
+            Err(error) if self.config.is_validator => return Err(error),
+            // Observers have no signing journal and nothing to protect.
+            Err(_) => None,
+        };
+        let prev_hash = &transition.previous_block_hash;
+        let mut prepared = None;
+        if let Some(journal) = journal {
+            if journal
+                .commit_locked_block(height)?
+                .is_some_and(|block| names_another_set(&block))
+            {
+                return Ok(Some(format!(
+                    "this validator already signed COMMIT for a block at height {height} under \
+                     another validator set"
+                )));
+            }
+            prepared = journal.prepared_block(height, prev_hash)?;
+        }
+        let approved_here = self
+            .pbft_engine
+            .transition_fence(height)
+            .is_some_and(|fenced| fenced.eq_ignore_ascii_case(&transition.validator_set_hash));
+        if certified_under_new_set || approved_here {
+            return Ok(None);
+        }
+        let waits = prepared.is_some_and(|block| names_another_set(&block))
+            || self.pbft_engine.has_prepared_outside_set(
+                height,
+                prev_hash,
+                &transition.validator_set_hash,
+            );
+        Ok(waits.then(|| {
+            format!(
+                "a block at height {height} is prepared here under another validator set and may \
+                 already be committed"
+            )
+        }))
+    }
+
+    /// Switch to the validator set of `recorded`, the latest transition this
+    /// node has just recorded. If that fails, the node still runs with the
+    /// superseded set, so the next height is fenced for the certified one:
+    /// this validator neither proposes nor votes there until a later refresh
+    /// succeeds.
+    pub fn follow_recorded_transition(
+        &mut self,
+        recorded: &common::AuthenticatedValidatorSetSnapshot,
+    ) -> anyhow::Result<()> {
+        let Err(error) = self.refresh_runtime_validator_set_from_certified_history() else {
+            return Ok(());
+        };
+        let next_height = self
+            .chain
+            .tip_height()
+            .map_or(recorded.effective_from_height, |tip| tip.saturating_add(1));
+        if self.pbft_engine.transition_fence(next_height).is_none() {
+            self.pbft_engine
+                .restore_transition_fence(next_height, &recorded.validator_set_hash);
+        }
+        Err(error.context(format!(
+            "the transition for height {} is recorded, but this node could not switch to its \
+             validator set and does not vote at height {next_height}",
+            recorded.effective_from_height
+        )))
+    }
+
     /// Reconcile `validator_set`, `validator_set_snapshot`, and
     /// `validator_registrations` from certified validator-set history, and
     /// end PBFT rounds at the next height that commit to another set.
@@ -379,6 +487,8 @@ impl NodeState {
             &self.validator_set_bootstrap,
         )
         .map_err(anyhow::Error::msg)?;
+        #[cfg(test)]
+        crate::validator_set_history::failpoint::on_refresh()?;
         // ADR-017 transition fence: a round this node opened at the next
         // height before a transition certified for that height was installed
         // can no longer finish (the transition's approvers take no part in
@@ -710,10 +820,21 @@ impl NodeState {
         }
         let hashes = common::block_transaction_hashes(block);
         self.forced_inclusion_tracker.mark_included(&hashes);
-        if let Some(evidence) = self.forced_inclusion_tracker.check_block(
+        let used_bytes: usize = block
+            .transactions
+            .iter()
+            .filter_map(|transaction| common::transaction_bytes(transaction).ok())
+            .sum();
+        let fits = |transaction: &common::Transaction| {
+            block.transactions.len() < common::MAX_TXS_PER_BLOCK
+                && common::transaction_bytes(transaction)
+                    .is_ok_and(|bytes| used_bytes + bytes <= common::MAX_BLOCK_BYTES)
+        };
+        if let Some(evidence) = self.forced_inclusion_tracker.check_block_with_room(
             &block.header.proposer_id,
             block.header.height,
             &hashes,
+            fits,
         ) {
             tracing::warn!(
                 proposer = %evidence.proposer_id,

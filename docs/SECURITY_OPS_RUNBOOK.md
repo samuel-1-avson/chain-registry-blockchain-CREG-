@@ -51,7 +51,7 @@ See [WALLET_KEY_DERIVATION.md](./WALLET_KEY_DERIVATION.md).
 
 | Variable | Effect | Allowed when |
 |----------|--------|--------------|
-| `CREG_DEV_SANDBOX=true` | Skips behavioural sandbox | Local dev / `CREG_TESTNET=true` only |
+| `CREG_DEV_SANDBOX=true` | Skips behavioural sandbox, and lets a testnet validator sign without an isolated one | Local dev / `CREG_TESTNET=true` only |
 | `CREG_PBFT_ALLOW_SMALL_CLUSTER_QUORUM=true` | 2-of-3 PBFT quorum | Local 3-validator bootstrap only |
 | `CREG_ALLOW_UNSAFE=true` | Bypasses production security guards | **Never** on mainnet; emergency local only |
 

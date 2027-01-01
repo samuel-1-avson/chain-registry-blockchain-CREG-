@@ -980,6 +980,8 @@ Observer nodes keep packages in **pending** until validators reach consensus. If
 
 ### 9.2 Validator Lifecycle (Before Runtime)
 
+> This diagram and table describe legacy enrollment. For R9.1, follow the [operator guide](./VALIDATOR_ONBOARDING_R9.md) and coordinate a certified roster transition.
+
 ```mermaid
 flowchart TD
     A[Generate Ed25519 validator key] --> B["Stake >= 100 tCREG on Sepolia"]
@@ -999,7 +1001,7 @@ flowchart TD
 | 1 | `creg keygen validator` | Generate Ed25519 consensus keypair (`validator.key`) |
 | 2 | `stake-validator --stake` | Stake ≥ 100 tCREG on Sepolia `Staking.sol` (`0x30604Aa6f763fbde6aDCffbd8960af3031037331`) |
 | 3 | Governance Approval | 2-of-3 multisig (`0x0fC1448b11D005a30eb6aC2d54e488f7b58c5D4E`) signs `approveValidator` |
-| 4 | Dual-Sign Registration | `register-validator-identity`: dual-sign payload with EVM EIP-191 + Ed25519 |
+| 4 | Dual-Sign Registration | The legacy `register-validator-identity` helper is retired. |
 | 5 | Node Identity Broadcast | `POST /v1/validators/register` broadcasts registration across P2P gossip |
 | 6 | Consensus Participation | Node joins live committee, signs package votes and PBFT blocks |
 
@@ -1139,9 +1141,10 @@ Rate limiting (`p2p_rate_limit.rs`) applies on ingress.
 | Mechanism | Purpose |
 |-----------|---------|
 | **`validator_set_sync`** | Keeps runtime validator set aligned with `Staking.sol` (Active / Unbonding / Ejected) |
-| **`consensus_admission`** | Active validators sign and submit admission bundles for new applicants |
+| **`consensus_admission`** | Active validators sign and submit admission bundles for new applicants. Each validator reads the block that approved an applicant from the `ValidatorApprovedByConsensus` event itself and counts the finality lag from it; a peer's transaction notice only says where to look |
 | **`CREG_ETH_RPC`** | Archive-capable Sepolia RPC (Infura/Alchemy recommended; optional internal Geth for GCP observers/faucet) |
-| **`CREG_VALIDATOR_SET_FINALITY_LAG`** | L1 blocks to wait before applying staking events (default 2 on testnet) |
+| **`CREG_VALIDATOR_SET_FINALITY_LAG`** | L1 blocks to wait before applying staking events or admitting an approved applicant (default 2 on testnet) |
+| **`CREG_ETH_LOG_CHUNK_BLOCKS`** | Most L1 blocks one `eth_getLogs` request covers (default 10000); lower it if the RPC provider rejects that range |
 | **`CREG_ETH_RPC_FALLBACKS`** | Multi-RPC quorum so one bad RPC cannot skew membership |
 | **Bridge worker** | Disabled research-only legacy checkpoint path. `Registry.sol` reverts `submitRollupBatch`; not a validator-vote or settlement path |
 
@@ -1152,11 +1155,14 @@ Rate limiting (`p2p_rate_limit.rs`) applies on ingress.
 | `CREG_IS_VALIDATOR` | `true` — enables pipeline vote path |
 | `CREG_VALIDATOR_KEY` | Ed25519 private key (hex) for votes and PBFT signatures |
 | `CREG_NODE_ID` | Must match registered identity |
-| `CREG_DEV_SANDBOX` | Must be **unset or `false`** on public validators (MAL-001) |
+| `CREG_DEV_SANDBOX` | Must be **unset or `false`** on public validators (MAL-001). With `CREG_TESTNET=true` it is the opt-out from the sandbox check below, for private labs only |
 | `CREG_CHAIN_SPEC_URL` | Signed chain spec (boot trust root) |
 | `CREG_ETH_RPC` | Sepolia RPC for staking sync |
 | `CREG_IPFS_URL` | IPFS API to fetch publisher tarballs |
 | `CREG_P2P_LISTEN` / `CREG_P2P_SEEDS` | libp2p connectivity to peer validators |
+| `CREG_PEERS` | HTTP address of at least one synced node, to fetch missed blocks |
+
+**Checks before signing.** A node signs only if its configuration is valid for a validator: the settings above, no wildcard CORS, no Docker socket, and the ML-DSA-44 key that the validator set names for it once hybrid signatures are scheduled. The published image, and any node with `CREG_TESTNET=false`, also needs an isolated sandbox that passes its self-test. Leaving `CREG_PUBLIC_VALIDATOR` unset does not turn that off. A validator that fails a check does not start. A candidate with `CREG_ADMISSION_AUTO_ACTIVATE=true` logs each problem as a warning at startup and stays an observer, even after it is admitted, until the problem is fixed.
 
 Public fleet validators use `Dockerfile.secure` (nsjail sandbox). Verify at runtime:
 
@@ -1227,7 +1233,7 @@ The protocol's legacy-named certificate hash is a **logical transition ID** over
 
 Committee assignments now commit to the validator-set hash, snapshot height, preceding-block fork anchor, logical transition ID, public selection randomness, selector seed, and ordered members. Any node handling a certified assignment loads the exact anchor block, derives expected randomness from its VRF output (or the anchor hash fallback), recomputes the assignment from the persisted snapshot, and rejects member substitution, attacker-chosen randomness, transition substitution, or fork-anchor replay. Signed transitions are also gossiped on the dedicated `creg/v1/validator-set-transitions` topic; receivers defer gossip acceptance until they independently repeat body/count bounds, validator-identity uniqueness, next-height, local-tip, full-witness, quorum, checkpoint, and continuity checks and durably persist the certificate.
 
-For new or rebuilt nodes, operators may provision `CREG_WEAK_SUBJECTIVITY_CHECKPOINT` with a previously verified transition certificate. Peers expose certified history through `GET /v1/validator/set-transitions`, but a rebuilding node accepts no timeline unless it contains that exact checkpoint, peer histories have a compatible prefix, and every locally available block anchor matches the canonical chain. When a peer supplies the pre-checkpoint prefix, the node verifies it sequentially from explicit bootstrap authority; when retention has pruned that prefix, the exact independently verified checkpoint becomes the trust root and every supplied descendant must verify sequentially from its validator set. Local authenticated reads also revalidate the full available chain from that explicit bootstrap/checkpoint rather than trusting structurally valid disk bytes. Checkpoint installation validates the complete certified tail before atomically replacing local history, removes unsigned compatibility remnants, and performs no rewrite if a descendant is invalid. History writes are serialized, a configured checkpoint chain is retained beyond the 512-entry compatibility cap, and reorg recovery removes certificates anchored after the canonical ancestor. This checkpoint is deployment configuration, not a privileged network message. `CREG_REQUIRE_CERTIFIED_COMMITTEES=true` makes package admission fail closed until checkpoint-anchored certified authority is available. Public alpha still requires a published independently verified checkpoint plus live multi-operator reorg/long-range rehearsal before this mode is enabled network-wide.
+For new or rebuilt nodes, operators may provision `CREG_WEAK_SUBJECTIVITY_CHECKPOINT` with a previously verified transition certificate. Peers expose certified history through `GET /v1/validator/set-transitions`, but a rebuilding node accepts no timeline unless it contains that exact checkpoint, peer histories have a compatible prefix, and every locally available block anchor matches the canonical chain. When a peer supplies the pre-checkpoint prefix, the node verifies it sequentially from explicit bootstrap authority; when retention has pruned that prefix, the exact independently verified checkpoint becomes the trust root and every supplied descendant must verify sequentially from its validator set. Local authenticated reads also revalidate the full available chain from that explicit bootstrap/checkpoint rather than trusting structurally valid disk bytes. Checkpoint installation validates the complete certified tail before atomically replacing local history, removes unsigned compatibility remnants, and performs no rewrite if a descendant is invalid. History writes are serialized, a configured checkpoint chain is retained beyond the 512-entry compatibility cap, and reorg recovery removes certificates anchored after the canonical ancestor. This checkpoint is deployment configuration, not a privileged network message. The same authority decides who may sign: membership in the genesis set counts only until a certified transition or the configured checkpoint governs the next height, so a removed genesis validator cannot start as a validator again. `CREG_REQUIRE_CERTIFIED_COMMITTEES=true` makes package admission fail closed until checkpoint-anchored certified authority is available. Public alpha still requires a published independently verified checkpoint plus live multi-operator reorg/long-range rehearsal before this mode is enabled network-wide.
 
 The repository publication/verification CLI, fail-closed canonical-anchor
 template, operator procedure, and CI gate validate supplied prior-set quorum,

@@ -39,6 +39,7 @@ mod p2p_rate_limit;
 mod p2p_subnet_filter;
 mod package_admission;
 mod package_status;
+mod pbft_recovery;
 mod pbft_safety;
 mod pending_pool;
 mod pidlock;
@@ -418,30 +419,11 @@ fn adopt_hybrid_activation(
     if !config.is_validator {
         return Ok(());
     }
-    let Some(keys) = config
-        .validator_signing_keys()
-        .map_err(anyhow::Error::msg)?
-    else {
-        return Ok(());
-    };
-    let authority = validator_set_history::verification_set_at(
-        &config.data_dir,
+    match hybrid_activation::check_configured_pq_key(
+        config,
         tip.saturating_add(1),
         &config.validator_set,
-    )
-    .map_err(anyhow::Error::msg)?;
-    let derived = keys
-        .hybrid
-        .as_ref()
-        .and_then(common::validator_signature::validator_mldsa44_pubkey_hex);
-    match hybrid_activation::check_local_pq_key(
-        &authority,
-        &keys.ed25519.public_key().to_hex(),
-        derived.as_deref(),
-    )
-    .map_err(anyhow::Error::msg)
-    .context("ADR-017 ML-DSA-44 key check against certified validator-set history")?
-    {
+    )? {
         LocalKeyStatus::Enrolled => {
             tracing::info!("ML-DSA-44 key matches the certified validator-set history")
         }
@@ -736,7 +718,8 @@ async fn main() -> Result<()> {
     // ── Validate configuration early — fail fast with clear messages ──────────
     let config_errors = config.validate();
     if !config_errors.is_empty() {
-        let (warnings, hard_errors) = partition_config_errors(&config_errors, config.is_validator);
+        let (warnings, hard_errors) =
+            config::partition_config_errors(&config_errors, config.is_validator);
         if !warnings.is_empty() {
             tracing::warn!("Configuration notices (non-fatal for optional L1 integrations):");
             for warn in &warnings {
@@ -787,43 +770,18 @@ async fn main() -> Result<()> {
         );
     }
 
-    if config.is_validator && config::creg_public_validator() {
+    if config.is_validator && signing_gate::requires_isolated_sandbox(config.is_testnet) {
         let sandbox =
             validator::sandbox_backend::probe_engine_status(signing_gate::SANDBOX_STARTUP_WAIT)
                 .await;
-        if sandbox.dev_bypass {
-            anyhow::bail!(
-                "MAL-001: public validator detected sandbox dev bypass at runtime (engine={}). \
-                 Rebuild with the secure fleet image or unset CREG_DEV_SANDBOX.",
-                sandbox.engine
-            );
+        if let Some(error) = signing_gate::sandbox_error(&sandbox) {
+            tracing::error!("  ✗ {}", error);
+            anyhow::bail!(error);
         }
-        if let Some(reason) = sandbox.self_test_error.as_deref() {
-            // P2-08: a public validator must not serve with a sandbox whose
-            // embedded benign/canary self-test failed. This is the MAL-001 gate.
-            tracing::error!(
-                "MAL-001: sandbox engine '{}' is installed but its self-test failed, so packages \
-                 are not executed: {}.",
-                sandbox.engine,
-                reason
-            );
-            anyhow::bail!(
-                "MAL-001: public validator sandbox self-test failed (engine={}): {}",
-                sandbox.engine,
-                reason
-            );
-        } else if !sandbox.isolated {
-            anyhow::bail!(
-                "MAL-001: public validator requires an isolated sandbox engine (got '{}'). \
-                 Install Firecracker/jailer (Tier 1) or hardened nsjail + pinned rootfs (Tier 2) before serving public traffic.",
-                sandbox.engine
-            );
-        } else {
-            tracing::info!(
-                "  MAL-001: public validator sandbox engine={} isolated=true (self-test passed)",
-                sandbox.engine
-            );
-        }
+        tracing::info!(
+            "  MAL-001: validator sandbox engine={} isolated=true (self-test passed)",
+            sandbox.engine
+        );
     }
 
     // ISSUE-005: load package-circuit keys before spawning tasks. Sepolia
@@ -908,9 +866,8 @@ async fn main() -> Result<()> {
             match membership {
                 Ok(()) => {
                     // V05: a certified candidate only enables signing after the
-                    // fail-closed pre-vote security gate passes as a validator
-                    // (sandbox policy/self-test and Docker-socket policy).
-                    if config::creg_public_validator() {
+                    // fail-closed pre-vote security gate passes as a validator.
+                    if signing_gate::requires_isolated_sandbox(config.is_testnet) {
                         // The gate asks the sandbox once. Give a separate
                         // sandbox container time to finish its self-test first.
                         validator::sandbox_backend::probe_engine_status(
@@ -953,11 +910,21 @@ async fn main() -> Result<()> {
                         reason = %error,
                         "Starting in observer mode; waiting for certified validator-set admission to activate voting"
                     );
+                    // Once admitted, a node that fails the gate still counts
+                    // toward the quorum but cannot vote, so report it now.
+                    for problem in signing_gate::pre_vote_gate_errors(&config).await {
+                        tracing::warn!(
+                            "  ! This candidate cannot vote until this is fixed: {}",
+                            problem
+                        );
+                    }
                     config.is_validator = false;
                 }
             }
         } else {
-            if cfg!(feature = "phase-c-real-fleet") {
+            if cfg!(feature = "phase-c-real-fleet")
+                || validator_set_history::has_certified_authority(&config.data_dir)?
+            {
                 membership?;
             }
             chain.initialize_pbft_safety_journal(
@@ -1015,103 +982,7 @@ async fn main() -> Result<()> {
         anyhow::bail!("Phase C cannot enable a reduced small-cluster quorum");
     }
     if config.is_validator {
-        let tip_hash = chain.tip_hash()?;
-        let journal = chain.pbft_safety_journal()?;
-        for (block, certificate) in journal.recovered_prepared()? {
-            let height = block.header.height;
-            let authority = validator_set_history::verification_set_at(
-                &config.data_dir,
-                height,
-                &config.validator_set,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let pbft_authority: consensus::ValidatorSet = authority.into();
-            let next_view = certificate
-                .prepared_view
-                .checked_add(1)
-                .context("recovered prepared view has no successor")?;
-            let vote_context = common::ViewChangeVote {
-                height,
-                prev_hash: block.header.prev_hash.clone(),
-                new_view: next_view,
-                validator_id: config.node_id.clone(),
-                prepared: None,
-                signature: String::new(),
-            };
-            consensus::pbft::verify_prepared_certificate(
-                &vote_context,
-                &certificate,
-                &pbft_authority,
-                pbft_engine.rules(),
-            )?;
-            if height <= tip {
-                let canonical = chain
-                    .get_block_by_height(height)?
-                    .context("recovered prepared height is absent from the canonical chain")?;
-                if canonical.hash() != block.hash() {
-                    anyhow::bail!(
-                        "recovered prepared value conflicts with finalized chain history"
-                    );
-                }
-            } else if height == tip.saturating_add(1) && block.header.prev_hash == tip_hash {
-                pbft_engine.restore_prepared(block, certificate, pbft_authority)?;
-                tracing::warn!(height, "Recovered durable PBFT prepared round");
-            } else {
-                anyhow::bail!("recovered prepared value cannot be attached to the canonical tip");
-            }
-        }
-        for (height, prev_hash, block_hash, signature, pq_signature) in
-            journal.recovered_commits()?
-        {
-            if height <= tip {
-                let canonical = chain
-                    .get_block_by_height(height)?
-                    .context("recovered COMMIT height is absent from canonical history")?;
-                if canonical.hash() != block_hash || canonical.header.prev_hash != prev_hash {
-                    anyhow::bail!("recovered COMMIT conflicts with finalized chain history");
-                }
-                continue;
-            }
-            if height != tip.saturating_add(1) || prev_hash != tip_hash {
-                anyhow::bail!("recovered COMMIT cannot be attached to the canonical tip");
-            }
-            let vote = common::BlockSignature {
-                validator_id: config.node_id.clone(),
-                pubkey: journal.validator_pubkey().to_owned(),
-                signature,
-                pq_signature,
-            };
-            pbft_engine
-                .commit(&block_hash, &config.node_id, vote)
-                .context("recovered COMMIT has no matching durable prepared round")?;
-            tracing::warn!(
-                event = "pbft_local_commit_recovered",
-                validator_id = %config.node_id,
-                chain_id = %config.chain_id,
-                genesis_hash = %config.network_genesis_hash,
-                height,
-                parent_hash = %prev_hash,
-                block_hash = %block_hash,
-                "Recovered durable local PBFT COMMIT before P2P and sync services start"
-            );
-        }
-        for vote in journal.recovered_view_change_votes()? {
-            let authority = validator_set_history::verification_set_at(
-                &config.data_dir,
-                vote.height,
-                &config.validator_set,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let pbft_authority: consensus::ValidatorSet = authority.into();
-            consensus::pbft::verify_view_change_vote(&vote, &pbft_authority, pbft_engine.rules())?;
-            if vote.height <= tip {
-                continue;
-            }
-            if vote.height != tip.saturating_add(1) || vote.prev_hash != tip_hash {
-                anyhow::bail!("recovered view-change vote cannot be attached to the canonical tip");
-            }
-            pbft_engine.receive_view_change(vote, &pbft_authority)?;
-        }
+        pbft_recovery::restore_recorded_votes(&mut pbft_engine, &chain, &config)?;
     }
 
     // â”€â”€ Rebuild publisher index from chain history â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1138,7 +1009,7 @@ async fn main() -> Result<()> {
     }
     if (config.is_validator || config.admission_auto_activate)
         && dialable_seeds.is_empty()
-        && !config::allow_isolated_empty_p2p_seeds(config.is_testnet)
+        && !config::PolicyEnv::from_env().allows_isolated_validator(config.is_testnet)
     {
         anyhow::bail!(
             "CREG_IS_VALIDATOR=true requires at least one dialable P2P seed \
@@ -1214,6 +1085,7 @@ async fn main() -> Result<()> {
         equivocation: crate::equivocation_monitor::EquivocationMonitor::from_env(
             &config.data_dir,
             config.vote_v4_activation_height,
+            config.is_validator,
         ),
     }));
 
@@ -1795,41 +1667,6 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c    => { tracing::info!("Received Ctrl-C â€” shutting down..."); }
         _ = terminate => { tracing::info!("Received SIGTERM â€” shutting down..."); }
-    }
-}
-fn partition_config_errors(errors: &[String], is_validator: bool) -> (Vec<String>, Vec<String>) {
-    let mut warnings = Vec::new();
-    let mut hard_errors = Vec::new();
-    for err in errors {
-        let is_optional_l1_notice = err.starts_with("CREG_REGISTRY_ADDR is the zero address")
-            || err.starts_with("CREG_GOVERNANCE_ADDR is the zero address")
-            || err.starts_with("CREG_TOKEN_ADDR is not set")
-            || (!is_validator && err.starts_with("CREG_STAKING_ADDR is not set"));
-        if is_optional_l1_notice {
-            warnings.push(err.clone());
-        } else {
-            hard_errors.push(err.clone());
-        }
-    }
-    (warnings, hard_errors)
-}
-
-#[cfg(test)]
-mod config_partition_tests {
-    use super::partition_config_errors;
-
-    #[test]
-    fn cors_interval_ipfs_and_secrets_errors_are_always_fatal() {
-        let sample = vec![
-            "CREG_TOKEN_ADDR is not set. Wallet balances...".to_string(),
-            "CREG_CORS_ALLOW_CREDENTIALS=true cannot be used with wildcard".to_string(),
-            "CREG_BLOCK_INTERVAL must be > 0 seconds".to_string(),
-            "CREG_IPFS_URL is empty.".to_string(),
-            "CREG_VALIDATOR_KEY must not be set when CREG_SECRETS_BACKEND=vault".to_string(),
-        ];
-        let (warnings, hard) = partition_config_errors(&sample, false);
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(hard.len(), 4);
     }
 }
 // explorer and rate_limit are declared here so they're available to api.rs

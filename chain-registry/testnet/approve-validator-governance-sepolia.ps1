@@ -19,6 +19,7 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $scriptDir
 Set-Location $repoRoot
+. (Join-Path $scriptDir "governance-proposal.ps1")
 
 function Import-DotEnv {
     param([string]$Path)
@@ -127,5 +128,7 @@ $after = Get-ValidatorState -Addr $Applicant
 if ($after -and $after.state -eq 2) {
     Write-Host "OK. Applicant is Active on L1." -ForegroundColor Green
 } else {
-    Write-Host "Proposal submitted; poll with register-validator-2-sepolia.ps1 -CheckOnly" -ForegroundColor Yellow
+    Write-Host "Applicant is not Active on L1 yet." -ForegroundColor Yellow
+    Write-GovernanceOutcome -Cast $cast -Governance $gov -ProposalId $proposalId -RpcUrl $RpcUrl | Out-Null
+    Write-Host "An application expires 7 days after it was made, so execute the approval before then."
 }

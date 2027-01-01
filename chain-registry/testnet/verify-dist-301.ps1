@@ -37,7 +37,6 @@ $assets = @(
     "chain-registry-$Version-macos-amd64.tar.gz",
     "chain-registry-$Version-windows-amd64.zip",
     "SHA256SUMS",
-    "SHA256SUMS.sig",
     "SHA256SUMS.bundle"
 )
 

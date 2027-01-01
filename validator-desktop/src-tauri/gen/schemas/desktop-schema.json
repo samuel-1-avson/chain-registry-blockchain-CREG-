@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the candidate_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-candidate-profile",
+          "markdownDescription": "Enables the candidate_profile command without any pre-configured scope."
+        },
+        {
           "description": "Enables the check_ai_config command without any pre-configured scope.",
           "type": "string",
           "const": "allow-check-ai-config",
@@ -343,6 +349,12 @@
           "type": "string",
           "const": "allow-teardown-runtime",
           "markdownDescription": "Enables the teardown_runtime command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the candidate_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-candidate-profile",
+          "markdownDescription": "Denies the candidate_profile command without any pre-configured scope."
         },
         {
           "description": "Denies the check_ai_config command without any pre-configured scope.",

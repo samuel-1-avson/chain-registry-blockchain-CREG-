@@ -1,14 +1,14 @@
 // crates/cli/src/update.rs
 // Verified self-update for the `creg` CLI.
 //
-// Updates are explicit (the caller must pass --yes), use GitHub release
-// metadata, require a SHA-256 digest from the release, and stage the binary
+// Updates are explicit (the caller must pass --yes) and need `cosign`. The
+// release's SHA256SUMS must be signed by the CREG release workflow for that
+// tag; only then is the archive downloaded, compared with it, and staged
 // before replacing the currently running executable. No private keys or node
 // data are read by this module.
 
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
-use futures::StreamExt;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -22,13 +22,20 @@ use std::{
 const DEFAULT_GITHUB_REPO: &str = "samuel-1-avson/chain-registry-blockchain-CREG-";
 const GITHUB_API: &str = "https://api.github.com";
 
+/// Releases are signed by this workflow, run from the release's own tag. The
+/// identity is fixed on purpose: `CREG_GITHUB_REPO` cannot change it.
+const RELEASE_ISSUER: &str = "https://token.actions.githubusercontent.com";
+const RELEASE_IDENTITY: &str = "https://github.com/samuel-1-avson/chain-registry-blockchain-CREG-/.github/workflows/release-binaries.yml@refs/tags/";
+const COSIGN_INSTALL_URL: &str = "https://docs.sigstore.dev/cosign/system_config/installation/";
+
 #[derive(Debug, Clone)]
 struct ReleaseCandidate {
     tag: String,
     version: Version,
     asset_name: String,
     download_url: String,
-    expected_sha256: String,
+    manifest_url: String,
+    bundle_url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,13 +47,26 @@ struct GithubRelease {
     assets: Vec<GithubAsset>,
 }
 
+impl GithubRelease {
+    fn asset_url(&self, name: &str) -> Option<&str> {
+        self.assets
+            .iter()
+            .find(|asset| asset.name == name)
+            .map(|asset| asset.browser_download_url.as_str())
+    }
+
+    /// URLs of SHA256SUMS and its signature bundle, when both are published.
+    fn signed_manifest(&self) -> Option<(String, String)> {
+        let manifest = self.asset_url("SHA256SUMS")?;
+        let bundle = self.asset_url("SHA256SUMS.bundle")?;
+        Some((manifest.to_string(), bundle.to_string()))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct GithubAsset {
     name: String,
     browser_download_url: String,
-    /// GitHub may expose a digest directly; SHA256SUMS remains the fallback
-    /// for older releases and is required when this field is absent.
-    digest: Option<String>,
 }
 
 pub async fn run(check_only: bool, confirm: bool, requested_version: Option<&str>) -> Result<()> {
@@ -69,7 +89,7 @@ pub async fn run(check_only: bool, confirm: bool, requested_version: Option<&str
         );
     }
 
-    let candidate = fetch_github_release(&repo, requested_tag.as_deref()).await?;
+    let candidate = fetch_github_release(GITHUB_API, &repo, requested_tag.as_deref()).await?;
 
     if requested.is_none() && candidate.version <= current {
         println!(
@@ -182,10 +202,14 @@ fn pick_release_with_asset(
     ))
 }
 
-async fn fetch_github_release(repo: &str, requested: Option<&str>) -> Result<ReleaseCandidate> {
+async fn fetch_github_release(
+    api: &str,
+    repo: &str,
+    requested: Option<&str>,
+) -> Result<ReleaseCandidate> {
     let client = http_client()?;
     let releases = if let Some(tag) = requested {
-        let url = format!("{GITHUB_API}/repos/{repo}/releases/tags/{tag}");
+        let url = format!("{api}/repos/{repo}/releases/tags/{tag}");
         vec![client
             .get(url)
             .send()
@@ -197,7 +221,7 @@ async fn fetch_github_release(repo: &str, requested: Option<&str>) -> Result<Rel
             .await
             .context("GitHub release metadata was not valid JSON")?]
     } else {
-        let url = format!("{GITHUB_API}/repos/{repo}/releases?per_page=30");
+        let url = format!("{api}/repos/{repo}/releases?per_page=30");
         client
             .get(url)
             .send()
@@ -210,37 +234,127 @@ async fn fetch_github_release(repo: &str, requested: Option<&str>) -> Result<Rel
             .context("GitHub release list was not valid JSON")?
     };
 
-    let (release, asset) = pick_release_with_asset(releases, requested.is_some())?;
-    let version = normalize_tag(&release.tag_name)?;
-    let expected_sha256 = match asset.digest.as_deref() {
-        Some(digest) => canonical_sha256(digest.strip_prefix("sha256:").unwrap_or(digest))?,
-        None => {
-            let manifest = release
-                .assets
-                .iter()
-                .find(|asset| asset.name.eq_ignore_ascii_case("SHA256SUMS"))
-                .ok_or_else(|| anyhow::anyhow!("release has no SHA256SUMS asset"))?;
-            let manifest_bytes = client
-                .get(&manifest.browser_download_url)
-                .send()
-                .await
-                .context("SHA256SUMS download failed")?
-                .error_for_status()
-                .context("SHA256SUMS asset was not available")?
-                .bytes()
-                .await
-                .context("SHA256SUMS asset could not be read")?;
-            checksum_for_asset(&manifest_bytes, &asset.name)?
+    let releases = match requested {
+        Some(tag) => {
+            if let Some(other) = releases.iter().find(|release| release.tag_name != tag) {
+                bail!(
+                    "asked for release {tag} but GitHub returned {}",
+                    other.tag_name
+                );
+            }
+            releases
         }
+        None => signed_releases(releases),
     };
+    let (release, asset) = pick_release_with_asset(releases, requested.is_some())?;
+    let (manifest_url, bundle_url) = release.signed_manifest().ok_or_else(|| {
+        anyhow::anyhow!(
+            "release {} is not signed (it has no SHA256SUMS.bundle), so it cannot be installed",
+            release.tag_name
+        )
+    })?;
 
     Ok(ReleaseCandidate {
+        version: normalize_tag(&release.tag_name)?,
         tag: release.tag_name,
-        version,
         asset_name: asset.name,
         download_url: asset.browser_download_url,
-        expected_sha256,
+        manifest_url,
+        bundle_url,
     })
+}
+
+/// Drop releases that cannot be verified, and name the newest one.
+fn signed_releases(releases: Vec<GithubRelease>) -> Vec<GithubRelease> {
+    let (signed, unsigned): (Vec<_>, Vec<_>) = releases
+        .into_iter()
+        .partition(|release| release.signed_manifest().is_some());
+    if let Some(newest) = unsigned
+        .iter()
+        .filter(|release| !release.draft)
+        .filter(|release| select_platform_asset(&release.assets, &release.tag_name).is_ok())
+        .max_by_key(|release| normalize_tag(&release.tag_name).ok())
+    {
+        println!(
+            "{} Release {} is not signed and was skipped.",
+            "ℹ".blue(),
+            newest.tag_name
+        );
+    }
+    signed
+}
+
+/// Check with cosign that `manifest` was signed by the release workflow for
+/// `tag`. Fails when cosign is missing.
+fn verify_manifest_signature(manifest: &[u8], bundle: &[u8], tag: &str) -> Result<()> {
+    let dir = tempfile::tempdir().context("could not create a directory for the signature")?;
+    let manifest_path = dir.path().join("SHA256SUMS");
+    let bundle_path = dir.path().join("SHA256SUMS.bundle");
+    fs::write(&manifest_path, manifest)?;
+    fs::write(&bundle_path, bundle)?;
+    let output = std::process::Command::new("cosign")
+        .arg("verify-blob")
+        .arg("--bundle")
+        .arg(&bundle_path)
+        .arg("--certificate-identity")
+        .arg(format!("{RELEASE_IDENTITY}{tag}"))
+        .arg("--certificate-oidc-issuer")
+        .arg(RELEASE_ISSUER)
+        .arg(&manifest_path)
+        .output()
+        .with_context(|| {
+            format!(
+                "cosign 3 or newer is required to verify the release signature. \
+                 Install it from {COSIGN_INSTALL_URL} and run this again"
+            )
+        })?;
+    if !output.status.success() {
+        bail!(
+            "the signature on SHA256SUMS is not from the CREG release workflow for {tag}; \
+             nothing was installed.\n{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+async fn download(client: &reqwest::Client, url: &str, what: &str) -> Result<Vec<u8>> {
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(180))
+        .send()
+        .await
+        .with_context(|| format!("{what} download failed"))?
+        .error_for_status()
+        .with_context(|| format!("{what} was not available"))?;
+    let bytes = response
+        .bytes()
+        .await
+        .with_context(|| format!("{what} could not be read"))?;
+    Ok(bytes.to_vec())
+}
+
+/// Download the archive, but only after `verify` accepted the signature on the
+/// manifest that names its digest.
+async fn download_verified(
+    candidate: &ReleaseCandidate,
+    verify: impl FnOnce(&[u8], &[u8], &str) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let client = http_client()?;
+    let manifest = download(&client, &candidate.manifest_url, "SHA256SUMS").await?;
+    let bundle = download(&client, &candidate.bundle_url, "SHA256SUMS.bundle").await?;
+    verify(&manifest, &bundle, &candidate.tag)?;
+    println!("  {} Release signature verified", "✓".green());
+    let expected = checksum_for_asset(&manifest, &candidate.asset_name)?;
+
+    println!("{} Downloading {}...", "→".cyan(), candidate.asset_name);
+    let bytes = download(&client, &candidate.download_url, "update artifact").await?;
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if actual != expected {
+        bail!("update checksum mismatch (expected {expected}, got {actual})");
+    }
+    println!("  {} SHA-256 verified: {}", "✓".green(), &actual[..16]);
+    Ok(bytes)
 }
 
 fn http_client() -> Result<reqwest::Client> {
@@ -310,30 +424,7 @@ fn checksum_for_asset(manifest: &[u8], asset_name: &str) -> Result<String> {
 }
 
 async fn install_update(candidate: &ReleaseCandidate) -> Result<()> {
-    println!("{} Downloading {}...", "→".cyan(), candidate.asset_name);
-    let client = http_client()?;
-    let response = client
-        .get(&candidate.download_url)
-        .timeout(Duration::from_secs(180))
-        .send()
-        .await
-        .context("failed to download update artifact")?
-        .error_for_status()
-        .context("update artifact was not available")?;
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        bytes.extend_from_slice(&chunk.context("error reading update artifact")?);
-    }
-    let actual = hex::encode(Sha256::digest(&bytes));
-    if actual != candidate.expected_sha256 {
-        bail!(
-            "update checksum mismatch (expected {}, got {})",
-            candidate.expected_sha256,
-            actual
-        );
-    }
-    println!("  {} SHA-256 verified: {}", "✓".green(), &actual[..16]);
+    let bytes = download_verified(candidate, verify_manifest_signature).await?;
 
     let current_exe = std::env::current_exe().context("cannot determine current executable")?;
     let staging = unique_staging_dir(&current_exe)?;
@@ -688,7 +779,6 @@ mod tests {
                 .map(|name| GithubAsset {
                     name: (*name).into(),
                     browser_download_url: format!("https://example.invalid/{name}"),
-                    digest: None,
                 })
                 .collect(),
         }
@@ -732,6 +822,160 @@ mod tests {
         let releases = vec![release("v1.0.0", &["notes.txt"])];
         assert!(pick_release_with_asset(releases, false).is_err());
         assert!(pick_release_with_asset(Vec::new(), false).is_err());
+    }
+
+    const TAG: &str = "v9.9.9-test";
+
+    /// Signs like the release workflow in this test: tag plus digest.
+    fn sign(manifest: &[u8], tag: &str) -> Vec<u8> {
+        format!("{tag} {}", hex::encode(Sha256::digest(manifest))).into_bytes()
+    }
+
+    fn check(manifest: &[u8], bundle: &[u8], tag: &str) -> Result<()> {
+        anyhow::ensure!(bundle == sign(manifest, tag), "bad signature");
+        Ok(())
+    }
+
+    /// A GitHub API with one release `TAG` holding `files`. Returns its address
+    /// and the names of the files that were downloaded.
+    async fn serve_release(
+        files: Vec<(String, Vec<u8>)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::{extract::Path as UrlPath, http::StatusCode, routing::get, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let assets: Vec<_> = files
+            .iter()
+            .map(|(name, bytes)| {
+                serde_json::json!({
+                    "name": name,
+                    "browser_download_url": format!("{api}/files/{name}"),
+                    // GitHub computes this from whatever was uploaded.
+                    "digest": format!("sha256:{}", hex::encode(Sha256::digest(bytes))),
+                })
+            })
+            .collect();
+        let release = serde_json::json!({ "tag_name": TAG, "assets": assets });
+        let downloads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = downloads.clone();
+        let list = serde_json::json!([release.clone()]);
+        let app = Router::new()
+            .route("/repos/o/r/releases", get(move || async { Json(list) }))
+            .route(
+                "/repos/o/r/releases/tags/:tag",
+                get(move || async { Json(release) }),
+            )
+            .route(
+                "/files/:name",
+                get(move |UrlPath(name): UrlPath<String>| async move {
+                    log.lock().unwrap().push(name.clone());
+                    let file = files.into_iter().find(|(file, _)| *file == name);
+                    file.map(|(_, bytes)| bytes).ok_or(StatusCode::NOT_FOUND)
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (api, downloads)
+    }
+
+    fn archive_name() -> String {
+        let names = creg_assets(TAG);
+        let release = release(TAG, &names.iter().map(String::as_str).collect::<Vec<_>>());
+        select_platform_asset(&release.assets, TAG).unwrap().name
+    }
+
+    fn sums(archive: &[u8]) -> Vec<u8> {
+        let digest = hex::encode(Sha256::digest(archive));
+        format!("{digest}  {}\n", archive_name()).into_bytes()
+    }
+
+    async fn update(
+        files: Vec<(String, Vec<u8>)>,
+        requested: Option<&str>,
+    ) -> (Result<Vec<u8>>, Vec<String>) {
+        let (api, downloads) = serve_release(files).await;
+        let result = match fetch_github_release(&api, "o/r", requested).await {
+            Ok(candidate) => download_verified(&candidate, check).await,
+            Err(error) => Err(error),
+        };
+        let downloads = downloads.lock().unwrap().clone();
+        (result, downloads)
+    }
+
+    #[tokio::test]
+    async fn a_signed_release_is_downloaded_after_its_manifest() {
+        let manifest = sums(b"genuine");
+        let files = vec![
+            (archive_name(), b"genuine".to_vec()),
+            ("SHA256SUMS".into(), manifest.clone()),
+            ("SHA256SUMS.bundle".into(), sign(&manifest, TAG)),
+        ];
+        for requested in [None, Some(TAG)] {
+            let (result, downloads) = update(files.clone(), requested).await;
+            assert_eq!(result.unwrap(), b"genuine");
+            let order = ["SHA256SUMS", "SHA256SUMS.bundle", &archive_name()];
+            assert_eq!(downloads, order);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forged_manifest_stops_the_update_before_the_archive_is_requested() {
+        let forged = sums(b"tampered");
+        for bundle in [
+            sign(&sums(b"genuine"), TAG),
+            sign(&forged, "v0.4.8-testnet"),
+        ] {
+            let files = vec![
+                (archive_name(), b"tampered".to_vec()),
+                ("SHA256SUMS".into(), forged.clone()),
+                ("SHA256SUMS.bundle".into(), bundle),
+            ];
+            let (result, downloads) = update(files, Some(TAG)).await;
+            let error = format!("{:#}", result.expect_err("the signature does not match"));
+            assert!(error.contains("bad signature"), "{error}");
+            assert!(!downloads.contains(&archive_name()), "{downloads:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tampered_archive_is_refused_although_github_reports_its_digest() {
+        let manifest = sums(b"genuine");
+        let files = vec![
+            (archive_name(), b"tampered".to_vec()),
+            ("SHA256SUMS".into(), manifest.clone()),
+            ("SHA256SUMS.bundle".into(), sign(&manifest, TAG)),
+        ];
+        let (result, _) = update(files, Some(TAG)).await;
+        let error = format!("{:#}", result.expect_err("the archive was replaced"));
+        assert!(error.contains("checksum mismatch"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_release_is_refused_by_name_and_skipped_otherwise() {
+        let files = vec![
+            (archive_name(), b"genuine".to_vec()),
+            ("SHA256SUMS".into(), sums(b"genuine")),
+        ];
+        let (result, downloads) = update(files.clone(), Some(TAG)).await;
+        let error = format!("{:#}", result.expect_err("the release is not signed"));
+        assert!(error.contains("not signed"), "{error}");
+        assert!(downloads.is_empty(), "{downloads:?}");
+        let (result, downloads) = update(files, None).await;
+        assert!(result.is_err());
+        assert!(downloads.is_empty(), "{downloads:?}");
+    }
+
+    #[tokio::test]
+    async fn github_cannot_answer_with_another_release() {
+        let manifest = sums(b"genuine");
+        let files = vec![
+            (archive_name(), b"genuine".to_vec()),
+            ("SHA256SUMS".into(), manifest.clone()),
+            ("SHA256SUMS.bundle".into(), sign(&manifest, TAG)),
+        ];
+        let (result, downloads) = update(files, Some("v10.0.0")).await;
+        let error = format!("{:#}", result.expect_err("another tag was returned"));
+        assert!(error.contains("v10.0.0") && error.contains(TAG), "{error}");
+        assert!(downloads.is_empty(), "{downloads:?}");
     }
 
     #[test]

@@ -525,7 +525,7 @@ The signed chain spec contains the bootstrap validator set. After genesis, the v
 
 ### 9.7 Equivocation Evidence (ADR-016)
 
-A validator that signs two conflicting messages for the same slot equivocates. CREG's detector produces self-contained evidence that anyone can verify, for Ed25519 and hybrid votes, with `creg evidence verify-equivocation`. Detection is permissionless and can run on any node, including observers; on R7 it has run opt-in on one observer since 2026-11-15 **[LIVE]**.
+A validator that signs two conflicting messages for the same slot equivocates. CREG's detector produces self-contained evidence that anyone can verify, for Ed25519 and hybrid votes, with `creg evidence verify-equivocation`. Detection is permissionless and can run on any node, including observers; on R7 it has run opt-in on one observer since 2026-11-15 **[LIVE]**. In current fleet builds every validator runs it and cannot switch it off, while observers opt in **[BUILT]**.
 
 Penalties follow ADR-016's three phases. Phase 1 — governance-mediated penalties — is **[BUILT]**: the decisions are resolved (Critical, 30% per proven offense), `creg evidence slash-proposal` builds the Governance proposal offline from verified evidence, contract tests drill execution end to end, and an operator runbook covers verification, deduplication and confirmation. It has not been exercised on R7: no evidence has been recorded against the live set and no slash proposal has been submitted, so equivocation on R7 is still detectable and provable but has cost no validator anything. Contract-enforced penalties wait for the next contract migration **[PROPOSED]**, and trustless on-chain proof would be added only if mainnet requires it.
 
@@ -559,7 +559,7 @@ R7 uses a fresh set of Sepolia contracts deployed for the network launch on 2026
 | Contract | R7 Sepolia address | Deployed code vs current source | Role |
 | --- | --- | --- | --- |
 | `CregToken.sol` (tCREG) | `0xbC2a72107C6765364D0A822a88A6e6C61f30EAa6` | Matches | ERC-20 testnet token with a 42M cap and permit support |
-| `Governance.sol` | `0x0AB4Db22A9902B8Ef678aBd408889af22277d24E` | Matches `Governance.sol` (not `GovernanceV2`) | 2-of-3 multisig; owns the token and controls parameters |
+| `Governance.sol` | `0x0AB4Db22A9902B8Ef678aBd408889af22277d24E` | **Differs** since the execution delay was added to the source; it matched `Governance.sol` on 2026-11-30 | 2-of-3 multisig; owns the token and controls parameters |
 | `Staking.sol` | `0x61c00EBe7C46f0bcE63942F7E15Bcc434DFC9B7C` | **Differs** | Publisher and validator stake, admission, unbonding, slashing |
 | `Registry.sol` | `0x23c7FB8e6fd932C1078Ff76244470557E5e6bd99` | **Differs** | L1 package lifecycle and EIP-712 finalize/revoke paths |
 | `Reputation.sol` | `0x0106D8696B110aBbe0DFa7476b58104fF4c3e5f7` | Matches | Validator and publisher scoring (0–100; new accounts start at 50) |
@@ -571,7 +571,7 @@ R7 uses a fresh set of Sepolia contracts deployed for the network launch on 2026
 What the differences mean:
 
 - **Staking and Registry predate the 2026-11-14 contract fixes.** Those fixes (validator-list de-duplication, slash-pool share accounting across epochs, and release of self-revocation bonds) are in the source with proof-of-concept tests, but the R7 contracts were deployed before them and are not upgradeable in place. They apply only after a coordinated redeployment.
-- **Governance has no execution delay on R7.** `GovernanceV2` in the source adds a two-day `EXECUTION_DELAY`; the deployed contract is the original `Governance.sol`, so an approved proposal executes immediately once two of three signers approve.
+- **Governance has no execution delay on R7.** The deployed contract is the original `Governance.sol`, so an approved proposal executes immediately once two of three signers approve. `Governance.sol` in the source now queues approved proposals for at least 48 hours **[BUILT]**; it applies only after a coordinated redeployment.
 - **ValidatorRewards** differs from the current source; reward dispatch is not live in any case.
 
 Other accounts: the treasury/deployer EOA is `0x3A3206D683441AA91cCA7CD5757B1F0ca463213A` and the faucet wallet is `0x721C8dBD8208CA9dBdcC12AE9339225458608B81`. The addresses of the retired `creg-testnet-1` network (beginning `0x3060`, `0x167A`, `0x122B`, `0x0fC1` and `0xD0F4`) must not be used.
@@ -745,7 +745,7 @@ On R7, on-chain authority is the deployed `Governance.sol`, a 2-of-3 multisig th
 - The emergency validator admission path.
 - Security incident response, audit scope and release gating.
 
-ADR-012 separates emergency powers from ordinary governance. `GovernanceV2` adds a two-day timelock and is in the source, but adopting it requires a coordinated contract migration.
+ADR-012 separates emergency powers from ordinary governance. In the source, `Governance.sol` queues an approved proposal for at least 48 hours, accepts its cancellation by as many signers as approve one, and lets it expire 14 days after the delay. Emergency pause, unpause and package revocation do not wait **[BUILT]**. The delay gives notice; it does not stop two compromised signers of three. Adopting it requires a coordinated contract migration. `GovernanceV2` is a separate token-voting design and is not active.
 
 ### 12.1 Open Decisions
 
@@ -831,7 +831,7 @@ The Registry qualification and legacy checkpoint entry points revert, every ship
 | Validator cartel above the quorum threshold | Reduced by staking, transparency and diversity; not eliminated, and not yet economically deterred |
 | Equivocation without penalty | Detected and provable; governance slashing path built but unexercised on R7 |
 | Novel malware missed by scanners | Reduced by defense in depth; not eliminated. Detection quality on real-world packages is not yet measured |
-| L1 contract bugs | No external audit; known fixes are not deployed on R7; governance has no timelock |
+| L1 contract bugs | No external audit; known fixes are not deployed on R7; the governance execution delay is built but not deployed |
 | Post-quantum transition | Hybrid signatures are built but not activated; ML-DSA libraries are young and not externally reviewed |
 | Validator key exposure in one process | The four-zone runtime is not deployed on R7 |
 | Silent outage while idle | No heartbeat; idle and stalled look alike (ADR-021) |
@@ -1017,7 +1017,7 @@ Observed on 2026-11-30 from the public API, faucet and explorer. See [CREG-COMPL
 | Hybrid post-quantum signatures | Built; not activated |
 | Four-zone runtime | Built; not deployed |
 | Slashing, rewards, fees | Not live |
-| Contracts | Staking, Registry and ValidatorRewards predate current source; governance has no timelock |
+| Contracts | Staking, Registry, ValidatorRewards and Governance predate current source; the deployed governance has no execution delay |
 | External audit | SEC-401 scoped; not started |
 | Mainnet | Not launched |
 
@@ -1066,7 +1066,7 @@ Key risks:
 - Stake has never been slashed: the governance slashing path is built but unexercised on R7, and no rewards are paid.
 - Public alpha infrastructure can degrade, restart, or expose inconsistent pending state.
 - IPFS content must be pinned to remain retrievable.
-- The L1 contracts are not externally audited, known fixes are not deployed on R7, and governance has no timelock.
+- The L1 contracts are not externally audited, known fixes are not deployed on R7, and the deployed governance contract has no execution delay.
 - Hybrid post-quantum signatures are not active; until they are, every signature is classical Ed25519.
 - Authoritative npm/PyPI ownership is not production-ready, and the official npm authentication-mode signal is unavailable.
 - Weak-subjectivity tooling does not replace a real, independently verified checkpoint and a live multi-operator rehearsal.
