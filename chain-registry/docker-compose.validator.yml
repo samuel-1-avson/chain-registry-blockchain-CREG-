@@ -110,6 +110,9 @@ services:
       # AppArmor is optional on legacy single-container deployments; set
       # CREG_SANDBOX_APPARMOR_PROFILE=creg-zone3-sandbox after loading
       # config/sandbox/zone3-apparmor.profile on the host.
+      # On stock Ubuntu 24.04 nsjail cannot start with the options in this
+      # file, and the node then refuses to sign. See
+      # docs/testnet-heal-evidence/2026-12-30-single-container-nsjail/README.md
       - apparmor=${CREG_SANDBOX_APPARMOR_PROFILE:-unconfined}
     pids_limit: 512
     restart: unless-stopped

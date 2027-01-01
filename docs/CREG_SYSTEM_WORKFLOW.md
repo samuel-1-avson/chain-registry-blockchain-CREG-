@@ -1153,11 +1153,14 @@ Rate limiting (`p2p_rate_limit.rs`) applies on ingress.
 | `CREG_IS_VALIDATOR` | `true` — enables pipeline vote path |
 | `CREG_VALIDATOR_KEY` | Ed25519 private key (hex) for votes and PBFT signatures |
 | `CREG_NODE_ID` | Must match registered identity |
-| `CREG_DEV_SANDBOX` | Must be **unset or `false`** on public validators (MAL-001) |
+| `CREG_DEV_SANDBOX` | Must be **unset or `false`** on public validators (MAL-001). With `CREG_TESTNET=true` it is the opt-out from the sandbox check below, for private labs only |
 | `CREG_CHAIN_SPEC_URL` | Signed chain spec (boot trust root) |
 | `CREG_ETH_RPC` | Sepolia RPC for staking sync |
 | `CREG_IPFS_URL` | IPFS API to fetch publisher tarballs |
 | `CREG_P2P_LISTEN` / `CREG_P2P_SEEDS` | libp2p connectivity to peer validators |
+| `CREG_PEERS` | HTTP address of at least one synced node, to fetch missed blocks |
+
+**Checks before signing.** A node signs only if its configuration is valid for a validator: the settings above, no wildcard CORS, no Docker socket, and the ML-DSA-44 key that the validator set names for it once hybrid signatures are scheduled. The published image, and any node with `CREG_TESTNET=false`, also needs an isolated sandbox that passes its self-test. Leaving `CREG_PUBLIC_VALIDATOR` unset does not turn that off. A validator that fails a check does not start. A candidate with `CREG_ADMISSION_AUTO_ACTIVATE=true` logs each problem as a warning at startup and stays an observer, even after it is admitted, until the problem is fixed.
 
 Public fleet validators use `Dockerfile.secure` (nsjail sandbox). Verify at runtime:
 

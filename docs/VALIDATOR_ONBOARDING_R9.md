@@ -92,7 +92,7 @@ of an R7 endpoint.
 | CPU / RAM / disk | The live GCP fleet uses `e2-standard-2` instances (2 vCPU, 8 GB RAM). The legacy checklist recommends 4 vCPU / 8 GB for headroom. Use a 50 GB+ SSD and leave space for snapshots and scanner databases. |
 | Network | Stable public IP; inbound **TCP 9001** for libp2p (the R9.1 P2P listen is `/ip4/0.0.0.0/tcp/9001`). Keep node RPC/gRPC/operator ports private: bind `CREG_LISTEN` to loopback or private interface, use a firewall, and never expose the operator API or port **8081** to the public internet. The public edge TLS proxy is operator-managed. |
 | Time sync | NTP/chrony active and healthy; consensus deadlines and certificate timestamps depend on it. |
-| Sandbox | Real nsjail/gVisor scanner isolation must pass the node's sandbox self-check. **Never** set `CREG_DEV_SANDBOX=true` in production, and do not fake scanner outputs. The node executes untrusted package code during verification. |
+| Sandbox | Real nsjail/gVisor scanner isolation must pass the node's sandbox self-check. **Never** set `CREG_DEV_SANDBOX=true` in production, and do not fake scanner outputs. The node executes untrusted package code during verification. Newer node images refuse to sign without a working sandbox, whether or not `CREG_PUBLIC_VALIDATOR` is set. Docker on stock Ubuntu 24.04 needs extra options for nsjail: see the [test results](testnet-heal-evidence/2026-12-30-single-container-nsjail/README.md). |
 | Kubo | Run `ipfs/kubo` on the validator host with gateway/API bound to loopback (`127.0.0.1:8080`, `127.0.0.1:5001`). Validators use it to fetch publisher CIDs. Do not expose the Kubo API publicly. |
 | Filesystem ownership | The node runs as **uid/gid 10002**. Own the data directory and mounted key files with `10002:10002`; key files mode `0600`, read-only mount. Seed files and mnemonic backups must never be world-readable or committed to git. |
 
@@ -252,6 +252,9 @@ for admission:
 - Check logs for a healthy peer mesh, hybrid signature verification, and no
   sandbox/scanner-degraded warnings. Public metrics docs are disabled in the
   fleet.
+- Search the startup log for `This candidate cannot vote until this is fixed`
+  and fix every line. Once admitted, a candidate that fails a check counts
+  toward the quorum but cannot vote.
 - Do not expose the candidate's RPC or gRPC endpoints to the internet.
 - Do not run the validator seed on any other host, even for testing. A second
   signer with the same key violates the operator safety rules.
