@@ -205,6 +205,11 @@ enum Commands {
         /// IPFS API URL for upload/pin. Overrides `CREG_IPFS_URL` and config file.
         #[arg(long, env = "CREG_IPFS_URL")]
         ipfs_url: Option<String>,
+        /// Ethereum RPC URL for the early on-chain publisher stake preflight
+        /// (runs before any IPFS upload; when omitted, SEPOLIA_RPC_URL or
+        /// CREG_ETH_RPC is used if set, otherwise the check is skipped with a warning).
+        #[arg(long)]
+        rpc_url: Option<String>,
         /// Offline signing: produce a signed JSON file instead of
         /// submitting to the node.  Use `creg submit-signed <file>` later.
         #[arg(long)]
@@ -357,10 +362,10 @@ enum Commands {
         /// Role to stake as.
         #[arg(short, long, value_enum, default_value_t = stake::StakeRole::Publisher)]
         role: stake::StakeRole,
-        /// Staking contract address (0x…). Defaults to the R7 testnet contract.
+        /// Staking contract address (0x…). Required via this flag or CREG_STAKING_ADDR; use contracts.staking from the signed chain spec (no built-in default).
         #[arg(long, env = "CREG_STAKING_ADDR")]
         staking_addr: Option<String>,
-        /// CREG token (ERC-20) address for the approve step (0x…).
+        /// tCREG (ERC-20) address for the approve step (0x…). Required via this flag or CREG_TOKEN_ADDR; must match the staking contract's cregToken().
         #[arg(long, env = "CREG_TOKEN_ADDR")]
         token_addr: Option<String>,
         /// EVM RPC URL.
@@ -1165,7 +1170,7 @@ async fn async_main() -> Result<()> {
     let cli = Cli::parse();
 
     if let Err(e) = Box::pin(run(cli)).await {
-        error_help::print_error_with_help(&e.to_string());
+        error_help::print_error_with_help(&format!("{e:#}"));
         std::process::exit(1);
     }
     Ok(())
@@ -1385,6 +1390,7 @@ async fn run(cli: Cli) -> Result<()> {
             shield,
             publisher_address,
             ipfs_url,
+            rpc_url,
             offline,
         } => {
             let (key_str, resolved_publisher_address) = profile::resolve_publisher_credentials(
@@ -1409,6 +1415,7 @@ async fn run(cli: Cli) -> Result<()> {
                     shield,
                     ipfs_url.as_deref(),
                     &output_path,
+                    rpc_url.as_deref(),
                 )
                 .await?;
             } else {
@@ -1422,6 +1429,7 @@ async fn run(cli: Cli) -> Result<()> {
                     cli.grpc_url.as_deref(),
                     ipfs_url.as_deref(),
                     shield,
+                    rpc_url.as_deref(),
                 )
                 .await?;
             }
