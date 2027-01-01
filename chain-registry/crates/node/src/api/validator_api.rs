@@ -1123,6 +1123,24 @@ pub(crate) async fn receive_vote(
                 .into_response();
         }
 
+        // The gossipsub path refuses these too.
+        if !vote.approved
+            && vote
+                .reject_reason
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "Reject vote is missing its reason".into(),
+                }),
+            )
+                .into_response();
+        }
+
         // 2. Verify the Ed25519 signature.
         let pubkey_bytes = match hex::decode(&vote.validator_pubkey) {
             Ok(b) => b,

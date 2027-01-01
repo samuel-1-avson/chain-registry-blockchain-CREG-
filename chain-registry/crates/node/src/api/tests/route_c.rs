@@ -357,6 +357,118 @@ async fn rest_receive_vote_keeps_hybrid_vote_parts() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Gossipsub refuses a reject without a reason, so the HTTP copy of the same
+/// vote must not count either.
+#[tokio::test]
+async fn rest_receive_vote_refuses_reject_without_reason() -> anyhow::Result<()> {
+    let (state, _tempdir, p2p_handle, tx_sender, _tx_receiver) = make_test_state(0).await?;
+    let (signing_key, validator_pubkey) = make_keypair();
+    let canonical = "npm:test@1.0.0";
+
+    state
+        .write()
+        .await
+        .set_validator_set(common::ValidatorSet::new(vec![validator(
+            "node-1",
+            &validator_pubkey,
+        )]));
+
+    let app = router(
+        state.clone(),
+        new_event_bus(),
+        RateLimiter::new(RateLimitConfig::default()),
+        AttestationStore::new(),
+        crate::config::CorsConfig::default(),
+        tx_sender,
+        p2p_handle,
+    );
+
+    for reason in [None, Some(""), Some("  ")] {
+        let mut vote = make_vote_message(
+            canonical,
+            &common::sha256_hex(b"vote-payload"),
+            "node-1",
+            &signing_key,
+            &validator_pubkey,
+            "creg-detect-v2.0.0",
+            false,
+        );
+        vote.reject_reason = reason.map(String::from);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/consensus/vote")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&vote)?))?,
+            )
+            .await?;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{reason:?}");
+        assert!(state.read().await.package_round(canonical).is_none());
+    }
+
+    Ok(())
+}
+
+/// The OpenAPI schemas are written by hand, so check them against the JSON a
+/// node sends.
+#[test]
+fn openapi_documents_every_vote_field() -> anyhow::Result<()> {
+    let seed = [21u8; 32];
+    let signing_key = SigningKey::from_bytes(&seed);
+    let mut vote = make_vote_message(
+        "npm:test@1.0.0",
+        &common::sha256_hex(b"vote-payload"),
+        "node-1",
+        &signing_key,
+        &hex::encode(signing_key.verifying_key().as_bytes()),
+        "creg-detect-v2.0.0",
+        false,
+    );
+    vote.reject_reason = Some("malicious".into());
+    add_hybrid_parts(
+        &mut vote,
+        &common::AnalysisCommittee::default(),
+        &common::crypto::SigningKey::hybrid_from_seeds(&seed, &[22u8; 32]),
+    )?;
+    vote.committee_qc_domain = Some(common::QUARANTINE_QC_DOMAIN.into());
+    vote.vote_v4.as_mut().expect("envelope").semantic_vote = Some(common::SemanticVoteV4 {
+        disposition: common::SemanticDispositionV4::QuarantineReview,
+        model_family: "family".into(),
+        finding_digests: Vec::new(),
+    });
+    let sent = serde_json::to_value(&vote)?;
+
+    let spec = serde_json::to_value(ApiDoc::openapi())?;
+    let body = &spec["paths"]["/v1/consensus/vote"]["post"]["requestBody"];
+    assert_eq!(
+        body["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/VoteGossip"
+    );
+    for (schema, json) in [
+        ("VoteGossip", &sent),
+        ("QcSignatureV1", &sent["committee_qc_signature"]),
+        ("VoteV4Envelope", &sent["vote_v4"]),
+        ("SemanticVoteV4", &sent["vote_v4"]["semantic_vote"]),
+    ] {
+        let schema_json = &spec["components"]["schemas"][schema];
+        for field in json.as_object().expect("object").keys() {
+            assert!(
+                schema_json["properties"][field].is_object(),
+                "{schema}.{field} is not documented"
+            );
+        }
+    }
+    let required = spec["components"]["schemas"]["VoteGossip"]["required"]
+        .as_array()
+        .expect("required fields");
+    for optional in ["vote_v4", "committee_qc_signature", "committee_qc_domain"] {
+        assert!(!required.contains(&optional.into()), "{optional}");
+    }
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn consensus_state_exposes_vote_metadata() -> anyhow::Result<()> {
     let (state, _tempdir, p2p_handle, tx_sender, _tx_receiver) = make_test_state(0).await?;
