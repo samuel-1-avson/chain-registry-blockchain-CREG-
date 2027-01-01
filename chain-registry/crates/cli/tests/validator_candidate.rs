@@ -81,3 +81,36 @@ fn reject_parent_components_before_absolute_path_normalization() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid candidate file path"));
 }
+
+#[test]
+fn lifecycle_commands_never_create_a_new_profile_or_fall_back_to_r7() {
+    for verb in ["start", "inspect", "stop"] {
+        candidate(verb, "absent", "Candidate profile unavailable");
+    }
+}
+
+#[test]
+fn launch_rejects_conflicting_signing_configuration_before_unlock() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_creg"))
+        .current_dir(home.path())
+        .env("CREG_IS_VALIDATOR", "true")
+        .args([
+            "validator",
+            "candidate",
+            "start",
+            "--profile",
+            "one",
+            "--profiles-dir",
+            "profiles",
+            "--passphrase-file",
+            "missing",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Conflicting validator environment"));
+    assert!(!home.path().join("profiles").exists());
+}

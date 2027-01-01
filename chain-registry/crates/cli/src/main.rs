@@ -657,7 +657,7 @@ enum AiCommands {
 
 #[derive(Subcommand, Debug, Clone)]
 enum ValidatorCommands {
-    /// Create and verify an offline R9.1 applicant identity.
+    /// Manage an R9.1 applicant identity and its local Linux runtime.
     Candidate {
         #[command(subcommand)]
         command: validator_candidate::Command,
@@ -1563,7 +1563,7 @@ async fn run(cli: Cli) -> Result<()> {
             let global_json = matches!(cli.output, OutputFormat::Json);
             match command {
                 ValidatorCommands::Candidate { command } => {
-                    validator_candidate::run(command, global_json)?;
+                    validator_candidate::run(command, global_json).await?;
                 }
                 ValidatorCommands::Onboard {
                     legacy_r7,

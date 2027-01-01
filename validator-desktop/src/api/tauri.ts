@@ -501,7 +501,13 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export type CandidateAction = "inspect" | "export" | "start" | "stop";
+
 export const desktopApi = {
+  candidateProfile: (action: CandidateAction, profile: string, passphraseFile: string, expectedContainer?: string) =>
+    invoke<import("../model/candidate").Candidate>("candidate_profile", {
+      action, profile, passphraseFile, expectedContainer: expectedContainer ?? null,
+    }),
   detectEnvironment: () => invoke<EnvironmentInfo>("detect_environment"),
   getBuildInfo: () => invoke<BuildInfo>("get_build_info"),
   getDiagnostics: () => invoke<unknown>("get_diagnostics"),
