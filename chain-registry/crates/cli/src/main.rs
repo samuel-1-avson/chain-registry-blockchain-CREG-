@@ -1563,7 +1563,7 @@ async fn run(cli: Cli) -> Result<()> {
             let global_json = matches!(cli.output, OutputFormat::Json);
             match command {
                 ValidatorCommands::Candidate { command } => {
-                    validator_candidate::run(command, global_json)?;
+                    validator_candidate::run(command, global_json).await?;
                 }
                 ValidatorCommands::Onboard {
                     legacy_r7,

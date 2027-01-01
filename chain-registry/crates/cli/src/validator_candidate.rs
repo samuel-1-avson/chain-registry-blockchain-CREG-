@@ -18,6 +18,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod runtime;
 mod storage;
 use storage::*;
 #[cfg(test)]
@@ -59,6 +60,18 @@ pub enum Command {
     },
     /// Recheck network, wallet, both signing keys and their binding.
     Verify(Options),
+    /// Unlock and start a local non-voting R9.1 candidate on Linux.
+    Start(Options),
+    /// Verify the identity and report the local runtime role, if supported.
+    Inspect(Options),
+    /// Stop only the recorded container for this verified profile.
+    Stop {
+        #[command(flatten)]
+        options: Options,
+        /// Refuse to stop a different container if the last inspected ID has changed.
+        #[arg(long)]
+        expected_container: Option<String>,
+    },
     /// Show public identity fingerprints after verification.
     Show(Options),
     /// Write a new public enrollment file for the incumbent operators.
@@ -228,6 +241,10 @@ fn create(dir: &Path, node_id: &str, wallet: &Path, pass: &str) -> Result<Enroll
 }
 
 fn unlock(dir: &Path, pass: &str) -> Result<Enrollment> {
+    Ok(unlock_identity(dir, pass)?.0.enrollment)
+}
+
+fn unlock_identity(dir: &Path, pass: &str) -> Result<(Profile, KeyFileV2)> {
     check_private(dir, true)?;
     let text = read_encrypted(&dir.join(PROFILE), pass)?;
     let profile: Profile =
@@ -249,7 +266,7 @@ fn unlock(dir: &Path, pass: &str) -> Result<Enrollment> {
         wallet_address(&profile.evm_key_file, pass)? == profile.enrollment.eth_address,
         "Candidate EVM wallet changed"
     );
-    Ok(profile.enrollment)
+    Ok((profile, identity))
 }
 
 fn export(public: &Enrollment, out: &Path) -> Result<()> {
@@ -295,10 +312,16 @@ fn endpoint(raw: &str) -> Result<std::net::SocketAddr> {
     Ok(addr)
 }
 
-pub fn run(cmd: Command, global_json: bool) -> Result<()> {
+pub async fn run(cmd: Command, global_json: bool) -> Result<()> {
+    if matches!(cmd, Command::Start(_)) {
+        runtime::check_environment()?;
+    }
     let opts = match &cmd {
         Command::Init { options, .. }
         | Command::Export { options, .. }
+        | Command::Inspect(options)
+        | Command::Start(options)
+        | Command::Stop { options, .. }
         | Command::Verify(options)
         | Command::Show(options) => options,
     };
@@ -351,6 +374,19 @@ pub fn run(cmd: Command, global_json: bool) -> Result<()> {
             }
             create(&dir, node_id, &wallet, &pass)?
         }
+        Command::Inspect(_) | Command::Start(_) | Command::Stop { .. } => {
+            let (profile, identity) = unlock_identity(&dir, &pass)?;
+            drop(pass);
+            let snapshot = runtime::manage(
+                &cmd,
+                &dir,
+                &profile,
+                &identity,
+                opts.passphrase_file.as_deref(),
+            )
+            .await?;
+            return report(opts, global_json, &profile.enrollment, Some(snapshot));
+        }
         _ => unlock(&dir, &pass)?,
     };
     if let Command::Export {
@@ -365,12 +401,17 @@ pub fn run(cmd: Command, global_json: bool) -> Result<()> {
         enrollment.public_p2p_endpoint =
             public_p2p_endpoint.as_deref().map(endpoint).transpose()?;
         export(&enrollment, out)?;
-        return report(opts, global_json, &enrollment);
+        return report(opts, global_json, &enrollment, None);
     }
-    report(opts, global_json, &public)
+    report(opts, global_json, &public, None)
 }
 
-fn report(opts: &Options, global_json: bool, public: &Enrollment) -> Result<()> {
+fn report(
+    opts: &Options,
+    global_json: bool,
+    public: &Enrollment,
+    snapshot: Option<runtime::Snapshot>,
+) -> Result<()> {
     use sha2::{Digest, Sha256};
     let fingerprint =
         |s: &str| -> Result<String> { Ok(hex::encode(Sha256::digest(hex::decode(s)?))) };
@@ -382,7 +423,7 @@ fn report(opts: &Options, global_json: bool, public: &Enrollment) -> Result<()> 
             serde_json::json!({
                 "profile_id": opts.profile, "node_id": public.node_id, "chain_id": public.chain_id,
                 "genesis_commitment": public.genesis_commitment, "eth_address": public.eth_address,
-                "ed25519_sha256": ed, "ml_dsa_44_sha256": pq, "identity_verified": true
+                "ed25519_sha256": ed, "ml_dsa_44_sha256": pq, "identity_verified": true, "runtime":snapshot
             })
         );
     } else {
@@ -390,6 +431,9 @@ fn report(opts: &Options, global_json: bool, public: &Enrollment) -> Result<()> 
             "Verified candidate {} on {} (profile {})",
             public.node_id, public.chain_id, opts.profile
         );
+        if let Some(status) = snapshot {
+            println!("Local runtime  {}", status.state);
+        }
         println!("Ed25519 SHA-256  {ed}\nML-DSA-44 SHA-256  {pq}");
     }
     Ok(())
