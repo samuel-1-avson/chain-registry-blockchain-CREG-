@@ -6,43 +6,63 @@ struct Fake {
     running: Cell<bool>,
     replaced: Cell<bool>,
     fail: Cell<bool>,
+    stuck: Cell<bool>,
+    generation: Cell<u8>,
+    label: RefCell<String>,
     calls: RefCell<Vec<String>>,
 }
 fn id() -> String {
     "a".repeat(64)
 }
 
+impl Fake {
+    fn current_id(&self) -> String {
+        if self.generation.get() < 2 {
+            id()
+        } else {
+            "b".repeat(64)
+        }
+    }
+}
 impl Engine for Fake {
     async fn command(&self, args: &[&str]) -> Result<String> {
         self.calls.borrow_mut().push(args.join(" "));
         match args[0] {
             "ps" => Ok(if self.running.get() {
-                id()
+                self.current_id()
             } else {
                 String::new()
             }),
-            "create" => Ok(id()),
+            "create" => {
+                self.generation.set(self.generation.get() + 1);
+                Ok(self.current_id())
+            }
             "start" => {
+                assert_eq!(args[1], self.current_id());
                 self.running.set(true);
-                Ok(id())
+                Ok(self.current_id())
             }
             "stop" => {
-                assert_eq!(args.last().copied(), Some(id().as_str()));
-                self.running.set(false);
-                Ok(id())
+                assert_eq!(args.last().copied(), Some(self.current_id().as_str()));
+                if !self.stuck.get() {
+                    self.running.set(false);
+                }
+                Ok(self.current_id())
             }
             "inspect" => Ok(format!(
                 "{} {} {} no",
-                id(),
+                self.current_id(),
                 if self.running.get() {
                     "running"
                 } else {
                     "exited"
                 },
                 if self.replaced.get() {
-                    "foreign"
+                    "foreign".to_owned()
+                } else if self.label.borrow().is_empty() {
+                    "binding".to_owned()
                 } else {
-                    "binding"
+                    self.label.borrow().clone()
                 }
             )),
             _ => panic!("unexpected Docker operation"),
@@ -156,4 +176,73 @@ fn receipt_requires_full_container_id_and_local_health_checks_both_network_pins(
     assert!(checked_health("two", &health, &stats).is_err());
     stats["genesis_hash"] = SPEC_GENESIS.into();
     assert!(checked_health("one", &health, &stats).is_err());
+}
+
+#[tokio::test]
+async fn rollback_must_confirm_shutdown_before_suggesting_a_retry() {
+    let docker = Fake::default();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap().join("profile");
+    private_dir(&dir).unwrap();
+    let runtime = Runtime {
+        engine: &docker,
+        dir: &dir,
+        binding: "binding",
+        node: "one",
+    };
+    docker.fail.set(true);
+    docker.stuck.set(true);
+    let error = runtime.launch(&["create"], || Ok(())).await.err().unwrap();
+    assert!(error.to_string().contains("shutdown is unconfirmed"));
+    assert!(runtime.ensure_stopped().await.is_err());
+}
+
+#[tokio::test]
+async fn cold_start_unlocks_the_same_identity_with_new_container_and_persistent_data() {
+    let docker = Fake::default();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("profiles");
+    private_dir(&root).unwrap();
+    let dir = root.join("operator");
+    let wallet = root.join("external");
+    super::super::tests::wallet_file(&wallet);
+    let pass = "fixture passphrase";
+    let original = create(&dir, "one", &wallet, pass).unwrap();
+    let data = dir.join("data").join("sentinel");
+    let mut previous = None;
+    for cycle in 0..2 {
+        let (profile, identity) = unlock_identity(&dir, pass).unwrap();
+        assert!(profile.enrollment == original);
+        let binding = identity.to_signing_key().key_id();
+        docker.label.replace(binding.clone());
+        let runtime = Runtime {
+            engine: &docker,
+            dir: &dir,
+            binding: &binding,
+            node: &profile.enrollment.node_id,
+        };
+        assert_eq!(runtime.inspect().await.unwrap().state, "stopped");
+        let snapshot = runtime.launch(&["create"], || Ok(())).await.unwrap();
+        assert_eq!(snapshot.state, "observer");
+        let current = snapshot.container_id.unwrap();
+        assert_ne!(previous.as_ref(), Some(&current));
+        if cycle == 0 {
+            private_write(&data, "retained").unwrap();
+        } else {
+            assert_eq!(fs::read_to_string(&data).unwrap(), "retained");
+            assert!(runtime.stop(previous.as_deref()).await.is_err());
+        }
+        runtime.stop(Some(&current)).await.unwrap();
+        previous = Some(current);
+    }
+    assert_eq!(
+        docker
+            .calls
+            .borrow()
+            .iter()
+            .filter(|s| s.as_str() == "create")
+            .count(),
+        2
+    );
+    assert!(!docker.calls.borrow().iter().any(|s| s.starts_with("rm ")));
 }

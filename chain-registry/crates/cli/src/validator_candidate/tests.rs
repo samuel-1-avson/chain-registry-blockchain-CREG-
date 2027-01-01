@@ -1,7 +1,7 @@
 use super::*;
 use rand::RngCore;
 
-fn wallet_file(path: &Path) {
+pub(super) fn wallet_file(path: &Path) {
     let mut secret = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(secret.as_mut());
     private_write(path, &Zeroizing::new(hex::encode(*secret))).unwrap();

@@ -158,10 +158,98 @@ values and the wallet address separately with the operators. The hybrid
 proof binds the signing keys, node ID and chain ID. The enrollment file
 is input for operator review, not a complete `--add-validator` roster entry.
 
-**Stop here for an encrypted profile.** This CLI step does not launch a
-node, expose runtime seeds, stake or submit a registration. The launcher
-integration is pending. Do not mount either encrypted file as a raw seed
-or generate a second identity for the same applicant.
+### Run the encrypted profile on one Linux host
+
+Use this path instead of generating the two seed files below. Never run
+two copies of a signing identity. Local locks cannot detect a second host.
+Coordinate with incumbents before starting or stopping a member. This flow
+does not stake, submit a registration or bypass node admission checks.
+
+Use a dedicated Linux x86_64 account with UID 10002, a trusted local Docker
+engine at the standard Unix socket, and a private profile outside Git.
+Docker access is privileged. Require tmpfs at `/dev/shm` and protect swap,
+crash dumps and backups. Have the operator validate and pre-load the
+matching Phase C `node-runtime` image by digest. Start never pulls it.
+Keep the external wallet and passphrase files outside all mounts.
+
+In the profile directory, prepare these local inputs from the matching
+operator release. Never paste their contents into issue reports.
+
+- Create owner-only `runtime.json` (mode 0600). Replace the placeholders
+  with the trusted image repository and its 64 lowercase hex digest.
+  The port publishes TCP to the host and must be available.
+
+  ```json
+  {"image":"<repository>@sha256:<digest>","p2p_port":9001}
+  ```
+
+- Create owner-only `node.env` (0600), one literal `NAME=value` per line.
+  Supply `CREG_ETH_RPC`, `CREG_PEERS`, `CREG_P2P_SEEDS`, `CREG_IPFS_URL`,
+  `CREG_OPERATOR_API_KEY` and `CREG_SCANNER_PROFILE_DIGEST`. Use endpoints
+  reachable from the Docker bridge. Container loopback does not reach a
+  host Kubo service. Keep Kubo private. Optional settings are
+  `CREG_ETH_RPC_FALLBACKS`, `CREG_P2P_MAX_PEERS_PER_SUBNET`,
+  `CREG_OSV_SNAPSHOT_EPOCH`, `CREG_OSV_CONSENSUS` and `CREG_OSV_BLOCK_CRITICAL`.
+  Match the fleet settings in Phase 2. The engine retains these environment
+  values in container metadata, including on exited containers. Restrict
+  access. Never supply wallet, passphrase or signing material here.
+- Place only the reviewed scanner bundle in `scanner/`, including
+  `rules/supply_chain.yar`, `known_malicious_hashes.json` and
+  `osv_snapshot.json`. Verify the bundle and image with the operators.
+  File presence alone cannot establish provenance or detect configuration
+  drift. Preserve the profile's existing `data/` directory for chain state.
+
+Run the following on the signing host with the verified CLI. Omit the
+passphrase option for an interactive prompt. Do not set legacy signer,
+role, chain, Docker host or Docker context overrides.
+
+```bash
+creg validator candidate inspect --profile operator-one --passphrase-file "$PASSPHRASE_FILE" --json
+creg validator candidate start --profile operator-one --passphrase-file "$PASSPHRASE_FILE" --json
+```
+
+Start requests observer mode with admission auto-activation enabled. A
+previously admitted member can resume voting. Wait for sync and check
+membership and finalized votes separately before treating it as ready.
+HTTP is published on a dynamic host loopback port. The CLI verifies
+local health, node ID and reported network pins. Use the recorded full ID
+with `docker port "$CONTAINER_ID" 8081/tcp` to find the endpoint.
+Continue with the sync checks in Phase 2. Skip manual container creation.
+
+The Bash and PowerShell launchers delegate explicit profile operations
+to the installed `creg` on PATH. Verify the binary first. For example,
+use `start-external-validator.sh --profile operator-one --action inspect`
+or `.\start-external-validator.ps1 -Profile operator-one -Action inspect`.
+The default profile action is start. Without a profile the original R7
+workflow remains separate. Windows supports verification and public export.
+It cannot start or stop the Linux runtime or transfer a signer.
+
+#### Controlled restart and recovery
+
+1. Inspect again. Record the public fingerprints, full container ID and
+   finalized height. Coordinate downtime and confirm no other signer is
+   active. Set `CONTAINER_ID` to that exact ID.
+2. Run `creg validator candidate stop --profile operator-one --expected-container "$CONTAINER_ID"`.
+   Verify that a new inspection reports stopped. Retain `container.id`, the
+   exited container and persistent data. Stopping does not remove membership
+   or unbond stake.
+3. Run the same start command after an explicit unlock, also after a cold
+   reboot. Expect a new ID with unchanged fingerprints, node, network and
+   wallet. Confirm sync catches up from the saved data. Never use Docker
+   restart, delete a receipt to force a retry or generate replacement keys.
+4. A failed startup requests shutdown of the newly created ID only. If
+   shutdown is unconfirmed, inspection fails, or a receipt or container is
+   missing, stop the procedure. Reconcile local engine inventory and profile
+   backups with the operator before retrying. Never start a second copy.
+
+The CLI stages the two seeds in private files on tmpfs. It unlinks the
+host paths after Docker establishes the read-only file mounts. The running
+node and privileged host users can still access the mounted material.
+Forced interruption can leave private staging directories under
+`/dev/shm/creg-candidate-*`. Treat them as sensitive. Have the host
+operator secure them and reconcile running containers before recovery.
+Automatic restart is disabled. Rehearse with a disposable identity and
+isolated engine before using an operational signer.
 
 ### Existing two-seed runtime procedure
 

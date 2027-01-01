@@ -657,7 +657,7 @@ enum AiCommands {
 
 #[derive(Subcommand, Debug, Clone)]
 enum ValidatorCommands {
-    /// Create and verify an offline R9.1 applicant identity.
+    /// Manage an R9.1 applicant identity and its local Linux runtime.
     Candidate {
         #[command(subcommand)]
         command: validator_candidate::Command,

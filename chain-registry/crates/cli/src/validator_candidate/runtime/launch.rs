@@ -242,3 +242,56 @@ fn stage(
         staging: temp,
     })
 }
+
+#[test]
+fn staged_material_is_file_only_and_removed_on_success_and_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("private");
+    private_dir(&root).unwrap();
+    let config = Settings {
+        image: format!("local/node@sha256:{}", "a".repeat(64)),
+        p2p_port: 9001.try_into().unwrap(),
+    };
+    let scanner = root.join("scanner");
+    for data in [root.join("data"), root.join("bad,mount")] {
+        let scratch = tempfile::tempdir_in(&root).unwrap();
+        let path = scratch.path().to_owned();
+        // Intentionally invalid, non-key markers. No usable material on disk.
+        let plan = stage(
+            scratch,
+            &config,
+            "one",
+            ("marker-ed", "marker-pq"),
+            "binding",
+            (&data, &scanner),
+            "marker-env",
+        );
+        if data.ends_with("data") {
+            let plan = plan.unwrap();
+            for name in ["ed", "pq", "node.env", "seccomp.json"] {
+                check_private(&path.join(name), false).unwrap();
+            }
+            let cmd = plan.args.join(" ");
+            assert!(!cmd.contains("marker-") && !cmd.contains("docker.sock"));
+            for expected in [
+                "--pull=never",
+                "--restart=no",
+                "--read-only",
+                "CREG_IS_VALIDATOR=false",
+                "CREG_ADMISSION_AUTO_ACTIVATE=true",
+                "CREG_VALIDATOR_KEY_FILE=/keys/ed",
+                "CREG_VALIDATOR_PQ_KEY_FILE=/keys/pq",
+                "target=/keys/ed,readonly",
+                "target=/keys/pq,readonly",
+                "target=/scanner,readonly",
+                "target=/data",
+            ] {
+                assert!(cmd.contains(expected), "missing {expected}");
+            }
+            plan.staging.close().unwrap();
+        } else {
+            assert!(plan.is_err());
+        }
+        assert!(!path.exists());
+    }
+}

@@ -1,4 +1,4 @@
-//! Offline R9.1 applicant identity. This command never contacts a node or stakes.
+//! Offline R9.1 identity and explicit local container management. No staking or registration.
 use crate::{
     validator_onboarding::validate_node_id,
     validator_preflight::{verify_spec, CHAIN_ID, SPEC_GENESIS},

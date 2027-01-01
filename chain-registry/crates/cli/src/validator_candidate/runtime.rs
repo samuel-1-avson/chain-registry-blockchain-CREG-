@@ -267,8 +267,12 @@ impl<E: Engine> Runtime<'_, E> {
         .await;
         if result.is_err() {
             // Never use a name or a label for rollback. Retain the record, container and data.
-            self.engine.command(&["stop", "--time", "30", &id]).await
-                .context("Startup failed and shutdown is unconfirmed. Check the recorded container before retrying")?;
+            let warning = "Startup failed and shutdown is unconfirmed. Check the recorded container before retrying";
+            self.engine
+                .command(&["stop", "--time", "30", &id])
+                .await
+                .context(warning)?;
+            self.ensure_stopped().await.context(warning)?;
         }
         result
     }
