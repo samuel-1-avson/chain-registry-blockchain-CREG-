@@ -552,10 +552,7 @@ fn vote_gossip_to_signature(vote: &crate::gossip::VoteGossip) -> common::Validat
             common::ValidatorVote::Approve
         } else {
             common::ValidatorVote::Reject {
-                reason: vote
-                    .reject_reason
-                    .clone()
-                    .unwrap_or_else(|| "no reason provided".to_string()),
+                reason: vote.reject_reason.clone().unwrap_or_default(),
             }
         },
         signed_at: chrono::Utc::now(),
@@ -568,7 +565,9 @@ fn vote_gossip_to_signature(vote: &crate::gossip::VoteGossip) -> common::Validat
     }
 }
 
-async fn record_validated_vote_gossip(
+/// Store a vote that its receiver has validated, from gossipsub or from
+/// `POST /v1/consensus/vote`.
+pub(crate) async fn record_validated_vote_gossip(
     state: &crate::SharedState,
     vote: &crate::gossip::VoteGossip,
 ) {

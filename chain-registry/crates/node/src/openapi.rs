@@ -261,6 +261,94 @@ pub struct ConsensusVote {
     pub deterministic_risk: DeterministicRiskSummary,
 }
 
+/// The signed vote that validators send each other.
+#[derive(serde::Serialize, ToSchema)]
+pub struct VoteGossip {
+    /// Package the vote is for. The older name `block_hash` is accepted too.
+    pub consensus_subject: String,
+    #[serde(default)]
+    pub content_hash: String,
+    #[serde(default)]
+    pub publisher_authorization_digest: String,
+    pub validator_id: String,
+    /// Ed25519 public key, hex.
+    pub validator_pubkey: String,
+    /// Required in practice: votes without a full scanner profile are refused.
+    #[serde(default)]
+    pub ml_model_version: String,
+    /// Required in practice, see `ml_model_version`.
+    #[serde(default)]
+    pub analysis_bundles: AnalysisBundleRefs,
+    /// Required in practice: votes without it are refused.
+    #[serde(default)]
+    pub evidence_digest: String,
+    #[serde(default)]
+    pub deterministic_risk: DeterministicRiskSummary,
+    #[schema(example = "commit")]
+    pub phase: String,
+    pub approved: bool,
+    /// Required when `approved` is false.
+    pub reject_reason: Option<String>,
+    /// Ed25519 signature of the vote, hex.
+    pub signature: String,
+    #[serde(default)]
+    pub is_mandatory: bool,
+    /// Needed for the vote to count once hybrid signatures are active.
+    pub committee_qc_signature: Option<QcSignatureV1>,
+    /// Domain of `committee_qc_signature` if it is not the one of this vote's
+    /// own decision.
+    pub committee_qc_domain: Option<String>,
+    /// Needed for the vote to count once hybrid signatures are active.
+    pub vote_v4: Option<VoteV4Envelope>,
+}
+
+/// A committee member's signature for a quorum certificate.
+#[derive(serde::Serialize, ToSchema)]
+pub struct QcSignatureV1 {
+    pub validator_id: String,
+    pub voter_key_id: String,
+    /// Ed25519 signature, hex.
+    pub signature: String,
+    /// ML-DSA-44 signature, hex.
+    pub pq_signature: Option<String>,
+}
+
+/// A signed `creg-vote-v4` vote.
+#[derive(serde::Serialize, ToSchema)]
+pub struct VoteV4Envelope {
+    pub package_canonical: String,
+    pub content_hash: String,
+    pub approved: bool,
+    pub reject_reason: Option<String>,
+    pub validator_id: String,
+    pub voter_key_id: String,
+    pub scanner_profile_digest: String,
+    pub evidence_digest: String,
+    pub publisher_authorization_digest: String,
+    pub vote_metadata_digest: String,
+    pub ml_model_version: String,
+    pub analysis_bundles: AnalysisBundleRefs,
+    pub deterministic_risk: DeterministicRiskSummary,
+    pub is_mandatory: bool,
+    /// Signed `TriggerWitnessV1`.
+    #[schema(value_type = Option<Object>)]
+    pub witness: Option<serde_json::Value>,
+    pub semantic_vote: Option<SemanticVoteV4>,
+    /// Ed25519 signature, hex.
+    pub signature: String,
+    /// ML-DSA-44 signature, hex.
+    pub pq_signature: Option<String>,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+pub struct SemanticVoteV4 {
+    /// "approve" | "quarantine_review" | "reject".
+    pub disposition: String,
+    pub model_family: String,
+    #[serde(default)]
+    pub finding_digests: Vec<String>,
+}
+
 #[derive(serde::Serialize, ToSchema)]
 pub struct ConsensusRound {
     pub consensus_subject: String,
@@ -1550,15 +1638,17 @@ pub mod paths {
     )]
     pub async fn get_publisher() {}
 
-    /// Consensus vote intake — PBFT PREPARE/COMMIT vote from a validator.
+    /// Consensus vote intake — signed package vote from a validator.
     #[utoipa::path(
         post,
         path = "/v1/consensus/vote",
         tag = "consensus",
-        request_body(content = Object, description = "SignedVote: consensus_subject, phase, voter, signature"),
+        request_body = VoteGossip,
         responses(
             (status = 200, body = Object),
             (status = 400, body = ApiError),
+            (status = 401, description = "The vote's signature is invalid", body = ApiError),
+            (status = 403, description = "Unknown validator or another public key", body = ApiError),
         ),
     )]
     pub async fn receive_vote() {}
@@ -1877,6 +1967,10 @@ impl Modify for SecurityAddon {
         NodeEntry,
         BridgeStatus,
         ConsensusVote,
+        VoteGossip,
+        QcSignatureV1,
+        VoteV4Envelope,
+        SemanticVoteV4,
         ConsensusRound,
         ConsensusValidator,
         ConsensusState,
