@@ -15,6 +15,7 @@ import { AiConfigView } from "./views/AiConfigView";
 import { LogsStreamView, type LogTarget } from "./views/LogsStreamView";
 import { EvidenceView } from "./views/EvidenceView";
 import { AdmissionCell } from "./components/AdmissionCell";
+import { CandidatePanel } from "./components/CandidatePanel";
 import { AboutPanel } from "./components/AboutPanel";
 import { formatAge } from "./model/admission.ts";
 import { draftMatches, type SelectedTarget, type TargetDraft } from "./model/runtimeTarget.ts";
@@ -313,7 +314,7 @@ export function App() {
             <>
               <section className="card panel-stack">
                 <h2>Join the R9.1 testnet</h2>
-                <p>Run a read-only preflight to verify the signed chain spec, compare the public API’s reported network, and check this workstation. Run the validator on a supported Linux x86_64 host; this console does not start one.</p>
+                <p>Run a read-only preflight to verify the signed chain spec, compare the public API’s reported network, and check this workstation. Starting a candidate requires a supported local Linux x86_64 host.</p>
                 <p>Existing validators must approve your membership. Confirm any staking requirement with operators before using a wallet.</p>
                 <div>
                   <button type="button" className="btn btn-primary" disabled={!isTauriRuntime() || Boolean(busy)} onClick={() => void runR91Preflight()}>
@@ -324,6 +325,7 @@ export function App() {
                   ? <p className="alert alert-warn" role="alert">{preflightResult.text}</p>
                   : <pre role="status" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{preflightResult.text}</pre>)}
               </section>
+              <CandidatePanel />
               <section className="card panel-stack">
                 <h2>Legacy R7 local validators</h2>
                 {r7Error && (

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-candidate-profile"
+description = "Enables the candidate_profile command without any pre-configured scope."
+commands.allow = ["candidate_profile"]
+
+[[permission]]
+identifier = "deny-candidate-profile"
+description = "Denies the candidate_profile command without any pre-configured scope."
+commands.deny = ["candidate_profile"]
