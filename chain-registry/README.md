@@ -46,15 +46,17 @@ stage a verified platform update without downloading a full source tree:
 ```bash
 creg update --check       # inspect the newest release; change nothing
 creg update               # show the candidate and require confirmation
-creg update --yes         # verify SHA-256, stage, and install the update
-creg update --version v0.4.1-testnet --yes  # explicit release/rollback rehearsal
+creg update --yes         # verify the release signature, stage, and install
+creg update --version <release-tag> --yes  # explicit release/rollback rehearsal
 ```
 
-The updater selects the current OS/CPU archive, requires a release digest (the
-GitHub asset digest or a matching `SHA256SUMS` entry), stages the `creg` binary,
-and replaces it only after verification. On Windows replacement is deferred to
-a short-lived helper after the running process exits. Set `CREG_GITHUB_REPO`
-to use a controlled fork or mirror. Updates never read or handle validator
+The updater needs [`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/)
+3 or newer. It checks that `SHA256SUMS` was signed by this repository's release
+workflow for the exact release tag, and only then downloads the archive for the
+current OS/CPU and compares it with that file. It refuses unsigned releases. On
+Windows replacement is deferred to a short-lived helper after the running
+process exits. `CREG_GITHUB_REPO` can name a mirror, but the mirror must carry
+the original signed files. Updates never read or handle validator
 private keys. The command updates the `creg` CLI; a running `creg-node` should
 be upgraded through the operator's service/deployment restart so its data
 directory and validator process are never replaced underneath it.

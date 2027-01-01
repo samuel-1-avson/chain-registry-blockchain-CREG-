@@ -3,6 +3,8 @@
 # Chain Registry (CREG) — Universal Remote Installer
 # ==============================================================================
 # Installs the Phase C CLI. Validator nodes use the reviewed node deployment.
+# Release binaries are installed only when cosign verifies their signature:
+#   https://docs.sigstore.dev/cosign/system_config/installation/
 #
 # Quick remote install (Linux / macOS):
 #   curl -fsSL https://spec.testnet.cregnet.dev/install.sh | bash
@@ -21,6 +23,15 @@ DEFAULT_VERSION="v0.4.11-testnet"
 SPEC_HOST="${CREG_SPEC_HOST:-https://spec.testnet.cregnet.dev}"
 [[ "$SPEC_HOST" == https://* ]] || { echo 'CREG_SPEC_HOST must use HTTPS' >&2; exit 1; }
 GITHUB_REPO="${CREG_GITHUB_REPO:-samuel-1-avson/chain-registry-blockchain-CREG-}"
+# Releases are signed by this workflow, run from the release's own tag. The
+# identity is fixed on purpose: a mirror or CREG_GITHUB_REPO cannot change it.
+RELEASE_ISSUER="https://token.actions.githubusercontent.com"
+RELEASE_IDENTITY="https://github.com/samuel-1-avson/chain-registry-blockchain-CREG-/.github/workflows/release-binaries.yml@refs/tags/"
+# R9.1. The retired R7 network's spec has the same signing key, so the
+# signature alone does not tell the two networks apart.
+SPEC_PATH="/r9/chain-spec.json"
+SPEC_SIGNING_PUBKEY="3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01"
+SPEC_GENESIS_HASH="0xc17ee2114b73bfa74f66a92383cd9227df6e1b68b9c377a9f7a2b9bae14925ad"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.creg/bin}"
 CONFIG_DIR="${CONFIG_DIR:-$HOME/.creg}"
 INSTALLER_SOURCE="${BASH_SOURCE[0]:-$0}"
@@ -71,6 +82,25 @@ else:
   else
     curl -fsSL "$url" -o "$destination"
   fi
+}
+
+fail() {
+  echo -e "${RED}$1${NC}" >&2
+  exit 1
+}
+
+# Download the signed chain spec to $TMP, then validate it with the given
+# command (`creg`, or `creg` in a container) run on the spec in directory $1.
+fetch_chain_spec() {
+  local spec="$1/chain-spec.sepolia.json" report
+  shift
+  curl -fsSL "${SPEC_HOST}${SPEC_PATH}" -o "$TMP/chain-spec.sepolia.json"
+  curl -fsSL "${SPEC_HOST}${SPEC_PATH}.sig" -o "$TMP/chain-spec.sepolia.json.sig"
+  report="$("$@" chain-spec validate "$spec" \
+    --signature "$spec.sig" --require-signature --pubkey "$SPEC_SIGNING_PUBKEY")"
+  echo "$report"
+  [[ "$report" == *"$SPEC_GENESIS_HASH"* ]] ||
+    fail "Security Error: ${SPEC_HOST}${SPEC_PATH} is not the R9.1 chain specification."
 }
 
 while [[ $# -gt 0 ]]; do
@@ -155,12 +185,8 @@ if [[ "$USE_DOCKER" -eq 1 ]]; then
   fi
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT
-  curl -fsSL "${SPEC_HOST}/phase-c/r7/chain-spec.json" -o "$TMP/chain-spec.sepolia.json"
-  curl -fsSL "${SPEC_HOST}/phase-c/r7/chain-spec.json.sig" -o "$TMP/chain-spec.sepolia.json.sig"
-  docker run --rm --entrypoint creg -v "$TMP:/verified-spec:ro" "$CLI_IMAGE" \
-    chain-spec validate /verified-spec/chain-spec.sepolia.json \
-    --signature /verified-spec/chain-spec.sepolia.json.sig --require-signature \
-    --pubkey 3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01
+  fetch_chain_spec /verified-spec \
+    docker run --rm --entrypoint creg -v "$TMP:/verified-spec:ro" "$CLI_IMAGE"
   install -m 644 "$TMP/chain-spec.sepolia.json" "$CONFIG_DIR/chain-spec.sepolia.json"
   install -m 644 "$TMP/chain-spec.sepolia.json.sig" "$CONFIG_DIR/chain-spec.sepolia.json.sig"
   printf '#!/usr/bin/env bash\nCLI_IMAGE=%q\nCLI_CONFIG_DIR=%q\n' "$CLI_IMAGE" "$CONFIG_DIR" > "$INSTALL_DIR/creg"
@@ -206,6 +232,9 @@ case "$OS:$ARCH" in
     ;;
 esac
 
+command -v cosign >/dev/null 2>&1 ||
+  fail "cosign 3 or newer is required to verify the release signature. Install it from https://docs.sigstore.dev/cosign/system_config/installation/ and run this again."
+
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -240,17 +269,29 @@ if [[ "$DOWNLOAD_SUCCESS" -ne 1 ]]; then
   fi
 fi
 
-# Verify the checksum manifest from the same source as the archive. A GitHub
-# fallback must not be checked against a stale CDN manifest.
-if [[ "$CHECKSUM_FROM_GITHUB" -eq 1 ]]; then
-  if ! download_github_release "$CHECKSUM_URL" "$TMP/SHA256SUMS"; then
-    echo -e "${RED}Security Error: failed to download SHA256SUMS for $TARBALL.${NC}" >&2
-    exit 1
+# Take the manifest and its signature from the same source as the archive. A
+# GitHub fallback must not be checked against a stale CDN manifest.
+download_manifest() {
+  if [[ "$CHECKSUM_FROM_GITHUB" -eq 1 ]]; then
+    download_github_release "$1" "$2"
+  else
+    curl -fsSL "$1" -o "$2"
   fi
-elif ! curl -fsSL "$CHECKSUM_URL" -o "$TMP/SHA256SUMS"; then
-  echo -e "${RED}Security Error: failed to download SHA256SUMS for $TARBALL.${NC}" >&2
-  exit 1
-fi
+}
+download_manifest "$CHECKSUM_URL" "$TMP/SHA256SUMS" ||
+  fail "Security Error: failed to download SHA256SUMS for $TARBALL."
+download_manifest "$CHECKSUM_URL.bundle" "$TMP/SHA256SUMS.bundle" ||
+  fail "Security Error: release $VERSION is not signed (SHA256SUMS.bundle could not be downloaded). Choose a signed release with --version."
+
+# Whoever can replace the archive can also replace SHA256SUMS, so nothing in it
+# is trusted before the signature is verified.
+cosign verify-blob \
+  --bundle "$TMP/SHA256SUMS.bundle" \
+  --certificate-identity "${RELEASE_IDENTITY}${VERSION}" \
+  --certificate-oidc-issuer "$RELEASE_ISSUER" \
+  "$TMP/SHA256SUMS" ||
+  fail "Security Error: the signature on SHA256SUMS is not from the CREG release workflow for $VERSION. Nothing was installed."
+echo -e "${GREEN}✓ Release signature verified${NC}"
 
 EXPECTED="$(awk -v asset="$TARBALL" '$2 == asset || $2 == "*" asset { print $1; exit }' "$TMP/SHA256SUMS" || true)"
 if [[ -z "$EXPECTED" || ! "$EXPECTED" =~ ^[[:xdigit:]]{64}$ ]]; then
@@ -287,11 +328,7 @@ fi
 
 # Fetch testnet chain-spec so the user is immediately configured
 echo -e "${CYAN}Syncing signed testnet chain specification...${NC}"
-curl -fsSL "${SPEC_HOST}/phase-c/r7/chain-spec.json" -o "$TMP/chain-spec.sepolia.json"
-curl -fsSL "${SPEC_HOST}/phase-c/r7/chain-spec.json.sig" -o "$TMP/chain-spec.sepolia.json.sig"
-"$TMP/bin/creg" chain-spec validate "$TMP/chain-spec.sepolia.json" \
-  --signature "$TMP/chain-spec.sepolia.json.sig" --require-signature \
-  --pubkey 3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01
+fetch_chain_spec "$TMP" "$TMP/bin/creg"
 install -m 755 "$TMP/bin/creg" "$INSTALL_DIR/creg"
 for shim in npm pip cargo-shim gem mvn; do
   [[ -f "$TMP/bin/$shim" ]] && install -m 755 "$TMP/bin/$shim" "$INSTALL_DIR/$shim"

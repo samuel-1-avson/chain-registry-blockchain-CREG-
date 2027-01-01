@@ -184,13 +184,25 @@ GitHub Artifact Attestations. Do not reuse an older testnet tag.
 git tag <new-release-tag> && git push origin <new-release-tag>
 ```
 
+The signature names the tag, and the installers accept only that name. A manual
+run must therefore be started from the tag; a run from a branch is refused.
+
 ```powershell
 .\testnet\verify-dist-301.ps1 -Version <new-release-tag>
 ```
 
-Verify `SHA256SUMS.sig` and the attestation before distributing an archive.
-The installers also refuse to extract an archive whose SHA-256 entry is
-missing or does not match.
+Verify the signature and the attestation before distributing an archive. The
+installers and `creg update` run the same check and need cosign 3 or newer:
+
+```bash
+cosign verify-blob --bundle SHA256SUMS.bundle \
+  --certificate-identity "https://github.com/samuel-1-avson/chain-registry-blockchain-CREG-/.github/workflows/release-binaries.yml@refs/tags/<release-tag>" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  SHA256SUMS
+```
+
+They refuse a release without `SHA256SUMS.bundle`, and an archive whose SHA-256
+entry is missing or does not match.
 
 For node images, run the sandbox corpus gate against the exact image being
 released (`scripts/gates/sandbox-corpus.sh`, P1-06) and attach

@@ -37,8 +37,9 @@ building Rust locally:
 .\scripts\install-creg.ps1 -Version <release-tag>
 ```
 
-Both installers require the release `SHA256SUMS` entry to match before
-extracting an archive. Verify `SHA256SUMS.sig` and the GitHub provenance
+Both installers need [`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/)
+3 or newer. They verify the release signature on `SHA256SUMS`, then the archive
+against it, before extracting anything. Verify the GitHub provenance
 attestation against the release policy before handing the binaries to an
 operator. Once `creg` and `creg-node` are on `PATH`, the local starter prefers
 those packaged binaries automatically; use `-NodeBinary`/`--node-binary` to

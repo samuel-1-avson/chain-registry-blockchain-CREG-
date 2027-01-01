@@ -63,16 +63,16 @@ jobs:
         shell: pwsh
         run: '"revision=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT'
 
-      # Signing: provide CREG_SIGN_CERT_THUMBPRINT after importing the
-      # certificate (for example from an encrypted PFX secret or a cloud HSM
-      # integration) and add --require-signing to the release command.
+      # Signing is required: this step fails without CREG_SIGN_CERT_THUMBPRINT.
+      # Provide it after importing the certificate (for example from an
+      # encrypted PFX secret or a cloud HSM integration).
       - name: Build release
         shell: pwsh
         working-directory: validator-desktop
         env:
           CREG_SIGN_CERT_THUMBPRINT: ${{ secrets.CREG_SIGN_CERT_THUMBPRINT }}
           CREG_SIGN_TIMESTAMP_URL: ${{ vars.CREG_SIGN_TIMESTAMP_URL }}
-        run: node scripts/release-windows.mjs --version $env:RELEASE_VERSION --out "$env:RUNNER_TEMP\console-release"
+        run: node scripts/release-windows.mjs --version $env:RELEASE_VERSION --out "$env:RUNNER_TEMP\console-release" --require-signing
 
       - uses: actions/upload-artifact@v7
         with:

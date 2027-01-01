@@ -41,11 +41,17 @@ Minimum stakes (from chain spec): **1 tCREG** publisher, **100 tCREG** validator
 
 ### 1. Install the CLI
 
-Download and install the latest `creg` command-line utility:
+No signed release for R9.1 exists yet, so build `creg` from source (needs Rust):
 
 ```bash
-curl -sSf https://install.cregnet.dev/creg.sh | sh
+git clone https://github.com/samuel-1-avson/chain-registry-blockchain-CREG-.git
+cd chain-registry-blockchain-CREG-/chain-registry
+./scripts/install-creg.sh --build        # Windows: .\scripts\install-creg.ps1 -BuildFromSource
 ```
+
+Once a signed release exists, the same script installs it with
+`--version <release-tag>`. It verifies the release signature first, which needs
+[`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/) 3 or newer.
 
 ### 2. Generate an Ed25519 publish key
 
