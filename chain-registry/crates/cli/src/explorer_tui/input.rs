@@ -46,7 +46,7 @@ pub(crate) fn palette_commands() -> &'static [PaletteCommand] {
         },
         PaletteCommand {
             id: "validator-onboarding",
-            label: "Join R7 as a validator",
+            label: "Check R9.1 validator onboarding",
             hint: "",
         },
         PaletteCommand {
@@ -287,30 +287,15 @@ pub(crate) fn execute_palette_id(app: &mut App, id: &str) -> bool {
         "events" => app.current_view = View::Events,
         "operator" => app.current_view = View::Operator,
         "validator-onboarding" => {
-            let launched = std::env::current_exe().and_then(|binary| {
-                std::process::Command::new(binary)
-                    .args(["validator", "onboard"])
-                    .env_remove("CREG_NODE_URL")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
+            app.push_toast(ToastKind::Info, "Checking the public R9.1 network…");
+            let tx = app.data_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::validator_preflight::check(None)
+                    .await
+                    .map(|report| report.summary())
+                    .map_err(|error| error.to_string());
+                let _ = tx.send(DataUpdate::ValidatorPreflight(result)).await;
             });
-            match launched {
-                Ok(mut child) => {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                    app.push_toast(
-                        ToastKind::Info,
-                        "Opening R7 validator onboarding in your browser",
-                    );
-                }
-                Err(error) => app.push_toast(
-                    ToastKind::Error,
-                    format!("Could not open validator onboarding: {error}"),
-                ),
-            }
         }
         "consensus" => app.current_view = View::Consensus,
         "faucet" => app.current_view = View::Faucet,

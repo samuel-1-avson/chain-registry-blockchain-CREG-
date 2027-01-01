@@ -23,6 +23,7 @@ Read it together with the two canonical references:
 | Signed chain spec | `https://spec.testnet.cregnet.dev/r9/chain-spec.json` |
 | Public API / explorer | `https://api.testnet.cregnet.dev` / `https://explorer.testnet.cregnet.dev` |
 | Node image (pinned digest) | `ghcr.io/samuel-1-avson/creg-node@sha256:18b3f59b9c852cbc56bbf38cc24877a541e7f1a0036ee63d10b29fc9b54f5d6d` (R9.1 build, tag `r9.1-8ff7851`) |
+| Kubo image (pinned digest) | `ipfs/kubo:v0.43.2@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b` |
 | Current validator set | 5 validators (4 in the signed genesis spec + `r9-val-5` admitted by certified transition) |
 | Signature scheme | Hybrid **Ed25519 + ML-DSA-44**; the signed spec sets `hybrid_signature_activation_height = 1`, so hybrid signatures are mandatory at every height |
 | Spec trust anchor | Pinned in the node build; the genesis hash must match the value above. Do not edit or re-sign the published chain spec. |
@@ -64,11 +65,30 @@ chain spec, and the node accepts a certificate only for the exact next block.
 If the tip advances before submission, rebuild at the new tip and re-collect
 the prior-set witnesses; never edit the snapshot by hand or re-sign the spec.
 
+## Start with the read-only preflight
+
+Run `creg validator preflight` (add `--output json` for automation). If the
+command is missing, update the CLI; older builds use `creg validator onboard`
+for R7 wallet enrollment. In `creg console`, press `:` and choose **Check R9.1
+validator onboarding**. In **Validator Console → Zones & Runtime**, select
+**Run R9.1 candidate preflight**. The Windows console is not a local validator installer.
+
+Preflight verifies the pinned R9.1 spec's Ed25519 signature and checks that
+the HTTPS public API reports the expected network and block-0 hash. The API
+stats are not signed chain evidence or a finality proof. Preflight also checks
+whether the current workstation is a Linux x86_64 host and can query a Linux
+Docker engine. Success means the spec signature and API consistency checks
+passed, not that the workstation can run a validator or that your membership
+was approved. It does not create keys, open a wallet, or start containers.
+Confirm prerequisites and approval with the operators before proceeding below.
+R7 wallet enrollment is legacy only and requires explicit opt-in and selection
+of an R7 endpoint.
+
 ## Host and key prerequisites
 
 | Requirement | Guidance |
 | --- | --- |
-| OS / runtime | Linux x86_64; Docker Engine; persistent data directory. Pin the node image by digest, not a mutable tag (Kubo `ipfs/kubo:latest` in the pilot should be pinned by digest too). |
+| OS / runtime | Linux x86_64; Docker Engine; persistent data directory. Pin the node and Kubo images by digest, as listed above, never by a mutable tag such as `latest`. |
 | CPU / RAM / disk | The live GCP fleet uses `e2-standard-2` instances (2 vCPU, 8 GB RAM). The legacy checklist recommends 4 vCPU / 8 GB for headroom. Use a 50 GB+ SSD and leave space for snapshots and scanner databases. |
 | Network | Stable public IP; inbound **TCP 9001** for libp2p (the R9.1 P2P listen is `/ip4/0.0.0.0/tcp/9001`). Keep node RPC/gRPC/operator ports private: bind `CREG_LISTEN` to loopback or private interface, use a firewall, and never expose the operator API or port **8081** to the public internet. The public edge TLS proxy is operator-managed. |
 | Time sync | NTP/chrony active and healthy; consensus deadlines and certificate timestamps depend on it. |
@@ -77,8 +97,10 @@ the prior-set witnesses; never edit the snapshot by hand or re-sign the spec.
 | Filesystem ownership | The node runs as **uid/gid 10002**. Own the data directory and mounted key files with `10002:10002`; key files mode `0600`, read-only mount. Seed files and mnemonic backups must never be world-readable or committed to git. |
 
 > **Hard-won failure modes from the live rollout**
-> - `finalized` lags `tip` in normal operation; a boundary height computed from
->   the tip can be skipped. Always derive the boundary from the finalised head.
+> - Build from the current canonical **tip**, not the finalized head. The
+>   certificate is for `tip_height + 1`, anchored to `tip_hash`. Re-check both
+>   before signing and submission; if the tip changed, rebuild and collect a
+>   new set of signatures.
 > - With more validators than the libp2p default per-subnet cap, meshes
 >   partition and the chain stalls. Set `CREG_P2P_MAX_PEERS_PER_SUBNET` (and
 >   the sub-cap env `CREG_SUB_CAP_V4`) above the fleet size (for example 8).
@@ -103,16 +125,17 @@ validator_pq_keytool keygen \
   --ed-out ~/.creg/validator-ed25519.key \
   --pq-out ~/.creg/validator-mldsa44.key
 
-# Bind the ML-DSA-44 key to the Ed25519 identity under this chain ID.
-# Note the node_id printed by keygen and pass it here.
+# Agree on a unique node ID with the operators. Use it here and in CREG_NODE_ID.
 validator_pq_keytool bind \
-  --node-id r9-val-N \
+  --ed ~/.creg/validator-ed25519.key \
+  --pq ~/.creg/validator-mldsa44.key \
+  --node-id <agreed-node-id> \
   --chain-id creg-r9-testnet-2026-12-21
 ```
 
-The `bind` command must print `ok` and emit the `pq_binding_signature` that
-goes into the validator identity. Check that `--ed-out` and `--pq-out` come from
-the same `keygen` run; a mismatched pair fails node boot with
+The `bind` command must report `"binding_self_check": "ok"` and emit the
+`pq_binding_signature` that goes into the validator identity. Pass both seed
+files from the same `keygen` run; a pair that doesn't match the roster fails with
 `hybrid key mismatch` (or `validator_signing_key missing` if a file is absent).
 
 Then:
@@ -137,8 +160,9 @@ uses these variable names (never put secret values in git or image builds):
 
 ```dotenv
 CREG_TESTNET=true
-CREG_NODE_ROLE=validator                    # keep admission gated by the transition; operators may use candidate mode pre-activation
-CREG_ADMISSION_AUTO_ACTIVATE=true           # auto-activate only after a committed valid transition covers this identity
+CREG_NODE_ID=<same-agreed-node-id-used-in-bind>
+CREG_IS_VALIDATOR=false                     # start as a non-voting candidate
+CREG_ADMISSION_AUTO_ACTIVATE=true           # allow promotion only after certified membership covers this identity
 CREG_CHAIN_SPEC_URL=https://spec.testnet.cregnet.dev/r9/chain-spec.json
 CREG_DATA_DIR=/data
 CREG_LISTEN=127.0.0.1:8081                  # private only; do not expose 8081 publicly
