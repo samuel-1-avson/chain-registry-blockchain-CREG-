@@ -339,6 +339,13 @@ where
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
+/// Finalize one block at `height`.
+///
+/// Only its proposer gets the transaction. Given to every node, it would stay
+/// queued on the others and make them propose another block while the key
+/// update is approved. A validator that has approved the update takes no part
+/// in that block (ADR-017), so it would fall behind and need block sync, which
+/// this rehearsal does not run.
 async fn produce_block(nodes: &[NodeHarness], keys: &[ValidatorKeys], height: u64) {
     let genesis_hash = nodes[0]
         .state
@@ -348,9 +355,22 @@ async fn produce_block(nodes: &[NodeHarness], keys: &[ValidatorKeys], height: u6
         .network_genesis_hash
         .clone();
     let tx = rejection_tx(&format!("pq-rotation-{height}"), &keys[1], &genesis_hash);
-    for node in nodes {
-        node.tx_sender.send(tx.clone()).await.unwrap();
-    }
+    let candidates: Vec<consensus::vrf::VrfValidator> = keys
+        .iter()
+        .map(|keys| consensus::vrf::VrfValidator {
+            id: keys.id.clone(),
+            pubkey: keys.ed_pubkey(),
+            vrf_output: None,
+            vrf_proof: None,
+        })
+        .collect();
+    let tip = nodes[0].state.read().await.chain.tip_hash().unwrap();
+    let proposer = &consensus::vrf::rank_proposers(&candidates, &tip)[0];
+    let position = keys
+        .iter()
+        .position(|keys| &keys.id == proposer)
+        .expect("the proposer is one of the validators");
+    nodes[position].tx_sender.send(tx).await.unwrap();
     wait_until(
         &format!("all validators at height {height}"),
         Duration::from_secs(90),
@@ -472,8 +492,7 @@ async fn a_validator_rotates_its_ml_dsa_key_on_a_running_hybrid_chain() {
         },
     )
     .await;
-    // Copies of earlier transactions can add blocks while the approvals are
-    // collected, so the effective height is read from certified history.
+    // The effective height is read from certified history, not assumed.
     let rotation_height = |node: &NodeHarness| {
         validator_set_history::latest_certified_transition(&node.data_dir)
             .unwrap()

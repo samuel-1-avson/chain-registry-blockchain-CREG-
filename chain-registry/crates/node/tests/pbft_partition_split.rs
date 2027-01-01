@@ -44,12 +44,12 @@ async fn a_two_two_split_never_finalizes_and_heals_into_one_history() {
         );
     }
 
-    // Heal: cross-dial the two islands into a full mesh.
+    // Heal: join the two islands into a full mesh. Each link is dialed from
+    // one side only. Nodes dial from their listening port, so two crossing
+    // dials share one port pair; when both fail, Windows keeps that pair busy
+    // (error 10048) for longer than this test waits.
     for left in [0usize, 1] {
-        for right in [2usize, 3] {
-            dial_all(&nodes[left], &[&nodes[right]]).await;
-            dial_all(&nodes[right], &[&nodes[left]]).await;
-        }
+        dial_all(&nodes[left], &[&nodes[2], &nodes[3]]).await;
     }
     let refs: Vec<&NodeHarness> = nodes.iter().collect();
     wait_for_peers(&refs, NODES - 1, Duration::from_secs(30)).await;

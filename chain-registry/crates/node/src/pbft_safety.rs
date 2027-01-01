@@ -279,6 +279,14 @@ impl PbftSigningJournal {
         Ok(())
     }
 
+    /// Make the stored view floor unreadable, so that raising it fails.
+    #[cfg(test)]
+    pub(crate) fn corrupt_view_floor(&self, height: u64, prev_hash: &str) {
+        self.db
+            .put(local_view_key(height, prev_hash), b"x")
+            .expect("corrupt the view floor");
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_decision_inner(
         &self,
