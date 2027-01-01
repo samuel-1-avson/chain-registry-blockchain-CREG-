@@ -1261,8 +1261,9 @@ pub mod paths {
 
     /// Equivocation evidence observed by this node (ADR-016, detection only).
     /// Lists self-contained proofs that a validator signed two conflicting PBFT
-    /// blocks, plus detector counters. `detection_enabled` is false unless the
-    /// node runs with `CREG_EQUIVOCATION_DETECTION=true`.
+    /// blocks, plus detector counters. `detection_enabled` is always true on
+    /// validators in fleet builds; other nodes set
+    /// `CREG_EQUIVOCATION_DETECTION=true`.
     #[utoipa::path(
         get,
         path = "/v1/public/evidence/equivocation",

@@ -34,9 +34,10 @@ exit.
 2. Read `Governance.signerCount()` and `threshold()` with `eth_call` and
    confirm they match the expected signer set. Read `Staking`s view of the
    accused (section 3) the same way.
-3. Confirm the detecting node runs with `CREG_EQUIVOCATION_DETECTION=true`
-   (`creg_equivocation_detection_enabled 1` in `/metrics`). Detection is
-   opt-in; an unset variable means no evidence is being recorded.
+3. Confirm the detecting node reports `creg_equivocation_detection_enabled 1`
+   in `/metrics`. Validators in fleet builds always detect (images built
+   before 2026-12-30 do not). Observers and development builds are opt-in:
+   unless they set `CREG_EQUIVOCATION_DETECTION=true`, they record nothing.
 
 ## 1. Preserve the evidence
 

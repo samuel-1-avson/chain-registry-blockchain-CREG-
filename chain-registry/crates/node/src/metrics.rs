@@ -118,7 +118,7 @@ pub async fn render(state: Arc<RwLock<NodeState>>) -> String {
     metric(
         &mut out,
         "creg_equivocation_detection_enabled",
-        "1 when this node runs equivocation detection (CREG_EQUIVOCATION_DETECTION)",
+        "1 when this node runs equivocation detection (always on fleet validators)",
         "gauge",
         if equivocation.is_enabled() { 1.0 } else { 0.0 },
     );
