@@ -124,6 +124,203 @@ async fn an_uncertified_runtime_member_is_not_reported_as_active() -> anyhow::Re
     Ok(())
 }
 
+fn registration(evm_address: &str, node_id: &str) -> ValidatorRegistrationStatus {
+    ValidatorRegistrationStatus {
+        identity: ValidatorIdentity {
+            evm_address: evm_address.into(),
+            node_id: node_id.into(),
+            ed25519_pubkey: "cd".repeat(32),
+        },
+        status: "registered".into(),
+        ..Default::default()
+    }
+}
+
+fn proposed_heights(profile: &Value) -> Vec<u64> {
+    profile["recent_proposals"]
+        .as_array()
+        .expect("recent proposals")
+        .iter()
+        .filter_map(|block| block["header"]["height"].as_u64())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_registered_validator_is_found_by_its_node_id() -> anyhow::Result<()> {
+    let (state, _tempdir, p2p, tx, _rx) = make_test_state(0).await?;
+    let (_, registered) = make_evm_keypair();
+    let (_, other) = make_evm_keypair();
+    {
+        let mut s = state.write().await;
+        s.validator_set.validators.push(member(&registered));
+        s.validator_registrations
+            .insert(registered.clone(), registration(&registered, VALIDATOR_ID));
+    }
+    let app = app_with(&state, p2p, tx);
+    let uri = format!("/v1/public/validators/{VALIDATOR_ID}");
+
+    let (status, profile) = get_json(&app, &uri).await?;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    assert_eq!(
+        profile["registration"]["identity"]["evm_address"],
+        registered
+    );
+    assert_eq!(profile["in_active_set"], false);
+    assert!(profile["certified_membership"].is_null());
+
+    // Anyone can register under any node id: two claims settle nothing.
+    state
+        .write()
+        .await
+        .validator_registrations
+        .insert(other.clone(), registration(&other, VALIDATOR_ID));
+    let (status, _) = get_json(&app, &uri).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_former_validator_keeps_its_history() -> anyhow::Result<()> {
+    let (state, tempdir, p2p, tx, _rx) = make_test_state(0).await?;
+    let keys = [1u8, 2].map(|seed| SigningKey::from_bytes(&[seed; 32]));
+    let [(_, staying), (_, former), (_, claimant)] = [(); 3].map(|()| make_evm_keypair());
+    let certified = |id: &str, key: &SigningKey, evm_address: &str| common::Validator {
+        id: id.into(),
+        pubkey: hex::encode(key.verifying_key().as_bytes()),
+        ..member(evm_address)
+    };
+    let before = common::ValidatorSet::new(vec![
+        certified("staying", &keys[0], &staying),
+        certified("Former", &keys[1], &former),
+    ]);
+    let after = common::ValidatorSet::new(vec![before.validators[0].clone()]);
+    let mut removal = common::AuthenticatedValidatorSetSnapshot {
+        schema_version: common::VALIDATOR_SNAPSHOT_SCHEMA_VERSION,
+        effective_from_height: 3,
+        previous_block_hash: "02".repeat(32),
+        previous_validator_set_hash: common::canonical_validator_set_hash(&before),
+        validator_set_hash: common::canonical_validator_set_hash(&after),
+        validators: after.clone(),
+        transition_signatures: Vec::new(),
+    };
+    let message = common::validator_set_transition_message(&removal);
+    removal.transition_signatures = before
+        .validators
+        .iter()
+        .zip(&keys)
+        .map(|(validator, key)| common::ValidatorSetTransitionSignature {
+            validator_id: validator.id.clone(),
+            validator_pubkey: validator.pubkey.clone(),
+            signature: hex::encode(key.sign(message.as_bytes()).to_bytes()),
+            pq_signature: None,
+        })
+        .collect();
+    crate::validator_set_history::record_authenticated(tempdir.path(), removal, &before, None)?;
+    {
+        let mut s = state.write().await;
+        s.validator_set_bootstrap = before;
+        s.validator_set = after;
+        for (wallet, node_id) in [(&former, "Former"), (&claimant, "staying")] {
+            s.validator_registrations
+                .insert(wallet.clone(), registration(wallet, node_id));
+        }
+        let slash = Transaction::Slash {
+            validator_id: "Former".into(),
+            amount: 1,
+            reason: "test".into(),
+        };
+        append_blocks(
+            &s.chain,
+            [
+                ("Former", vec![]),
+                ("Former", vec![slash]),
+                ("staying", vec![]),
+            ],
+        )?;
+    }
+    let app = app_with(&state, p2p, tx);
+
+    let (status, address) = get_json(&app, &format!("/v1/public/addresses/{former}")).await?;
+    assert_eq!(status, StatusCode::OK, "{address}");
+    assert_eq!(address["is_active_validator"], false);
+    assert_eq!(address["blocks_proposed"], 2);
+    assert_eq!(address["tx_count"], 1);
+    let (_, activity) =
+        get_json(&app, &format!("/v1/public/addresses/{former}/transactions")).await?;
+    let events: Vec<_> = activity["transactions"]
+        .as_array()
+        .expect("transactions")
+        .iter()
+        .map(|event| (event["block_height"].as_u64(), event["kind"].as_str()))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (Some(2), Some("propose")),
+            (Some(2), Some("slash")),
+            (Some(1), Some("propose")),
+        ]
+    );
+
+    for name in [former.as_str(), "Former"] {
+        let (status, profile) = get_json(&app, &format!("/v1/public/validators/{name}")).await?;
+        assert_eq!(status, StatusCode::OK, "{name}: {profile}");
+        assert_eq!(profile["in_active_set"], false, "{name}");
+        assert_eq!(
+            profile["registration"]["identity"]["evm_address"], former,
+            "{name}"
+        );
+        assert_eq!(proposed_heights(&profile), [2, 1], "{name}");
+    }
+
+    // Registering under a validator's node id does not earn its blocks.
+    let (_, profile) = get_json(&app, &format!("/v1/public/validators/{claimant}")).await?;
+    assert_eq!(profile["in_active_set"], false);
+    assert!(proposed_heights(&profile).is_empty());
+    let (_, address) = get_json(&app, &format!("/v1/public/addresses/{claimant}")).await?;
+    assert_eq!(address["blocks_proposed"], 0);
+    let (_, profile) = get_json(&app, "/v1/public/validators/staying").await?;
+    assert_eq!(profile["eth_address"], staying);
+    assert_eq!(profile["in_active_set"], true);
+    assert_eq!(proposed_heights(&profile), [3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_says_when_it_leaves_matches_out() -> anyhow::Result<()> {
+    let (state, _tempdir, p2p, tx, _rx) = make_test_state(0).await?;
+    let (_, wallet) = make_evm_keypair();
+    let app = app_with(&state, p2p, tx);
+    let search = || async {
+        let (_, found) = get_json(&app, "/v1/public/search?q=match").await?;
+        let matches = found["matches"].as_array().map_or(0, Vec::len);
+        anyhow::Ok((matches, found["truncated"].as_bool()))
+    };
+    {
+        let s = state.read().await;
+        let packages = (0..10).map(|n| publish(&format!("match-{n}"))).collect();
+        append_blocks(&s.chain, [("node", packages)])?;
+    }
+    assert_eq!(search().await?, (10, Some(false)));
+
+    // An eleventh match of another kind, then one of the same kind.
+    state.write().await.validator_registrations.insert(
+        wallet.clone(),
+        ValidatorRegistrationStatus {
+            alias: "match-validator".into(),
+            ..registration(&wallet, "node-x")
+        },
+    );
+    assert_eq!(search().await?, (10, Some(true)));
+    {
+        let mut s = state.write().await;
+        s.validator_registrations.clear();
+        append_blocks(&s.chain, [("node", vec![publish("match-10")])])?;
+    }
+    assert_eq!(search().await?, (10, Some(true)));
+    Ok(())
+}
+
 #[tokio::test]
 async fn admission_status_is_unavailable_without_membership_authority() -> anyhow::Result<()> {
     let (state, tempdir, p2p, tx, _rx) = make_test_state(0).await?;

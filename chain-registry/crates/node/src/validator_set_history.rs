@@ -669,6 +669,55 @@ pub fn certified_activation_height_for(
         .copied())
 }
 
+/// The wallet each node id and key was last certified for, in lower case.
+///
+/// A registration only claims a node id. This is what decides whose blocks and
+/// transactions a name stands for, also after its validator was removed.
+#[derive(Debug, Default)]
+pub struct CertifiedNames {
+    node_ids: HashMap<String, String>,
+    pubkeys: HashMap<String, String>,
+}
+
+impl CertifiedNames {
+    pub fn load(data_dir: &Path, trusted_bootstrap: &ValidatorSet) -> anyhow::Result<Self> {
+        let history = load_checked(data_dir)?;
+        let certified = history
+            .iter()
+            .filter_map(|entry| entry.certificate.as_ref())
+            .map(|certificate| &certificate.validators);
+        let mut names = Self::default();
+        for validator in std::iter::once(trusted_bootstrap)
+            .chain(certified)
+            .flat_map(|set| &set.validators)
+        {
+            let wallet = validator.eth_address.trim().to_ascii_lowercase();
+            names
+                .node_ids
+                .insert(validator.id.to_ascii_lowercase(), wallet.clone());
+            names
+                .pubkeys
+                .insert(validator.pubkey.to_ascii_lowercase(), wallet);
+        }
+        Ok(names)
+    }
+
+    /// Wallet that `node_id` belongs to. Both are in lower case.
+    pub fn wallet_of_node(&self, node_id: &str) -> Option<&str> {
+        self.node_ids.get(node_id).map(String::as_str)
+    }
+
+    /// Node ids and keys that belong to `wallet`, which is in lower case. None
+    /// for an empty one: validators without a wallet have nothing in common.
+    pub fn names_of<'a>(&'a self, wallet: &'a str) -> impl Iterator<Item = &'a str> {
+        self.node_ids
+            .iter()
+            .chain(&self.pubkeys)
+            .filter(move |(_, owner)| !wallet.is_empty() && *owner == wallet)
+            .map(|(name, _)| name.as_str())
+    }
+}
+
 /// Return the certified transition targeting `tip_height + 1` anchored to `tip_hash`, if any.
 pub fn pending_next_height_transition(
     data_dir: &Path,

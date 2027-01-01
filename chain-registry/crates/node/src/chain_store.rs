@@ -2545,6 +2545,27 @@ impl ChainStore {
         }
     }
 
+    /// Replace the stored body of a canonical block and return the previous
+    /// one, to test a damaged store.
+    #[cfg(test)]
+    pub(crate) fn swap_block_body(
+        &self,
+        height: u64,
+        body: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        let hash = self.block_hash_at(height)?.context("no canonical block")?;
+        let cf = self
+            .db
+            .cf_handle(CF_BLOCKS_BY_HASH)
+            .context("cf blocks_by_hash")?;
+        let previous = self.db.get_cf(&cf, hash.as_bytes())?;
+        match body {
+            Some(body) => self.db.put_cf(&cf, hash.as_bytes(), body)?,
+            None => self.db.delete_cf(&cf, hash.as_bytes())?,
+        }
+        Ok(previous)
+    }
+
     pub fn get_block_by_height(&self, height: u64) -> Result<Option<Block>> {
         let cf = self
             .db
@@ -5716,12 +5737,8 @@ mod tests {
         );
         append("node-a", vec![]);
 
-        let member = |id: &str| Validator {
-            id: id.into(),
-            ..Default::default()
-        };
-        let slashed = ActivitySubject::new("0xAbC", Some(&member("v-1")));
-        let proposer = ActivitySubject::new("0xdef", Some(&member("node-A")));
+        let slashed = ActivitySubject::new(["0xAbC", "v-1"]);
+        let proposer = ActivitySubject::new(["0xdef", "node-A"]);
         let rows = |subject: &ActivitySubject, from_height, limit| {
             store
                 .activity_of(subject, from_height, limit)
@@ -5740,7 +5757,7 @@ mod tests {
         let search = |query: &str| store.search_packages(query, 10).expect("search").canonicals;
         let proposals = |limit| {
             store
-                .latest_blocks_proposed_by("node-a", limit)
+                .latest_blocks_proposed_by(&proposer, limit)
                 .expect("proposals")
                 .iter()
                 .map(|block| block.header.height)
@@ -5797,6 +5814,72 @@ mod tests {
         assert_eq!(proposals(10), [1]);
         assert_eq!(latest("v-1"), Some((2, "slash")));
         assert!(search("leftover").is_empty());
+    }
+
+    #[test]
+    fn the_latest_transaction_is_the_last_one_in_its_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ChainStore::open(dir.path()).expect("open");
+        let slash = |amount| Transaction::Slash {
+            validator_id: "v-1".into(),
+            amount,
+            reason: "test".into(),
+        };
+        let genesis = store.tip_hash().expect("tip hash");
+        store
+            .insert_block(&block_with_transactions(
+                1,
+                &genesis,
+                "node-a",
+                vec![
+                    slash(1),
+                    Transaction::Publish(publish_record("left-pad")),
+                    slash(2),
+                ],
+            ))
+            .expect("insert block");
+        let check = || {
+            let (block, latest) = store
+                .latest_transaction_about("v-1")
+                .expect("read")
+                .expect("transaction");
+            assert_eq!(block.header.height, 1);
+            assert!(
+                matches!(latest, Transaction::Slash { amount: 2, .. }),
+                "{latest:?}"
+            );
+        };
+        check();
+        store.rebuild_package_index().expect("rebuild");
+        check();
+    }
+
+    #[test]
+    fn a_package_search_says_when_more_packages_match() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ChainStore::open(dir.path()).expect("open");
+        let genesis = store.tip_hash().expect("tip hash");
+        // Three names have a word starting with "pad", two contain it.
+        store
+            .insert_block(&block(
+                1,
+                &genesis,
+                "node-a",
+                &["pad-1", "pad-2", "left-pad", "ipad-1", "ipad-2", "other"],
+            ))
+            .expect("insert block");
+        for (query, limit, matches, truncated) in [
+            ("pad", 2, 2, true),
+            ("pad", 3, 3, true),
+            ("pad", 4, 4, true),
+            ("pad", 5, 5, false),
+            ("pad", 6, 5, false),
+            ("absent", 2, 0, false),
+        ] {
+            let found = store.search_packages(query, limit).expect("search");
+            assert_eq!(found.canonicals.len(), matches, "{query} {limit}");
+            assert_eq!(found.truncated, truncated, "{query} {limit}");
+        }
     }
 
     #[test]

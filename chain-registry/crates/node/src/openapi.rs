@@ -928,7 +928,7 @@ pub mod paths {
         responses(
             (status = 200, body = AddressProfile),
             (status = 400, body = ApiError),
-            (status = 503, body = ApiError, description = "The chain index does not cover the tip"),
+            (status = 503, body = ApiError, description = "The chain index does not cover the tip, or the certified history is unreadable"),
         ),
     )]
     pub async fn get_address() {}
@@ -946,7 +946,7 @@ pub mod paths {
         responses(
             (status = 200, body = AddressTxList),
             (status = 400, body = ApiError),
-            (status = 503, body = ApiError, description = "The chain index does not cover the tip"),
+            (status = 503, body = ApiError, description = "The chain index does not cover the tip, or the certified history is unreadable"),
         ),
     )]
     pub async fn get_address_transactions() {}
@@ -956,7 +956,7 @@ pub mod paths {
         get,
         path = "/v1/validators/{address}",
         tag = "validators",
-        params(("address" = String, Path, description = "Validator EVM address")),
+        params(("address" = String, Path, description = "Validator EVM address or node id")),
         responses(
             (status = 200, body = ValidatorProfile),
             (status = 404, body = ApiError),
@@ -1567,7 +1567,7 @@ pub mod paths {
 
     /// Global smart search — classifies `q` as block height / hash / EVM address /
     /// package canonical / publisher and returns candidate matches. `truncated`
-    /// is true when more packages may contain `q` than the search checked.
+    /// is true when there may be more matches than it returns.
     #[utoipa::path(
         get,
         path = "/v1/search",

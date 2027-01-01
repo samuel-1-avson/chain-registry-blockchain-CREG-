@@ -11,7 +11,7 @@ use super::{ChainStore, CF_BLOCKS_BY_HEIGHT, CF_PACKAGES, CF_PACKAGE_STATUS};
 use anyhow::{Context, Result};
 use common::{Block, Transaction};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Every key of this index starts with `INDEX_START` and sorts below
 /// `INDEX_END`.
@@ -48,29 +48,23 @@ pub struct ActivityEvent {
     pub timestamp: String,
 }
 
-/// Whose rows to read: the names an address goes by in transactions, and the
-/// one it proposes blocks under.
+/// Whose rows to read: the address, node ids and keys that one validator or
+/// account goes by in transactions and as a block proposer.
 #[derive(Debug, Clone)]
 pub struct ActivitySubject {
     names: Vec<String>,
-    proposer: String,
 }
 
 impl ActivitySubject {
-    /// `validator` is the active validator behind `address`, if there is one.
-    pub fn new(address: &str, validator: Option<&common::Validator>) -> Self {
-        let mut names = vec![address.to_ascii_lowercase()];
-        for name in validator.iter().flat_map(|v| [&v.id, &v.pubkey]) {
+    pub fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut distinct = Vec::new();
+        for name in names {
             let name = name.to_ascii_lowercase();
-            if !name.is_empty() && !names.contains(&name) {
-                names.push(name);
+            if !name.is_empty() && !distinct.contains(&name) {
+                distinct.push(name);
             }
         }
-        let proposer = validator.map_or(address, |v| v.id.as_str());
-        Self {
-            proposer: proposer.to_ascii_lowercase(),
-            names,
-        }
+        Self { names: distinct }
     }
 }
 
@@ -79,8 +73,8 @@ pub struct PackageMatches {
     /// Package ids whose name has a word starting with the query, then others
     /// that contain it.
     pub canonicals: Vec<String>,
-    /// Set when the search used up its rows before it found enough matches or
-    /// had checked every package id.
+    /// Set when more package ids may contain the query: the search found more
+    /// than it was asked for, or used up its rows before it had checked them all.
     pub truncated: bool,
 }
 
@@ -292,17 +286,12 @@ impl ChainStore {
         );
         added.insert(subject_key(PROPOSAL_COUNT, &proposer), 1);
 
-        let mut subjects = HashSet::new();
         for (tx_index, tx) in block.transactions.iter().enumerate() {
             let position = u32::try_from(tx_index).context("too many transactions in a block")?;
-            // The first transaction about a subject wins within a block, the
-            // latest block wins across the chain.
+            // The last transaction about a subject wins.
             if let Some(subject) = transaction_subject(tx) {
-                let key = subject_key(TRANSACTION, &subject);
-                if subjects.insert(subject) {
-                    let value = [&height.to_be_bytes()[..], &position.to_be_bytes()[..]].concat();
-                    batch.put_cf(&cf, key, value);
-                }
+                let value = [&height.to_be_bytes()[..], &position.to_be_bytes()[..]].concat();
+                batch.put_cf(&cf, subject_key(TRANSACTION, &subject), value);
             }
             if let Some(actor) = transaction_actor(tx) {
                 let actor = actor.to_ascii_lowercase();
@@ -423,17 +412,21 @@ impl ChainStore {
         Ok(events)
     }
 
-    /// The newest `limit` proposals and transactions of `subject` at or above
-    /// `from_height`: newest block first, its proposal before its transactions.
-    pub fn activity_of(
+    /// The newest `limit` rows of `kinds` under any name of `subject`, at or
+    /// above `from_height`: newest block first, its proposal before its
+    /// transactions.
+    fn events_of(
         &self,
+        kinds: &[u8],
         subject: &ActivitySubject,
         from_height: u64,
         limit: usize,
     ) -> Result<Vec<ActivityEvent>> {
-        let mut events = self.events(PROPOSAL, &subject.proposer, from_height, limit)?;
+        let mut events = Vec::new();
         for name in &subject.names {
-            events.extend(self.events(ACTIVITY, name, from_height, limit)?);
+            for kind in kinds {
+                events.extend(self.events(*kind, name, from_height, limit)?);
+            }
         }
         events.sort_by_key(|event| {
             let transaction = event.kind != "propose";
@@ -447,20 +440,36 @@ impl ChainStore {
         Ok(events)
     }
 
+    /// The newest `limit` proposals and transactions of `subject` at or above
+    /// `from_height`.
+    pub fn activity_of(
+        &self,
+        subject: &ActivitySubject,
+        from_height: u64,
+        limit: usize,
+    ) -> Result<Vec<ActivityEvent>> {
+        self.events_of(&[PROPOSAL, ACTIVITY], subject, from_height, limit)
+    }
+
     /// How many blocks `subject` proposed and how many transactions it has.
     pub fn activity_counts(&self, subject: &ActivitySubject) -> Result<(u64, u64)> {
-        let proposals = self.stored_count(&subject_key(PROPOSAL_COUNT, &subject.proposer))?;
-        let mut transactions = 0u64;
+        let (mut proposals, mut transactions) = (0u64, 0u64);
         for name in &subject.names {
-            let count = self.stored_count(&subject_key(ACTIVITY_COUNT, name))?;
-            transactions = transactions.saturating_add(count);
+            let proposed = self.stored_count(&subject_key(PROPOSAL_COUNT, name))?;
+            proposals = proposals.saturating_add(proposed);
+            let listed = self.stored_count(&subject_key(ACTIVITY_COUNT, name))?;
+            transactions = transactions.saturating_add(listed);
         }
         Ok((proposals, transactions))
     }
 
-    /// The newest `limit` blocks proposed by `proposer`.
-    pub fn latest_blocks_proposed_by(&self, proposer: &str, limit: usize) -> Result<Vec<Block>> {
-        self.events(PROPOSAL, &proposer.to_ascii_lowercase(), 0, limit)?
+    /// The newest `limit` blocks proposed by `subject`.
+    pub fn latest_blocks_proposed_by(
+        &self,
+        subject: &ActivitySubject,
+        limit: usize,
+    ) -> Result<Vec<Block>> {
+        self.events_of(&[PROPOSAL], subject, 0, limit)?
             .into_iter()
             .map(|event| {
                 self.get_block_by_height(event.block_height)?
@@ -476,12 +485,14 @@ impl ChainStore {
         if query.is_empty() || limit == 0 {
             return Ok(found);
         }
+        // One more than asked for shows that the list is not complete.
+        let wanted = limit.saturating_add(1);
         let mut rows = 0;
         self.visit_rows(&word_key(&word(&query)), |value| {
             let canonical = std::str::from_utf8(value).context("package id is not UTF-8")?;
             found.add(canonical, &query);
             rows += 1;
-            Ok(found.canonicals.len() < limit && rows < MAX_ROWS_PER_SEARCH)
+            Ok(found.canonicals.len() < wanted && rows < MAX_ROWS_PER_SEARCH)
         })?;
 
         // Matches inside a word are not indexed: look through the ids
@@ -489,7 +500,7 @@ impl ChainStore {
         let cf = self.db.cf_handle(CF_PACKAGES).context("cf packages")?;
         let mut ids = self.db.raw_iterator_cf(&cf);
         ids.seek_to_first();
-        while found.canonicals.len() < limit {
+        while found.canonicals.len() < wanted {
             let Some(id) = ids.key() else { break };
             if rows >= MAX_ROWS_PER_SEARCH {
                 found.truncated = true;
@@ -500,6 +511,10 @@ impl ChainStore {
             ids.next();
         }
         ids.status().context("read package ids")?;
+        if found.canonicals.len() > limit {
+            found.canonicals.truncate(limit);
+            found.truncated = true;
+        }
         Ok(found)
     }
 }
@@ -523,16 +538,10 @@ mod tests {
 
     #[test]
     fn an_address_is_looked_up_once_per_distinct_name() {
-        let validator = common::Validator {
-            id: "Node-1".into(),
-            pubkey: "AB".into(),
-            ..Default::default()
-        };
-        let subject = ActivitySubject::new("0xAA", Some(&validator));
+        let subject = ActivitySubject::new(["0xAA", "Node-1", "AB"]);
         assert_eq!(subject.names, ["0xaa", "node-1", "ab"]);
-        assert_eq!(subject.proposer, "node-1");
-        let subject = ActivitySubject::new("Node-1", Some(&validator));
+        let subject = ActivitySubject::new(["Node-1", "node-1", "", "AB"]);
         assert_eq!(subject.names, ["node-1", "ab"]);
-        assert_eq!(ActivitySubject::new("0xAA", None).proposer, "0xaa");
+        assert_eq!(ActivitySubject::new(["0xAA"]).names, ["0xaa"]);
     }
 }

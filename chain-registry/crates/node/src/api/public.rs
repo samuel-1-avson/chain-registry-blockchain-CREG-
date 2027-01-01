@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::chain_store::ActivitySubject;
+use crate::validator_set_history::CertifiedNames;
 
 #[derive(Serialize)]
 pub(crate) struct ChainStatsResponse {
@@ -950,6 +951,33 @@ pub(crate) fn is_evm_address_like(s: &str) -> bool {
     stripped.len() == 40 && stripped.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// `wallet` under every name it was certified with, and with the ones `member`
+/// uses now.
+fn activity_subject(
+    wallet: &str,
+    certified: &CertifiedNames,
+    member: Option<&common::Validator>,
+) -> ActivitySubject {
+    let current = member.into_iter().flat_map(|v| [&v.id, &v.pubkey]);
+    ActivitySubject::new(
+        std::iter::once(wallet)
+            .chain(certified.names_of(wallet))
+            .chain(current.map(String::as_str)),
+    )
+}
+
+/// `None` when the certified history cannot be read. Blocks name a node id, not
+/// a wallet, so without it the history of an address would be incomplete.
+async fn certified_names(state: &SharedState) -> Option<CertifiedNames> {
+    let (data_dir, bootstrap) = {
+        let s = state.read().await;
+        (s.config.data_dir.clone(), s.validator_set_bootstrap.clone())
+    };
+    CertifiedNames::load(&data_dir, &bootstrap)
+        .inspect_err(|error| tracing::warn!(%error, "address lookup cannot load certified names"))
+        .ok()
+}
+
 pub(crate) async fn get_address(
     State(state): State<SharedState>,
     Path(address): Path<String>,
@@ -964,6 +992,9 @@ pub(crate) async fn get_address(
             .into_response();
     }
     let normalized = address.to_ascii_lowercase();
+    let Some(names) = certified_names(&state).await else {
+        return membership_authority_unavailable();
+    };
     let s = state.read().await;
 
     let registration = s
@@ -983,7 +1014,7 @@ pub(crate) async fn get_address(
         Ok(height) => height,
         Err(unavailable) => return unavailable.into_response(),
     };
-    let subject = ActivitySubject::new(&normalized, active.as_ref());
+    let subject = activity_subject(&normalized, &names, active.as_ref());
     let (blocks_proposed, tx_count) = match s.chain.activity_counts(&subject) {
         Ok(counts) => counts,
         Err(e) => return server_err(format!("Failed to read the address activity: {}", e)),
@@ -1030,6 +1061,9 @@ pub(crate) async fn get_address_transactions(
     let normalized = address.to_ascii_lowercase();
     let limit = params.limit.unwrap_or(50).min(500);
 
+    let Some(names) = certified_names(&state).await else {
+        return membership_authority_unavailable();
+    };
     let s = state.read().await;
     let indexed_height = match indexed_height(&s.chain) {
         Ok(height) => height,
@@ -1043,7 +1077,7 @@ pub(crate) async fn get_address_transactions(
         .iter()
         .find(|v| v.eth_address.eq_ignore_ascii_case(&normalized));
     let results = match s.chain.activity_of(
-        &ActivitySubject::new(&normalized, active),
+        &activity_subject(&normalized, &names, active),
         blocks - scanned_blocks,
         limit,
     ) {
@@ -1071,6 +1105,23 @@ pub(crate) fn membership_authority_unavailable() -> Response {
         })),
     )
         .into_response()
+}
+
+/// The wallet registered under `node_id`, unless several are: a registration
+/// only claims its node id.
+fn sole_claimant<'a>(
+    registrations: &'a std::collections::HashMap<String, crate::state::ValidatorRegistrationStatus>,
+    node_id: &str,
+) -> Option<&'a str> {
+    let mut claims = registrations
+        .iter()
+        .filter(|(_, r)| r.identity.node_id.trim().eq_ignore_ascii_case(node_id))
+        .map(|(wallet, _)| wallet.as_str());
+    let first = claims.next();
+    if claims.next().is_some() {
+        return None;
+    }
+    first
 }
 
 /// Newest blocks a validator profile lists.
@@ -1115,14 +1166,28 @@ pub(crate) async fn get_validator_profile(
             return membership_authority_unavailable();
         }
     };
-    let registration = registrations
-        .get(&normalized)
-        .or_else(|| {
-            certified.as_ref().and_then(|validator| {
-                registrations.get(&validator.eth_address.to_ascii_lowercase())
-            })
-        })
-        .cloned();
+    let names = match CertifiedNames::load(&data_dir, &bootstrap) {
+        Ok(names) => names,
+        Err(error) => {
+            tracing::warn!(%error, "validator profile cannot load certified names");
+            return membership_authority_unavailable();
+        }
+    };
+    // By address, then by the node id of a certified, a former and a merely
+    // registered validator.
+    let wallet = if registrations.contains_key(&normalized) {
+        normalized.clone()
+    } else if let Some(validator) = &certified {
+        validator.eth_address.to_ascii_lowercase()
+    } else {
+        names
+            .wallet_of_node(&normalized)
+            .filter(|wallet| registrations.contains_key(*wallet))
+            .or_else(|| sole_claimant(&registrations, &normalized))
+            .unwrap_or(&normalized)
+            .to_string()
+    };
+    let registration = registrations.get(&wallet).cloned();
     let registration_conflict =
         registration
             .as_ref()
@@ -1168,10 +1233,7 @@ pub(crate) async fn get_validator_profile(
             ),
         };
 
-    let proposer_id = certified
-        .as_ref()
-        .map(|v| v.id.as_str())
-        .unwrap_or(&normalized);
+    let subject = activity_subject(&wallet, &names, certified.as_ref());
     let (
         indexed_height,
         recent_proposals,
@@ -1188,7 +1250,7 @@ pub(crate) async fn get_validator_profile(
         let recent_proposals = match indexed_height {
             Some(_) => s
                 .chain
-                .latest_blocks_proposed_by(proposer_id, RECENT_PROPOSALS)
+                .latest_blocks_proposed_by(&subject, RECENT_PROPOSALS)
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "validator profile cannot read recent proposals");
                     Vec::new()
@@ -1296,7 +1358,7 @@ pub(crate) async fn search_handler(
 
     let s = state.read().await;
     let mut matches: Vec<SearchMatch> = Vec::new();
-    // Set when more packages may match than the search looked at.
+    // Set when there may be more matches than the answer lists.
     let mut truncated = false;
     const MAX_RESULTS: usize = 10;
 
@@ -1410,12 +1472,13 @@ pub(crate) async fn search_handler(
         }
         // Scan validator aliases
         for (key, reg) in s.validator_registrations.iter() {
-            if matches.len() >= MAX_RESULTS {
-                break;
-            }
             if reg.alias.to_ascii_lowercase().contains(&q_lower) || key.contains(&q_lower) {
                 let addr = key.clone();
                 if !matches.iter().any(|m| m.href.contains(&addr)) {
+                    if matches.len() >= MAX_RESULTS {
+                        truncated = true;
+                        break;
+                    }
                     matches.push(SearchMatch {
                         kind: "validator",
                         href: format!("/validator/{}", addr),
@@ -1431,13 +1494,14 @@ pub(crate) async fn search_handler(
         }
         // Scan publisher index
         for stats in s.publisher_index.all_stats() {
-            if matches.len() >= MAX_RESULTS {
-                break;
-            }
             let pubkey = &stats.pubkey;
             if pubkey.to_ascii_lowercase().contains(&q_lower)
                 && !matches.iter().any(|m| m.href.contains(pubkey))
             {
+                if matches.len() >= MAX_RESULTS {
+                    truncated = true;
+                    break;
+                }
                 matches.push(SearchMatch {
                     kind: "publisher",
                     href: format!("/publisher/{}", urlencoding::encode(pubkey)),
