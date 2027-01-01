@@ -23,6 +23,16 @@ const KIND_VARIANT = {
 
 const ACTIVITY_KINDS = ['all', 'propose', 'publish', 'revoke', 'slash', 'validator-join', 'validator-leave', 'rotate-key']
 
+// The node returns at most this many events per request.
+const MAX_EVENTS = 500
+const FIRST_PAGE = 200
+
+/** Which blocks the numbers cover. Older nodes only look at the newest ones. */
+function coverage({ indexed_height: height, scanned_blocks: blocks }) {
+  if (height != null) return `whole chain up to block #${height}`
+  return `last ${formatNumber(blocks ?? 0)} blocks`
+}
+
 /* ── Role badges ───────────────────────────────────────────────────────────── */
 function RoleBadges({ profile, txList }) {
   const roles = []
@@ -97,16 +107,16 @@ export default function AddressPage() {
   const address = raw.toLowerCase()
   const valid = isEvmAddress(address)
 
-  const [scanLimit, setScanLimit] = useState(500)
+  const [limit, setLimit] = useState(FIRST_PAGE)
   const [kindFilter, setKindFilter] = useState('all')
 
   const profile = useFetch((s) => nodeApi.addressProfile(address, s), {
     enabled: valid,
     deps: [address],
   })
-  const txs = useFetch((s) => nodeApi.addressTransactions(address, { limit: 200, scan: scanLimit }, s), {
+  const txs = useFetch((s) => nodeApi.addressTransactions(address, { limit }, s), {
     enabled: valid,
-    deps: [address, scanLimit],
+    deps: [address, limit],
   })
 
   if (!valid) {
@@ -132,7 +142,7 @@ export default function AddressPage() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
           <RoleBadges profile={p} txList={allTxList} />
           <span style={{ color: 'var(--text-tertiary)', fontSize: 12 }}>
-            · scanned last {formatNumber(p.scanned_blocks ?? 0)} blocks
+            · {coverage(p)}
           </span>
         </div>
       </header>
@@ -163,7 +173,7 @@ export default function AddressPage() {
             <MiniStat label="Stake" value={`${p.stake != null ? formatNumber(p.stake) : reg?.stake != null ? formatNumber(reg.stake) : '—'} CREG`} />
             <MiniStat label="Reputation" value={p.reputation ?? reg?.reputation ?? '—'} />
             <MiniStat label="Blocks proposed" value={formatNumber(p.blocks_proposed ?? 0)} />
-            <MiniStat label="Txs (recent)" value={formatNumber(p.tx_count ?? 0)} />
+            <MiniStat label="Txs" value={formatNumber(p.tx_count ?? 0)} />
           </div>
 
           {reg && (
@@ -209,7 +219,7 @@ export default function AddressPage() {
                 ? Array.from({ length: 5 }).map((_, i) => <SkeletonRow key={i} cells={4} />)
                 : txList.length === 0
                   ? <tr><td colSpan={4} style={{ padding: 'var(--space-6)', textAlign: 'center', color: 'var(--text-tertiary)' }}>
-                      {kindFilter !== 'all' ? `No "${kindFilter}" activity found.` : 'No activity in the scan window.'}
+                      {kindFilter !== 'all' ? `No "${kindFilter}" activity found.` : `No activity (${coverage(txs.data || {})}).`}
                     </td></tr>
                   : txList.map((t, i) => (
                     <tr key={`${t.block_height}-${t.tx_index}-${i}`}>
@@ -231,18 +241,18 @@ export default function AddressPage() {
       </section>
 
       {/* Load more */}
-      {allTxList.length >= 200 && scanLimit < 5000 && (
+      {allTxList.length >= limit && limit < MAX_EVENTS && (
         <div style={{ textAlign: 'center' }}>
           <button
             type="button"
-            onClick={() => setScanLimit((prev) => Math.min(5000, prev + 500))}
+            onClick={() => setLimit(MAX_EVENTS)}
             style={{
               padding: '8px 20px', background: 'var(--surface)',
               border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)',
               color: 'var(--accent-primary-light)', fontSize: 12, fontWeight: 600, cursor: 'pointer',
             }}
           >
-            Load more (scan {scanLimit + 500} blocks)
+            Load more (up to {MAX_EVENTS} events)
           </button>
         </div>
       )}

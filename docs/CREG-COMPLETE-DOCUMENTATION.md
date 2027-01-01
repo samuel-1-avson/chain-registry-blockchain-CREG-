@@ -508,7 +508,7 @@ The record is the heart of the registry. It is what a consumer checks.
 
 | Store | Contents |
 |---|---|
-| `chain.rocksdb` | The chain. Column families: `blocks_by_hash`, `blocks_by_height`, `packages`, `namespace_controllers`, `namespace_delegations`, `namespace_lifecycle_nonces`, `applied_namespace_lifecycle_nonces`, `applied_publisher_authorization_nonces`, `publisher_admission_nonces`, `publisher_rotation`, `finalized_work`, `finalized_work_dead_letter`, `transparency_events`, `transparency_leaves`, `transparency_heads`, `reorg_journal` |
+| `chain.rocksdb` | The chain. Column families: `blocks_by_hash`, `blocks_by_height`, `packages`, `namespace_controllers`, `namespace_delegations`, `namespace_lifecycle_nonces`, `applied_namespace_lifecycle_nonces`, `applied_publisher_authorization_nonces`, `publisher_admission_nonces`, `publisher_rotation`, `finalized_work`, `finalized_work_dead_letter`, `transparency_events`, `transparency_leaves`, `transparency_heads`, `reorg_journal`, `publisher_index`, `package_status_v1` (status tree, publication history, and the lookup index behind the public transaction, address, validator and search routes), `meta` |
 | PBFT signing journal | A **separate** RocksDB that records every vote the validator has signed (§5.4) |
 | `pending_pool.json` | Admitted packages awaiting consensus |
 | `authority-artifacts/` | Evidence archived for namespace-authority claims (when enabled) |

@@ -18,6 +18,9 @@ use std::{
     sync::{Arc, Condvar, Mutex, OnceLock},
 };
 
+mod activity_index;
+pub(crate) use activity_index::ActivitySubject;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct FinalizedWorkEnvelope {
     schema_version: u8,
@@ -70,6 +73,7 @@ const CF_PUBLISHER_INDEX: &str = "publisher_index";
 /// ADR-019 package-status index: `l\0<canonical>` -> `StatusLeafV1`,
 /// `x\0<expires_at be64><canonical>` quarantine deadlines, and the
 /// `m\0root` / `m\0tip` markers. Derived from the chain; cleared on rebuild.
+/// Also holds the publication history below and the `activity_index` rows.
 const CF_PACKAGE_STATUS: &str = "package_status_v1";
 /// ADR-019 decision #3 `cf_meta`: `witness:<package>:<version>` and
 /// `witness_id:<hex32>` (derived, cleared on rebuild).
@@ -1485,16 +1489,26 @@ impl ChainStore {
         for key in applied_nonce_keys {
             batch.delete_cf(&cf_applied_namespace_lifecycle_nonces, key);
         }
-        for cf in [
-            &cf_applied_publisher_authorization_nonces,
-            &cf_namespace_delegations,
-            &cf_publisher_rotation,
-            &cf_pub_index,
+        // The activity rows sort before every other status row. There are
+        // several per block, so drop them as one range.
+        batch.delete_range_cf(
             &cf_status,
+            activity_index::INDEX_START,
+            activity_index::INDEX_END,
+        );
+        let start = rocksdb::IteratorMode::Start;
+        let after_activity =
+            rocksdb::IteratorMode::From(activity_index::INDEX_END, rocksdb::Direction::Forward);
+        for (cf, from) in [
+            (&cf_applied_publisher_authorization_nonces, start),
+            (&cf_namespace_delegations, start),
+            (&cf_publisher_rotation, start),
+            (&cf_pub_index, start),
+            (&cf_status, after_activity),
         ] {
             let keys: Vec<Box<[u8]>> = self
                 .db
-                .iterator_cf(cf, rocksdb::IteratorMode::Start)
+                .iterator_cf(cf, from)
                 .filter_map(|item| item.ok().map(|(key, _)| key))
                 .collect();
             for key in keys {
@@ -2013,6 +2027,8 @@ impl ChainStore {
             }
         }
 
+        self.stage_activity(&mut batch, block, &hash)?;
+
         for (namespace, state) in namespace_effects.controllers {
             batch.put_cf(
                 &cf_namespace_controllers,
@@ -2440,12 +2456,14 @@ impl ChainStore {
             .map(u64::from_be_bytes))
     }
 
-    /// True when the package-status index or the publication history does not
-    /// reflect the canonical tip (a store created before ADR-019 part 2 or
-    /// before HI-12); the caller must rebuild.
+    /// True when the package-status index, the publication history or the
+    /// activity index does not reflect the canonical tip (a store created
+    /// before one of them existed); the caller must rebuild.
     pub fn package_status_index_is_stale(&self) -> Result<bool> {
         let tip = Some(self.tip_height()?);
-        Ok(self.status_indexed_tip()? != tip || self.history_tip()? != tip)
+        Ok(self.status_indexed_tip()? != tip
+            || self.history_tip()? != tip
+            || self.activity_index_height()? != tip)
     }
 
     /// Indexed trigger witnesses of one version, oldest first.
@@ -2534,6 +2552,27 @@ impl ChainStore {
             .cf_handle(CF_BLOCKS_BY_HASH)
             .context("cf blocks_by_hash")?;
         Ok(self.db.get_pinned_cf(&cf, hash.as_bytes())?.is_some())
+    }
+
+    /// Replace the stored body of a canonical block and return the previous
+    /// one, to test a damaged store.
+    #[cfg(test)]
+    pub(crate) fn swap_block_body(
+        &self,
+        height: u64,
+        body: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        let hash = self.block_hash_at(height)?.context("no canonical block")?;
+        let cf = self
+            .db
+            .cf_handle(CF_BLOCKS_BY_HASH)
+            .context("cf blocks_by_hash")?;
+        let previous = self.db.get_cf(&cf, hash.as_bytes())?;
+        match body {
+            Some(body) => self.db.put_cf(&cf, hash.as_bytes(), body)?,
+            None => self.db.delete_cf(&cf, hash.as_bytes())?,
+        }
+        Ok(previous)
     }
 
     pub fn get_block_by_height(&self, height: u64) -> Result<Option<Block>> {
@@ -5683,6 +5722,200 @@ mod tests {
         store.rebuild_package_index().expect("rebuild");
         assert!(!store.package_status_index_is_stale().expect("stale"));
         check(&store);
+    }
+
+    #[test]
+    fn activity_index_follows_the_canonical_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ChainStore::open(dir.path()).expect("open");
+        let append = |proposer: &str, transactions: Vec<Transaction>| {
+            let height = store.tip_height().expect("tip") + 1;
+            let parent = store.tip_hash().expect("tip hash");
+            store
+                .insert_block(&block_with_transactions(
+                    height,
+                    &parent,
+                    proposer,
+                    transactions,
+                ))
+                .expect("insert block");
+        };
+        let slash = |amount| Transaction::Slash {
+            validator_id: "v-1".into(),
+            amount,
+            reason: "test".into(),
+        };
+        append(
+            "Node-A",
+            vec![Transaction::Publish(publish_record("left-pad"))],
+        );
+        append(
+            "node-b",
+            vec![
+                slash(1),
+                Transaction::Revoke {
+                    package_canonical: "npm:left-pad@1.0.0".into(),
+                    reason: "bad".into(),
+                    revoked_by: "0xABC".into(),
+                    evidence_hash: "e".into(),
+                },
+                slash(2),
+            ],
+        );
+        append(
+            "node-a",
+            vec![
+                Transaction::Publish(publish_record("leftover")),
+                Transaction::ValidatorLeave {
+                    validator_id: "v-1".into(),
+                },
+            ],
+        );
+        append("node-a", vec![]);
+
+        let slashed = ActivitySubject::new(["0xAbC", "v-1"]);
+        let proposer = ActivitySubject::new(["0xdef", "node-A"]);
+        let rows = |subject: &ActivitySubject, from_height, limit| {
+            store
+                .activity_of(subject, from_height, limit)
+                .expect("activity")
+                .into_iter()
+                .map(|event| (event.block_height, event.tx_index, event.kind))
+                .collect::<Vec<_>>()
+        };
+        let row = |height, index, kind: &str| (height, index, kind.to_string());
+        let latest = |subject: &str| {
+            store
+                .latest_transaction_about(subject)
+                .expect("transaction")
+                .map(|(block, tx)| (block.header.height, activity_index::transaction_kind(&tx)))
+        };
+        let search = |query: &str| store.search_packages(query, 10).expect("search").canonicals;
+        let proposals = |limit| {
+            store
+                .latest_blocks_proposed_by(&proposer, limit)
+                .expect("proposals")
+                .iter()
+                .map(|block| block.header.height)
+                .collect::<Vec<_>>()
+        };
+        let check = || {
+            assert_eq!(store.activity_index_height().expect("height"), Some(4));
+            assert!(!store.package_status_index_is_stale().expect("stale"));
+            let all = [
+                row(3, 1, "validator-leave"),
+                row(2, 0, "slash"),
+                row(2, 1, "revoke"),
+                row(2, 2, "slash"),
+            ];
+            assert_eq!(rows(&slashed, 0, 10), all);
+            assert_eq!(rows(&slashed, 0, 2), all[..2]);
+            assert_eq!(rows(&slashed, 3, 10), all[..1]);
+            assert_eq!(store.activity_counts(&slashed).expect("counts"), (0, 4));
+            assert_eq!(store.activity_counts(&proposer).expect("counts"), (3, 0));
+            assert_eq!(proposals(2), [4, 3]);
+            assert_eq!(latest("v-1"), Some((3, "validator-leave")));
+            assert_eq!(latest("npm:left-pad@1.0.0"), Some((2, "revoke")));
+            assert_eq!(latest("npm:absent@1.0.0"), None);
+            // Word starts come first, then matches inside a word.
+            assert_eq!(search("PAD"), ["npm:left-pad@1.0.0"]);
+            assert_eq!(search("over"), ["npm:leftover@1.0.0"]);
+            assert_eq!(
+                search("npm:left"),
+                ["npm:left-pad@1.0.0", "npm:leftover@1.0.0"]
+            );
+        };
+        check();
+        store.rebuild_package_index().expect("rebuild");
+        check();
+
+        // A store written before the index existed is rebuilt at startup.
+        let cf = store.db.cf_handle(CF_PACKAGE_STATUS).expect("status cf");
+        let mut batch = rocksdb::WriteBatch::default();
+        batch.delete_range_cf(&cf, activity_index::INDEX_START, activity_index::INDEX_END);
+        store.db.write(batch).expect("drop index");
+        assert_eq!(store.activity_index_height().expect("height"), None);
+        assert!(store.package_status_index_is_stale().expect("stale"));
+        store.rebuild_package_index().expect("rebuild");
+        check();
+
+        // After a reorganization nothing of the abandoned blocks is left.
+        store.rollback_to_height(2).expect("rollback");
+        assert_eq!(store.activity_index_height().expect("height"), None);
+        store.rebuild_package_index().expect("rebuild");
+        append("node-b", vec![]);
+        assert_eq!(store.activity_index_height().expect("height"), Some(3));
+        assert_eq!(rows(&slashed, 0, 10).len(), 3);
+        assert_eq!(store.activity_counts(&slashed).expect("counts"), (0, 3));
+        assert_eq!(proposals(10), [1]);
+        assert_eq!(latest("v-1"), Some((2, "slash")));
+        assert!(search("leftover").is_empty());
+    }
+
+    #[test]
+    fn the_latest_transaction_is_the_last_one_in_its_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ChainStore::open(dir.path()).expect("open");
+        let slash = |amount| Transaction::Slash {
+            validator_id: "v-1".into(),
+            amount,
+            reason: "test".into(),
+        };
+        let genesis = store.tip_hash().expect("tip hash");
+        store
+            .insert_block(&block_with_transactions(
+                1,
+                &genesis,
+                "node-a",
+                vec![
+                    slash(1),
+                    Transaction::Publish(publish_record("left-pad")),
+                    slash(2),
+                ],
+            ))
+            .expect("insert block");
+        let check = || {
+            let (block, latest) = store
+                .latest_transaction_about("v-1")
+                .expect("read")
+                .expect("transaction");
+            assert_eq!(block.header.height, 1);
+            assert!(
+                matches!(latest, Transaction::Slash { amount: 2, .. }),
+                "{latest:?}"
+            );
+        };
+        check();
+        store.rebuild_package_index().expect("rebuild");
+        check();
+    }
+
+    #[test]
+    fn a_package_search_says_when_more_packages_match() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ChainStore::open(dir.path()).expect("open");
+        let genesis = store.tip_hash().expect("tip hash");
+        // Three names have a word starting with "pad", two contain it.
+        store
+            .insert_block(&block(
+                1,
+                &genesis,
+                "node-a",
+                &["pad-1", "pad-2", "left-pad", "ipad-1", "ipad-2", "other"],
+            ))
+            .expect("insert block");
+        for (query, limit, matches, truncated) in [
+            ("pad", 2, 2, true),
+            ("pad", 3, 3, true),
+            ("pad", 4, 4, true),
+            ("pad", 5, 5, false),
+            ("pad", 6, 5, false),
+            ("absent", 2, 0, false),
+        ] {
+            let found = store.search_packages(query, limit).expect("search");
+            assert_eq!(found.canonicals.len(), matches, "{query} {limit}");
+            assert_eq!(found.truncated, truncated, "{query} {limit}");
+        }
     }
 
     #[test]

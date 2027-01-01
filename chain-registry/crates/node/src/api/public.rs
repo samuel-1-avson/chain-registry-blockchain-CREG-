@@ -1,6 +1,8 @@
 // public handlers, moved verbatim from api.rs (WP-5.1).
 
 use super::*;
+use crate::chain_store::ActivitySubject;
+use crate::validator_set_history::CertifiedNames;
 
 #[derive(Serialize)]
 pub(crate) struct ChainStatsResponse {
@@ -805,6 +807,38 @@ pub(crate) async fn list_blocks_paginated(
     }
 }
 
+/// Why the chain's lookup index cannot answer.
+enum IndexUnavailable {
+    BehindTip,
+    Unreadable(anyhow::Error),
+}
+
+impl IntoResponse for IndexUnavailable {
+    fn into_response(self) -> Response {
+        match self {
+            Self::BehindTip => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "the chain lookup index does not cover the current tip",
+                    "code": "chain_index_unavailable",
+                })),
+            )
+                .into_response(),
+            Self::Unreadable(error) => server_err(format!("Failed to read the chain: {error}")),
+        }
+    }
+}
+
+/// Height the chain's lookup index covers. An index that does not reach the tip
+/// cannot tell "not on the chain" from "not indexed yet", so that is an error.
+fn indexed_height(chain: &crate::chain_store::ChainStore) -> Result<u64, IndexUnavailable> {
+    match (chain.activity_index_height(), chain.tip_height()) {
+        (Ok(Some(indexed)), Ok(tip)) if indexed == tip => Ok(indexed),
+        (Ok(_), Ok(_)) => Err(IndexUnavailable::BehindTip),
+        (Err(error), _) | (_, Err(error)) => Err(IndexUnavailable::Unreadable(error)),
+    }
+}
+
 pub(crate) async fn get_transaction(
     State(state): State<SharedState>,
     Path(canonical): Path<String>,
@@ -813,48 +847,19 @@ pub(crate) async fn get_transaction(
         .unwrap_or_default()
         .to_string();
     let s = state.read().await;
-
-    // Scan recent blocks for a matching transaction.
-    let blocks = match s.chain.list_blocks(0, 200) {
-        Ok(b) => b,
-        Err(e) => return server_err(format!("Failed to read blocks: {}", e)),
-    };
-
-    for block in &blocks {
-        for tx in &block.transactions {
-            let tx_canonical = match tx {
-                common::Transaction::Publish(record) => record.id.canonical(),
-                common::Transaction::PublishAuthorizedV1 { record, .. } => record.id.canonical(),
-                common::Transaction::Revoke {
-                    package_canonical, ..
-                } => package_canonical.clone(),
-                common::Transaction::RevokeV2 { request, .. } => request.package_canonical.clone(),
-                common::Transaction::Slash { validator_id, .. } => validator_id.clone(),
-                common::Transaction::ValidatorJoin { validator_id, .. } => validator_id.clone(),
-                common::Transaction::ValidatorLeave { validator_id } => validator_id.clone(),
-                common::Transaction::RotatePublisherKey {
-                    canonical_prefix, ..
-                } => canonical_prefix.clone(),
-                common::Transaction::NamespaceLifecycle(event) => event.namespace.clone(),
-                common::Transaction::NamespaceLifecycleV2(event) => event.namespace.clone(),
-                common::Transaction::QuarantineV1 { record, .. } => record.id.canonical(),
-                common::Transaction::QuarantineResolutionV1 {
-                    package_canonical, ..
-                } => package_canonical.clone(),
-            };
-
-            if tx_canonical == canonical {
-                return Json(serde_json::json!({
-                    "transaction": tx,
-                    "block_height": block.header.height,
-                    "block_hash": block.hash(),
-                }))
-                .into_response();
-            }
-        }
+    if let Err(unavailable) = indexed_height(&s.chain) {
+        return unavailable.into_response();
     }
-
-    not_found(format!("Transaction not found: {}", canonical))
+    match s.chain.latest_transaction_about(&canonical) {
+        Ok(Some((block, tx))) => Json(serde_json::json!({
+            "transaction": tx,
+            "block_height": block.header.height,
+            "block_hash": block.hash(),
+        }))
+        .into_response(),
+        Ok(None) => not_found(format!("Transaction not found: {}", canonical)),
+        Err(e) => server_err(format!("Failed to read the transaction: {}", e)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -941,70 +946,36 @@ pub(crate) async fn get_publisher(
     }
 }
 
-pub(crate) const ADDRESS_DEFAULT_SCAN_BLOCKS: u64 = 500;
-
-pub(crate) const ADDRESS_MAX_SCAN_BLOCKS: u64 = 5000;
-
 pub(crate) fn is_evm_address_like(s: &str) -> bool {
     let stripped = s.strip_prefix("0x").unwrap_or(s);
     stripped.len() == 40 && stripped.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-pub(crate) fn tx_kind_label(tx: &Transaction) -> &'static str {
-    match tx {
-        Transaction::Publish(_) => "publish",
-        Transaction::PublishAuthorizedV1 { .. } => "publish-authorized-v1",
-        Transaction::Revoke { .. } => "revoke",
-        Transaction::RevokeV2 { .. } => "revoke-v2",
-        Transaction::Slash { .. } => "slash",
-        Transaction::ValidatorJoin { .. } => "validator-join",
-        Transaction::ValidatorLeave { .. } => "validator-leave",
-        Transaction::RotatePublisherKey { .. } => "rotate-key",
-        Transaction::NamespaceLifecycle(_) => "namespace-lifecycle",
-        Transaction::NamespaceLifecycleV2(_) => "namespace-lifecycle-v2",
-        Transaction::QuarantineV1 { .. } => "quarantine-v1",
-        Transaction::QuarantineResolutionV1 { .. } => "quarantine-resolution-v1",
-    }
+/// `wallet` under every name it was certified with, and with the ones `member`
+/// uses now.
+fn activity_subject(
+    wallet: &str,
+    certified: &CertifiedNames,
+    member: Option<&common::Validator>,
+) -> ActivitySubject {
+    let current = member.into_iter().flat_map(|v| [&v.id, &v.pubkey]);
+    ActivitySubject::new(
+        std::iter::once(wallet)
+            .chain(certified.names_of(wallet))
+            .chain(current.map(String::as_str)),
+    )
 }
 
-pub(crate) fn tx_canonical(tx: &Transaction) -> Option<String> {
-    match tx {
-        Transaction::Publish(rec) => Some(rec.id.canonical()),
-        Transaction::PublishAuthorizedV1 { record, .. } => Some(record.id.canonical()),
-        Transaction::QuarantineV1 { record, .. } => Some(record.id.canonical()),
-        Transaction::QuarantineResolutionV1 {
-            package_canonical, ..
-        } => Some(package_canonical.clone()),
-        Transaction::Revoke {
-            package_canonical, ..
-        } => Some(package_canonical.clone()),
-        Transaction::RevokeV2 { request, .. } => Some(request.package_canonical.clone()),
-        Transaction::RotatePublisherKey {
-            canonical_prefix, ..
-        } => Some(canonical_prefix.clone()),
-        Transaction::NamespaceLifecycle(event) => Some(event.namespace.clone()),
-        Transaction::NamespaceLifecycleV2(event) => Some(event.namespace.clone()),
-        _ => None,
-    }
-}
-
-/// True if the given tx references `addr` (case-insensitive) in any role.
-pub(crate) fn tx_touches_address(tx: &Transaction, addr: &str) -> bool {
-    match tx {
-        Transaction::Revoke { revoked_by, .. } => revoked_by.to_ascii_lowercase() == addr,
-        Transaction::RevokeV2 { request, .. } => request.revoker_pubkey.eq_ignore_ascii_case(addr),
-        Transaction::Slash { validator_id, .. } => validator_id.to_ascii_lowercase() == addr,
-        Transaction::ValidatorJoin { validator_id, .. } => {
-            validator_id.to_ascii_lowercase() == addr
-        }
-        Transaction::ValidatorLeave { validator_id } => validator_id.to_ascii_lowercase() == addr,
-        Transaction::PublishAuthorizedV1 { authorization, .. } => {
-            authorization.publisher_address.eq_ignore_ascii_case(addr)
-        }
-        Transaction::NamespaceLifecycleV2(event) => event.next_controller_evm_address == addr,
-        // Publish / ownership lifecycle events use Ed25519 pubkeys, not EVM addresses — skip here.
-        _ => false,
-    }
+/// `None` when the certified history cannot be read. Blocks name a node id, not
+/// a wallet, so without it the history of an address would be incomplete.
+async fn certified_names(state: &SharedState) -> Option<CertifiedNames> {
+    let (data_dir, bootstrap) = {
+        let s = state.read().await;
+        (s.config.data_dir.clone(), s.validator_set_bootstrap.clone())
+    };
+    CertifiedNames::load(&data_dir, &bootstrap)
+        .inspect_err(|error| tracing::warn!(%error, "address lookup cannot load certified names"))
+        .ok()
 }
 
 pub(crate) async fn get_address(
@@ -1021,6 +992,9 @@ pub(crate) async fn get_address(
             .into_response();
     }
     let normalized = address.to_ascii_lowercase();
+    let Some(names) = certified_names(&state).await else {
+        return membership_authority_unavailable();
+    };
     let s = state.read().await;
 
     let registration = s
@@ -1036,31 +1010,15 @@ pub(crate) async fn get_address(
         .find(|v| v.eth_address.eq_ignore_ascii_case(&normalized))
         .cloned();
 
-    let scan = ADDRESS_DEFAULT_SCAN_BLOCKS;
-    let blocks = s.chain.list_blocks(0, scan).unwrap_or_default();
-    let scanned_blocks = blocks.len() as u64;
-
-    let mut blocks_proposed = 0u32;
-    let mut tx_count = 0u32;
-    let proposer_id = active
-        .as_ref()
-        .map(|v| v.id.as_str())
-        .unwrap_or(&normalized);
-    for b in &blocks {
-        if b.header.proposer_id.eq_ignore_ascii_case(proposer_id) {
-            blocks_proposed += 1;
-        }
-        for tx in &b.transactions {
-            if tx_touches_address(tx, &normalized)
-                || active.as_ref().is_some_and(|v| {
-                    tx_touches_address(tx, &v.id.to_ascii_lowercase())
-                        || tx_touches_address(tx, &v.pubkey.to_ascii_lowercase())
-                })
-            {
-                tx_count += 1;
-            }
-        }
-    }
+    let indexed_height = match indexed_height(&s.chain) {
+        Ok(height) => height,
+        Err(unavailable) => return unavailable.into_response(),
+    };
+    let subject = activity_subject(&normalized, &names, active.as_ref());
+    let (blocks_proposed, tx_count) = match s.chain.activity_counts(&subject) {
+        Ok(counts) => counts,
+        Err(e) => return server_err(format!("Failed to read the address activity: {}", e)),
+    };
 
     Json(serde_json::json!({
         "address": normalized,
@@ -1074,7 +1032,8 @@ pub(crate) async fn get_address(
         "reputation": active.as_ref().map(|v| v.reputation),
         "blocks_proposed": blocks_proposed,
         "tx_count": tx_count,
-        "scanned_blocks": scanned_blocks,
+        "scanned_blocks": indexed_height.saturating_add(1),
+        "indexed_height": indexed_height,
     }))
     .into_response()
 }
@@ -1101,69 +1060,42 @@ pub(crate) async fn get_address_transactions(
     }
     let normalized = address.to_ascii_lowercase();
     let limit = params.limit.unwrap_or(50).min(500);
-    let scan = params
-        .scan
-        .unwrap_or(ADDRESS_DEFAULT_SCAN_BLOCKS)
-        .min(ADDRESS_MAX_SCAN_BLOCKS);
 
+    let Some(names) = certified_names(&state).await else {
+        return membership_authority_unavailable();
+    };
     let s = state.read().await;
-    let blocks = s.chain.list_blocks(0, scan).unwrap_or_default();
-    let scanned_blocks = blocks.len() as u64;
-
-    let mut results: Vec<serde_json::Value> = Vec::new();
+    let indexed_height = match indexed_height(&s.chain) {
+        Ok(height) => height,
+        Err(unavailable) => return unavailable.into_response(),
+    };
+    let blocks = indexed_height.saturating_add(1);
+    let scanned_blocks = params.scan.map_or(blocks, |scan| scan.min(blocks));
     let active = s
         .validator_set
         .validators
         .iter()
         .find(|v| v.eth_address.eq_ignore_ascii_case(&normalized));
-    let proposer_id = active.map(|v| v.id.as_str()).unwrap_or(&normalized);
-    for b in &blocks {
-        let block_hash = b.hash();
-        let ts = b.header.timestamp.to_rfc3339();
-        let proposer_match = b.header.proposer_id.eq_ignore_ascii_case(proposer_id);
-        if proposer_match {
-            results.push(serde_json::json!({
-                "block_height": b.header.height,
-                "block_hash": block_hash,
-                "tx_index": 0,
-                "kind": "propose",
-                "canonical": serde_json::Value::Null,
-                "timestamp": ts,
-            }));
-        }
-        for (idx, tx) in b.transactions.iter().enumerate() {
-            if tx_touches_address(tx, &normalized)
-                || active.is_some_and(|v| {
-                    tx_touches_address(tx, &v.id.to_ascii_lowercase())
-                        || tx_touches_address(tx, &v.pubkey.to_ascii_lowercase())
-                })
-            {
-                results.push(serde_json::json!({
-                    "block_height": b.header.height,
-                    "block_hash": block_hash,
-                    "tx_index": idx,
-                    "kind": tx_kind_label(tx),
-                    "canonical": tx_canonical(tx),
-                    "timestamp": ts,
-                }));
-            }
-        }
-        if results.len() >= limit {
-            break;
-        }
-    }
-    results.truncate(limit);
+    let results = match s.chain.activity_of(
+        &activity_subject(&normalized, &names, active),
+        blocks - scanned_blocks,
+        limit,
+    ) {
+        Ok(results) => results,
+        Err(e) => return server_err(format!("Failed to read the address activity: {}", e)),
+    };
 
     Json(serde_json::json!({
         "address": normalized,
+        "total": results.len(),
         "transactions": results,
         "scanned_blocks": scanned_blocks,
-        "total": results.len(),
+        "indexed_height": indexed_height,
     }))
     .into_response()
 }
 
-fn membership_authority_unavailable() -> Response {
+pub(crate) fn membership_authority_unavailable() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(serde_json::json!({
@@ -1175,25 +1107,34 @@ fn membership_authority_unavailable() -> Response {
         .into_response()
 }
 
+/// The wallet registered under `node_id`, unless several are: a registration
+/// only claims its node id.
+fn sole_claimant<'a>(
+    registrations: &'a std::collections::HashMap<String, crate::state::ValidatorRegistrationStatus>,
+    node_id: &str,
+) -> Option<&'a str> {
+    let mut claims = registrations
+        .iter()
+        .filter(|(_, r)| r.identity.node_id.trim().eq_ignore_ascii_case(node_id))
+        .map(|(wallet, _)| wallet.as_str());
+    let first = claims.next();
+    if claims.next().is_some() {
+        return None;
+    }
+    first
+}
+
+/// Newest blocks a validator profile lists.
+const RECENT_PROPOSALS: usize = 25;
+
 pub(crate) async fn get_validator_profile(
     State(state): State<SharedState>,
     Path(address): Path<String>,
 ) -> Response {
     let normalized = address.to_ascii_lowercase();
-    let (runtime_active, registrations, data_dir, bootstrap, tip_height) = {
+    let (registrations, data_dir, bootstrap, tip_height) = {
         let s = state.read().await;
-        // Support either EVM address or node id for lookup.
-        let active = s
-            .validator_set
-            .validators
-            .iter()
-            .find(|v| {
-                v.eth_address.eq_ignore_ascii_case(&normalized)
-                    || v.id.eq_ignore_ascii_case(&normalized)
-            })
-            .cloned();
         (
-            active,
             s.validator_registrations.clone(),
             s.config.data_dir.clone(),
             s.validator_set_bootstrap.clone(),
@@ -1207,6 +1148,9 @@ pub(crate) async fn get_validator_profile(
             return membership_authority_unavailable();
         }
     };
+    // Only the certified set makes a validator active. This node's runtime set
+    // is not consulted: it may still hold members no certificate names. Look up
+    // by EVM address or node id.
     let certified = match crate::validator_set_history::verification_set_at(
         &data_dir,
         tip_height.saturating_add(1),
@@ -1222,14 +1166,28 @@ pub(crate) async fn get_validator_profile(
             return membership_authority_unavailable();
         }
     };
-    let registration = registrations
-        .get(&normalized)
-        .or_else(|| {
-            certified.as_ref().and_then(|validator| {
-                registrations.get(&validator.eth_address.to_ascii_lowercase())
-            })
-        })
-        .cloned();
+    let names = match CertifiedNames::load(&data_dir, &bootstrap) {
+        Ok(names) => names,
+        Err(error) => {
+            tracing::warn!(%error, "validator profile cannot load certified names");
+            return membership_authority_unavailable();
+        }
+    };
+    // By address, then by the node id of a certified, a former and a merely
+    // registered validator.
+    let wallet = if registrations.contains_key(&normalized) {
+        normalized.clone()
+    } else if let Some(validator) = &certified {
+        validator.eth_address.to_ascii_lowercase()
+    } else {
+        names
+            .wallet_of_node(&normalized)
+            .filter(|wallet| registrations.contains_key(*wallet))
+            .or_else(|| sole_claimant(&registrations, &normalized))
+            .unwrap_or(&normalized)
+            .to_string()
+    };
+    let registration = registrations.get(&wallet).cloned();
     let registration_conflict =
         registration
             .as_ref()
@@ -1244,14 +1202,13 @@ pub(crate) async fn get_validator_profile(
                         .evm_address
                         .eq_ignore_ascii_case(&validator.eth_address)
             });
-    let active = certified.clone().or(runtime_active);
 
-    if registration.is_none() && active.is_none() {
+    if registration.is_none() && certified.is_none() {
         return not_found(format!("Validator not found: {}", address));
     }
 
     let (stake, reputation, status, in_active_set, performance_score, contribution_count) =
-        match active.as_ref() {
+        match certified.as_ref() {
             Some(v) => (
                 v.stake.to_string(),
                 v.reputation,
@@ -1276,8 +1233,10 @@ pub(crate) async fn get_validator_profile(
             ),
         };
 
+    let subject = activity_subject(&wallet, &names, certified.as_ref());
     let (
-        blocks,
+        indexed_height,
+        recent_proposals,
         validator_rewards_contract,
         treasury_addr,
         treasury_balance,
@@ -1286,8 +1245,21 @@ pub(crate) async fn get_validator_profile(
         last_incentives_refresh,
     ) = {
         let s = state.read().await;
+        // Membership is still worth reporting without the proposals.
+        let indexed_height = indexed_height(&s.chain).ok();
+        let recent_proposals = match indexed_height {
+            Some(_) => s
+                .chain
+                .latest_blocks_proposed_by(&subject, RECENT_PROPOSALS)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "validator profile cannot read recent proposals");
+                    Vec::new()
+                }),
+            None => Vec::new(),
+        };
         (
-            s.chain.list_blocks(0, 500).unwrap_or_default(),
+            indexed_height,
+            recent_proposals,
             s.config.validator_rewards_addr.clone(),
             s.config.treasury_addr.clone(),
             s.treasury_balance,
@@ -1296,16 +1268,8 @@ pub(crate) async fn get_validator_profile(
             s.last_incentives_refresh,
         )
     };
-    let proposer_id = active
-        .as_ref()
-        .map(|v| v.id.as_str())
-        .unwrap_or(&normalized);
-    let recent_proposals: Vec<serde_json::Value> = blocks
-        .iter()
-        .filter(|b| b.header.proposer_id.eq_ignore_ascii_case(proposer_id))
-        .take(25)
-        .map(block_to_json)
-        .collect();
+    let recent_proposals: Vec<serde_json::Value> =
+        recent_proposals.iter().map(block_to_json).collect();
 
     Json(serde_json::json!({
         "address": normalized,
@@ -1328,11 +1292,12 @@ pub(crate) async fn get_validator_profile(
         "performance_score": performance_score,
         "contribution_count": contribution_count,
         "recent_proposals": recent_proposals,
-        "scanned_blocks": blocks.len(),
-        "proposal_limit": 25,
-        "node_id": active.as_ref().map(|v| v.id.clone()),
-        "eth_address": active.as_ref().map(|v| v.eth_address.clone()),
-        "pubkey": active.as_ref().map(|v| v.pubkey.clone()),
+        "scanned_blocks": indexed_height.map_or(0, |height| height.saturating_add(1)),
+        "indexed_height": indexed_height,
+        "proposal_limit": RECENT_PROPOSALS,
+        "node_id": certified.as_ref().map(|v| v.id.clone()),
+        "eth_address": certified.as_ref().map(|v| v.eth_address.clone()),
+        "pubkey": certified.as_ref().map(|v| v.pubkey.clone()),
         "incentives": {
             "validator_rewards_contract": validator_rewards_contract,
             "treasury_addr": treasury_addr,
@@ -1384,12 +1349,17 @@ pub(crate) async fn search_handler(
 ) -> Response {
     let q = params.q.trim().to_string();
     if q.is_empty() {
-        return Json(serde_json::json!({ "matches": Vec::<serde_json::Value>::new() }))
-            .into_response();
+        return Json(serde_json::json!({
+            "matches": Vec::<serde_json::Value>::new(),
+            "truncated": false,
+        }))
+        .into_response();
     }
 
     let s = state.read().await;
     let mut matches: Vec<SearchMatch> = Vec::new();
+    // Set when there may be more matches than the answer lists.
+    let mut truncated = false;
     const MAX_RESULTS: usize = 10;
 
     // 1. All digits → block height
@@ -1480,35 +1450,35 @@ pub(crate) async fn search_handler(
         || (!q.starts_with("0x") && !q.chars().all(|c| c.is_ascii_digit()) && !q.contains('@'))
     {
         let q_lower = q.to_ascii_lowercase();
-        // Package names are the primary free-text search target. The scan is
-        // bounded; direct canonical lookup above remains available for older
-        // entries beyond this window.
-        if let Ok((packages, _)) = s.chain.list_packages(0, 1000, None, None) {
-            for record in packages {
-                if matches.len() >= MAX_RESULTS {
-                    break;
-                }
-                let canonical = record.id.canonical();
-                if canonical.to_ascii_lowercase().contains(&q_lower)
-                    && !matches.iter().any(|m| m.title == canonical)
-                {
-                    matches.push(SearchMatch {
-                        kind: "package",
-                        href: format!("/package/{}", urlencoding::encode(&canonical)),
-                        title: canonical,
-                        subtitle: "committed package".into(),
-                    });
+        // Package names are the primary free-text search target.
+        match s
+            .chain
+            .search_packages(&q, MAX_RESULTS.saturating_sub(matches.len()))
+        {
+            Ok(packages) => {
+                truncated = packages.truncated || indexed_height(&s.chain).is_err();
+                for canonical in packages.canonicals {
+                    if !matches.iter().any(|m| m.title == canonical) {
+                        matches.push(SearchMatch {
+                            kind: "package",
+                            href: format!("/package/{}", urlencoding::encode(&canonical)),
+                            title: canonical,
+                            subtitle: "committed package".into(),
+                        });
+                    }
                 }
             }
+            Err(e) => return server_err(format!("Failed to search packages: {}", e)),
         }
         // Scan validator aliases
         for (key, reg) in s.validator_registrations.iter() {
-            if matches.len() >= MAX_RESULTS {
-                break;
-            }
             if reg.alias.to_ascii_lowercase().contains(&q_lower) || key.contains(&q_lower) {
                 let addr = key.clone();
                 if !matches.iter().any(|m| m.href.contains(&addr)) {
+                    if matches.len() >= MAX_RESULTS {
+                        truncated = true;
+                        break;
+                    }
                     matches.push(SearchMatch {
                         kind: "validator",
                         href: format!("/validator/{}", addr),
@@ -1524,13 +1494,14 @@ pub(crate) async fn search_handler(
         }
         // Scan publisher index
         for stats in s.publisher_index.all_stats() {
-            if matches.len() >= MAX_RESULTS {
-                break;
-            }
             let pubkey = &stats.pubkey;
             if pubkey.to_ascii_lowercase().contains(&q_lower)
                 && !matches.iter().any(|m| m.href.contains(pubkey))
             {
+                if matches.len() >= MAX_RESULTS {
+                    truncated = true;
+                    break;
+                }
                 matches.push(SearchMatch {
                     kind: "publisher",
                     href: format!("/publisher/{}", urlencoding::encode(pubkey)),
@@ -1542,7 +1513,7 @@ pub(crate) async fn search_handler(
     }
 
     matches.truncate(MAX_RESULTS);
-    Json(serde_json::json!({ "matches": matches })).into_response()
+    Json(serde_json::json!({ "matches": matches, "truncated": truncated })).into_response()
 }
 
 pub(crate) async fn bridge_status(State(state): State<SharedState>) -> impl IntoResponse {

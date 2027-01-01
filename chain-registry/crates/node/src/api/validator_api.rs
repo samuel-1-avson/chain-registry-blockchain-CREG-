@@ -627,7 +627,7 @@ pub(crate) async fn get_validator_admission_status(
     State(state): State<SharedState>,
     axum::extract::Extension(store): axum::extract::Extension<Arc<AttestationStore>>,
     Query(params): Query<AdmissionStatusParams>,
-) -> impl IntoResponse {
+) -> Response {
     let report = crate::consensus_admission::build_admission_status_report(
         &state,
         &store,
@@ -635,7 +635,12 @@ pub(crate) async fn get_validator_admission_status(
         params.node_id.as_deref(),
     )
     .await;
-    Json(report)
+    if let Some(error) = &report.network.authority_error {
+        // The rows would call every certified validator a non-member.
+        tracing::warn!(%error, "admission status cannot load membership authority");
+        return membership_authority_unavailable();
+    }
+    Json(report).into_response()
 }
 
 pub(crate) async fn public_validator_set_transitions(state: State<SharedState>) -> Response {

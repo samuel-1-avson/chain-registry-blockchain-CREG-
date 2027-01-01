@@ -8,11 +8,21 @@
 //
 // When adding a new endpoint: define its response schema here, add a stub
 // handler with `#[utoipa::path]` to the per-tag modules below, then list
-// the path + schema in the `ApiDoc` struct.
+// the path + schema in the `ApiDoc` struct. A `/v1/public/*` route that serves
+// the same handler as a documented `/v1/*` route only needs a line in
+// `PUBLIC_ALIASES`. A test compares the result with the router.
 
 use utoipa::{
-    openapi::security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, SecurityScheme},
+    openapi::{
+        path::{PathItem, PathItemType},
+        security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, SecurityScheme},
+    },
     Modify, OpenApi, ToSchema,
+};
+
+use crate::consensus_admission::{
+    AdmissionProgressView, AdmissionStatusReport, LocalNodeAdmissionSummary,
+    NetworkAdmissionSummary, StageTimings,
 };
 
 // ─── Shared response schemas ──────────────────────────────────────────────────
@@ -649,12 +659,14 @@ pub struct AddressProfile {
     pub active_status: Option<String>,
     pub stake: Option<String>,
     pub reputation: Option<u32>,
-    /// Blocks proposed by this address within `scanned_blocks`.
-    pub blocks_proposed: u32,
-    /// Txs referencing this address within `scanned_blocks`.
-    pub tx_count: u32,
-    /// How many most-recent blocks were inspected to build this profile.
+    /// Blocks proposed by this address since genesis.
+    pub blocks_proposed: u64,
+    /// Txs referencing this address since genesis.
+    pub tx_count: u64,
+    /// How many most-recent blocks the counts cover: all of them.
     pub scanned_blocks: u64,
+    /// Height the counts are complete to.
+    pub indexed_height: u64,
 }
 
 #[derive(serde::Serialize, ToSchema)]
@@ -671,8 +683,13 @@ pub struct AddressTxRef {
 #[derive(serde::Serialize, ToSchema)]
 pub struct AddressTxList {
     pub address: String,
+    /// Newest block first.
     pub transactions: Vec<AddressTxRef>,
+    /// How many most-recent blocks the list covers (see `scan`).
     pub scanned_blocks: u64,
+    /// Height the list is complete to.
+    pub indexed_height: u64,
+    /// Number of `transactions` returned.
     pub total: usize,
 }
 
@@ -708,6 +725,7 @@ pub struct ValidatorProfile {
     pub membership_authority: String,
     pub certified_membership: Option<CertifiedMembership>,
     pub registration_conflict: bool,
+    /// Whether the certified validator set names this validator.
     pub in_active_set: bool,
     pub stake: String,
     pub stake_unit: String,
@@ -715,9 +733,13 @@ pub struct ValidatorProfile {
     pub status: String,
     pub performance_score: u32,
     pub contribution_count: u32,
-    /// Blocks proposed by this validator within the recent window (newest first).
+    /// The latest `proposal_limit` blocks proposed by this validator (newest first).
     pub recent_proposals: Vec<BlockSummary>,
-    pub scanned_blocks: usize,
+    /// How many blocks were searched for proposals: all of them, or 0 while
+    /// the chain index is unavailable.
+    pub scanned_blocks: u64,
+    /// Height the proposals are complete to.
+    pub indexed_height: Option<u64>,
     pub proposal_limit: usize,
     pub node_id: Option<String>,
     pub eth_address: Option<String>,
@@ -808,15 +830,17 @@ pub mod paths {
     )]
     pub async fn get_block_by_hash() {}
 
-    /// Fetch a transaction by its canonical id (`name@version`) or tx hash.
+    /// Fetch the latest transaction about a package (`<ecosystem>:<name>@<version>`),
+    /// a namespace or a validator id, anywhere on the chain.
     #[utoipa::path(
         get,
         path = "/v1/transactions/{canonical}",
         tag = "transactions",
-        params(("canonical" = String, Path, description = "Package canonical or tx hash")),
+        params(("canonical" = String, Path, description = "Package canonical id, namespace or validator id")),
         responses(
             (status = 200, body = TransactionDetail),
             (status = 404, body = ApiError),
+            (status = 503, body = ApiError, description = "The chain index does not cover the tip"),
         ),
     )]
     pub async fn get_transaction() {}
@@ -895,7 +919,7 @@ pub mod paths {
     pub async fn consensus_state() {}
 
     /// Aggregate profile for an EVM address: validator identity (if any) plus
-    /// recent on-chain activity counts.
+    /// on-chain activity counts.
     #[utoipa::path(
         get,
         path = "/v1/addresses/{address}",
@@ -904,11 +928,12 @@ pub mod paths {
         responses(
             (status = 200, body = AddressProfile),
             (status = 400, body = ApiError),
+            (status = 503, body = ApiError, description = "The chain index does not cover the tip, or the certified history is unreadable"),
         ),
     )]
     pub async fn get_address() {}
 
-    /// Transactions touching an address, scanned from the most recent blocks.
+    /// Transactions touching an address and blocks it proposed, newest first.
     #[utoipa::path(
         get,
         path = "/v1/addresses/{address}/transactions",
@@ -916,11 +941,12 @@ pub mod paths {
         params(
             ("address" = String, Path, description = "EVM address"),
             ("limit" = Option<usize>, Query, description = "Max txs to return (default 50, max 500)"),
-            ("scan" = Option<u64>, Query, description = "Max blocks to scan backwards (default 500, max 5000)"),
+            ("scan" = Option<u64>, Query, description = "Only cover this many of the newest blocks (default: the whole chain)"),
         ),
         responses(
             (status = 200, body = AddressTxList),
             (status = 400, body = ApiError),
+            (status = 503, body = ApiError, description = "The chain index does not cover the tip, or the certified history is unreadable"),
         ),
     )]
     pub async fn get_address_transactions() {}
@@ -930,7 +956,7 @@ pub mod paths {
         get,
         path = "/v1/validators/{address}",
         tag = "validators",
-        params(("address" = String, Path, description = "Validator EVM address")),
+        params(("address" = String, Path, description = "Validator EVM address or node id")),
         responses(
             (status = 200, body = ValidatorProfile),
             (status = 404, body = ApiError),
@@ -971,6 +997,37 @@ pub mod paths {
         ),
     )]
     pub async fn list_validator_set_transitions() {}
+
+    /// The same history as `/v1/validator/set-transitions`, for public clients.
+    #[utoipa::path(
+        get,
+        path = "/v1/public/validator-set-transitions",
+        tag = "validators",
+        responses(
+            (status = 200, body = [ValidatorSetTransitionRequest]),
+            (status = 503, body = ApiError, description = "Validator-set history unavailable"),
+        ),
+    )]
+    pub async fn public_validator_set_transitions() {}
+
+    /// Admission progress of every applicant and certified validator.
+    ///
+    /// Answers 503 when the node cannot read its certified validator set:
+    /// membership is then unknown, not false.
+    #[utoipa::path(
+        get,
+        path = "/v1/public/validator/admission-status",
+        tag = "validators",
+        params(
+            ("applicant" = Option<String>, Query, description = "Only this validator wallet (EVM address)"),
+            ("node_id" = Option<String>, Query, description = "Only this node id"),
+        ),
+        responses(
+            (status = 200, body = AdmissionStatusReport),
+            (status = 503, body = ApiError, description = "Validator membership authority unavailable; membership is unknown"),
+        ),
+    )]
+    pub async fn validator_admission_status() {}
 
     /// Submit a signed validator-set transition for independent validation,
     /// durable persistence, and propagation on
@@ -1245,6 +1302,127 @@ pub mod paths {
     )]
     pub async fn governance_execute() {}
 
+    /// Whether enough active validators have an enrolled ML-DSA-44 key for
+    /// PBFT to stay live once hybrid signatures become mandatory (ADR-017).
+    #[utoipa::path(
+        get,
+        path = "/v1/public/consensus/hybrid-activation",
+        tag = "consensus",
+        responses(
+            (status = 200, body = Object),
+            (status = 503, body = ApiError, description = "Certified validator set or chain tip unavailable"),
+        ),
+    )]
+    pub async fn hybrid_activation_readiness() {}
+
+    /// How many namespace controllers and live delegates have a bound
+    /// ML-DSA-44 key, as readiness for the publisher Ed25519 sunset (ADR-017).
+    #[utoipa::path(
+        get,
+        path = "/v1/public/consensus/publisher-sunset",
+        tag = "consensus",
+        responses(
+            (status = 200, body = Object),
+            (status = 503, body = ApiError, description = "Chain state unavailable"),
+        ),
+    )]
+    pub async fn publisher_sunset_readiness() {}
+
+    /// Unsigned tree head of a transparency log. For monitoring only: clients
+    /// must require a witnessed signed head before an install.
+    #[utoipa::path(
+        get,
+        path = "/v1/public/transparency/{log_id}/head",
+        tag = "transparency",
+        params(("log_id" = String, Path, description = "Transparency log id")),
+        responses(
+            (status = 200, body = Object),
+            (status = 404, body = ApiError),
+        ),
+    )]
+    pub async fn transparency_head() {}
+
+    /// Tree head signed by the log operator, for witnesses.
+    #[utoipa::path(
+        get,
+        path = "/v1/public/transparency/{log_id}/signed-head",
+        tag = "transparency",
+        params(("log_id" = String, Path, description = "Transparency log id")),
+        responses(
+            (status = 200, body = Object),
+            (status = 404, body = ApiError),
+            (status = 503, body = ApiError, description = "This node has no log signing key"),
+        ),
+    )]
+    pub async fn transparency_signed_head() {}
+
+    /// Merkle inclusion proof of one event in a transparency log.
+    #[utoipa::path(
+        get,
+        path = "/v1/public/transparency/{log_id}/inclusion/{sequence}",
+        tag = "transparency",
+        params(
+            ("log_id" = String, Path, description = "Transparency log id"),
+            ("sequence" = u64, Path, description = "Event sequence number"),
+        ),
+        responses(
+            (status = 200, body = Object),
+            (status = 404, body = ApiError),
+        ),
+    )]
+    pub async fn transparency_inclusion() {}
+
+    /// Consistency proof between an earlier tree size and the current head.
+    #[utoipa::path(
+        get,
+        path = "/v1/public/transparency/{log_id}/consistency/{tree_size}",
+        tag = "transparency",
+        params(
+            ("log_id" = String, Path, description = "Transparency log id"),
+            ("tree_size" = u64, Path, description = "Earlier tree size"),
+        ),
+        responses(
+            (status = 200, body = Object),
+            (status = 404, body = ApiError),
+        ),
+    )]
+    pub async fn transparency_consistency() {}
+
+    /// Latest event about a subject, with its inclusion proof and unsigned head.
+    #[utoipa::path(
+        get,
+        path = "/v1/public/transparency/{log_id}/latest-event",
+        tag = "transparency",
+        params(
+            ("log_id" = String, Path, description = "Transparency log id"),
+            ("subject" = String, Query, description = "Event subject"),
+        ),
+        responses(
+            (status = 200, body = Object),
+            (status = 400, body = ApiError),
+            (status = 404, body = ApiError),
+        ),
+    )]
+    pub async fn transparency_latest_event() {}
+
+    /// SSE stream of node events (v1). New clients use `/v1/public/v4/events`.
+    #[utoipa::path(
+        get,
+        path = "/v1/public/events",
+        tag = "system",
+        responses((status = 200, body = String, content_type = "text/event-stream")),
+    )]
+    pub async fn public_events() {}
+
+    /// The same event stream over a WebSocket.
+    #[utoipa::path(
+        get,
+        path = "/v1/public/ws",
+        tag = "system",
+        responses((status = 101, description = "Switching to the WebSocket protocol")),
+    )]
+    pub async fn public_ws() {}
+
     /// Durable Prometheus time-series filtered to this node's signed network identity.
     #[utoipa::path(
         get,
@@ -1399,7 +1577,8 @@ pub mod paths {
     pub async fn rotate_publisher_key() {}
 
     /// Global smart search — classifies `q` as block height / hash / EVM address /
-    /// package canonical / publisher and returns candidate matches.
+    /// package canonical / publisher and returns candidate matches. `truncated`
+    /// is true when there may be more matches than it returns.
     #[utoipa::path(
         get,
         path = "/v1/search",
@@ -1516,6 +1695,52 @@ pub mod paths {
     pub async fn package_intelligence() {}
 }
 
+// ─── Public aliases ───────────────────────────────────────────────────────────
+
+/// `/v1/public<path>` routes that serve the same handler as `/v1<path>`.
+const PUBLIC_ALIASES: [&str; 19] = [
+    "/health",
+    "/chain/stats",
+    "/packages",
+    "/packages/{canonical}",
+    "/packages/{canonical}/proof",
+    "/blocks",
+    "/blocks/{height}",
+    "/blocks/hash/{hash}",
+    "/transactions/{canonical}",
+    "/publishers/{pubkey}",
+    "/addresses/{address}",
+    "/addresses/{address}/transactions",
+    "/validators/{address}",
+    "/bridge/status",
+    "/bridge/anchors",
+    "/governance/proposals",
+    "/reorgs",
+    "/richlist",
+    "/search",
+];
+
+struct PublicAliases;
+impl Modify for PublicAliases {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let paths = &mut openapi.paths.paths;
+        for path in PUBLIC_ALIASES {
+            let read = paths
+                .get(&format!("/v1{path}"))
+                .and_then(|item| item.operations.get(&PathItemType::Get));
+            // The test below reports an alias that names no documented route.
+            let Some(mut read) = read.cloned() else {
+                continue;
+            };
+            read.operation_id = read.operation_id.map(|id| format!("public_{id}"));
+            paths.insert(
+                format!("/v1/public{path}"),
+                PathItem::new(PathItemType::Get, read),
+            );
+        }
+    }
+}
+
 // ─── Security schemes ─────────────────────────────────────────────────────────
 //
 // Most routes are public; operator endpoints gate on the `X-Operator-Key`
@@ -1563,6 +1788,7 @@ impl Modify for SecurityAddon {
         (name = "bridge",       description = "L1 bridge anchor status and commit feed"),
         (name = "addresses",    description = "Per-address profiles, activity, publishers, rich list"),
         (name = "governance",   description = "On-chain governance proposals and votes"),
+        (name = "transparency", description = "Transparency log heads and proofs"),
         (name = "v4",           description = "ADR-019 v4 read contract: status lattice, proof bundles, witnesses, quarantine, SSE v2"),
     ),
     paths(
@@ -1585,6 +1811,8 @@ impl Modify for SecurityAddon {
         paths::get_validator_profile,
         paths::register_validator_identity,
         paths::list_validator_set_transitions,
+        paths::public_validator_set_transitions,
+        paths::validator_admission_status,
         paths::submit_validator_set_transition,
         paths::attest_namespace_authority,
         paths::assemble_namespace_authority_certificate,
@@ -1598,6 +1826,15 @@ impl Modify for SecurityAddon {
         paths::governance_submit,
         paths::governance_vote,
         paths::governance_execute,
+        paths::hybrid_activation_readiness,
+        paths::publisher_sunset_readiness,
+        paths::transparency_head,
+        paths::transparency_signed_head,
+        paths::transparency_inclusion,
+        paths::transparency_consistency,
+        paths::transparency_latest_event,
+        paths::public_events,
+        paths::public_ws,
         paths::metrics_history,
         paths::reorgs,
         paths::list_equivocation_evidence,
@@ -1669,6 +1906,11 @@ impl Modify for SecurityAddon {
         ValidatorProfile,
         CertifiedMembership,
         ValidatorIncentives,
+        AdmissionStatusReport,
+        NetworkAdmissionSummary,
+        LocalNodeAdmissionSummary,
+        AdmissionProgressView,
+        StageTimings,
         registry_view::PackageViewV4,
         registry_view::PackageStatusViewV1,
         registry_view::QuorumLabelV1,
@@ -1687,7 +1929,7 @@ impl Modify for SecurityAddon {
         registry_view::IntelligenceStatusV1,
         registry_view::IntelligenceRiskTierV1,
     )),
-    modifiers(&SecurityAddon),
+    modifiers(&SecurityAddon, &PublicAliases),
 )]
 pub struct ApiDoc;
 
@@ -1748,6 +1990,89 @@ mod tests {
             .expect("enum values")
             .len();
         assert_eq!(kinds, 8);
+    }
+
+    /// `/v1/public/*` paths registered by a router function, in OpenAPI form.
+    fn public_paths(source: &str, start: &str, end: &str) -> std::collections::BTreeSet<String> {
+        let body = source
+            .split_once(start)
+            .and_then(|(_, rest)| rest.split_once(end))
+            .expect("route function")
+            .0;
+        body.split('"')
+            .filter(|literal| literal.starts_with("/v1/public/"))
+            .map(|route| {
+                route
+                    .split('/')
+                    .map(|part| match part.strip_prefix(':') {
+                        Some(name) => format!("{{{name}}}"),
+                        None => part.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_public_route_is_documented_and_every_documented_one_exists() {
+        let mut routed = public_paths(
+            include_str!("api/mod.rs"),
+            "fn public_routes(",
+            "fn publisher_routes(",
+        );
+        routed.extend(public_paths(
+            include_str!("public_v4.rs"),
+            "pub fn routes(",
+            "\n}",
+        ));
+        assert!(routed.len() > 30, "route list not found: {routed:?}");
+
+        let spec = serde_json::to_value(ApiDoc::openapi()).expect("serialize spec");
+        let paths = spec["paths"].as_object().expect("paths");
+        let documented: std::collections::BTreeSet<String> = paths
+            .iter()
+            .filter(|(path, item)| path.starts_with("/v1/public/") && item["get"].is_object())
+            .map(|(path, _)| path.clone())
+            .collect();
+        let missing: Vec<_> = routed.difference(&documented).collect();
+        let unknown: Vec<_> = documented.difference(&routed).collect();
+        assert!(missing.is_empty(), "routes without OpenAPI: {missing:#?}");
+        assert!(unknown.is_empty(), "OpenAPI without a route: {unknown:#?}");
+
+        let mut ids = std::collections::BTreeSet::new();
+        for operation in paths
+            .values()
+            .flat_map(|item| item.as_object().into_iter().flat_map(|item| item.values()))
+        {
+            if let Some(id) = operation["operationId"].as_str() {
+                assert!(ids.insert(id.to_string()), "duplicate operationId {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn admission_status_documents_its_report_and_unavailable_authority() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).expect("serialize spec");
+        let responses = &spec["paths"]["/v1/public/validator/admission-status"]["get"]["responses"];
+        assert_eq!(
+            responses["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/AdmissionStatusReport"
+        );
+        assert!(responses["503"].is_object());
+        let schemas = &spec["components"]["schemas"];
+        for (schema, field) in [
+            ("AdmissionStatusReport", "applicants"),
+            ("NetworkAdmissionSummary", "authority_error"),
+            ("LocalNodeAdmissionSummary", "admission_signer_configured"),
+            ("AdmissionProgressView", "first_finalized_vote_height"),
+            ("StageTimings", "first_finalized_vote_ms"),
+        ] {
+            assert!(
+                schemas[schema]["properties"][field].is_object(),
+                "{schema}.{field} is not documented"
+            );
+        }
     }
 
     #[test]

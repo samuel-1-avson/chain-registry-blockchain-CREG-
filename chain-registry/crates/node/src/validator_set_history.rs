@@ -14,6 +14,7 @@
 // closed. `set_at` / `authenticated_at` remain observational only and must
 // not be used for sync, committee, or admission decisions.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -692,6 +693,40 @@ pub fn latest_certified_transition(
         .max_by_key(|cert| cert.effective_from_height))
 }
 
+/// A validator identity in the form certified activations are compared in.
+pub fn activation_key(node_id: &str, pubkey: &str, evm_address: &str) -> (String, String, String) {
+    (
+        node_id.to_string(),
+        pubkey.trim().trim_start_matches("0x").to_ascii_lowercase(),
+        evm_address.trim().to_ascii_lowercase(),
+    )
+}
+
+/// Return the earliest certified transition height of every identity that was
+/// an active member, by [`activation_key`].
+pub fn certified_activation_heights(
+    data_dir: &Path,
+) -> anyhow::Result<HashMap<(String, String, String), u64>> {
+    let mut heights = HashMap::new();
+    for certificate in load_checked(data_dir)?
+        .into_iter()
+        .filter_map(|entry| entry.certificate)
+    {
+        for validator in &certificate.validators.validators {
+            if common::validator_status_is_active(&validator.status) {
+                heights
+                    .entry(activation_key(
+                        &validator.id,
+                        &validator.pubkey,
+                        &validator.eth_address,
+                    ))
+                    .or_insert(certificate.effective_from_height);
+            }
+        }
+    }
+    Ok(heights)
+}
+
 /// Return the earliest certified transition height at which `(node_id, pubkey, evm_address)`
 /// appears as an active member.
 pub fn certified_activation_height_for(
@@ -700,21 +735,59 @@ pub fn certified_activation_height_for(
     pubkey: &str,
     evm_address: &str,
 ) -> anyhow::Result<Option<u64>> {
-    let snapshots = load_checked(data_dir)?;
-    let normalized_pk = pubkey.trim().trim_start_matches("0x").to_ascii_lowercase();
-    let normalized_evm = evm_address.trim().to_ascii_lowercase();
-    Ok(snapshots
-        .into_iter()
-        .filter_map(|entry| entry.certificate)
-        .find(|cert| {
-            cert.validators.validators.iter().any(|validator| {
-                validator.id == node_id
-                    && validator.pubkey.to_ascii_lowercase() == normalized_pk
-                    && validator.eth_address.to_ascii_lowercase() == normalized_evm
-                    && common::validator_status_is_active(&validator.status)
-            })
-        })
-        .map(|cert| cert.effective_from_height))
+    let heights = certified_activation_heights(data_dir)?;
+    Ok(heights
+        .get(&activation_key(node_id, pubkey, evm_address))
+        .copied())
+}
+
+/// The wallet each node id and key was last certified for, in lower case.
+///
+/// A registration only claims a node id. This is what decides whose blocks and
+/// transactions a name stands for, also after its validator was removed.
+#[derive(Debug, Default)]
+pub struct CertifiedNames {
+    node_ids: HashMap<String, String>,
+    pubkeys: HashMap<String, String>,
+}
+
+impl CertifiedNames {
+    pub fn load(data_dir: &Path, trusted_bootstrap: &ValidatorSet) -> anyhow::Result<Self> {
+        let history = load_checked(data_dir)?;
+        let certified = history
+            .iter()
+            .filter_map(|entry| entry.certificate.as_ref())
+            .map(|certificate| &certificate.validators);
+        let mut names = Self::default();
+        for validator in std::iter::once(trusted_bootstrap)
+            .chain(certified)
+            .flat_map(|set| &set.validators)
+        {
+            let wallet = validator.eth_address.trim().to_ascii_lowercase();
+            names
+                .node_ids
+                .insert(validator.id.to_ascii_lowercase(), wallet.clone());
+            names
+                .pubkeys
+                .insert(validator.pubkey.to_ascii_lowercase(), wallet);
+        }
+        Ok(names)
+    }
+
+    /// Wallet that `node_id` belongs to. Both are in lower case.
+    pub fn wallet_of_node(&self, node_id: &str) -> Option<&str> {
+        self.node_ids.get(node_id).map(String::as_str)
+    }
+
+    /// Node ids and keys that belong to `wallet`, which is in lower case. None
+    /// for an empty one: validators without a wallet have nothing in common.
+    pub fn names_of<'a>(&'a self, wallet: &'a str) -> impl Iterator<Item = &'a str> {
+        self.node_ids
+            .iter()
+            .chain(&self.pubkeys)
+            .filter(move |(_, owner)| !wallet.is_empty() && *owner == wallet)
+            .map(|(name, _)| name.as_str())
+    }
 }
 
 /// Return the certified transition targeting `tip_height + 1` anchored to `tip_hash`, if any.

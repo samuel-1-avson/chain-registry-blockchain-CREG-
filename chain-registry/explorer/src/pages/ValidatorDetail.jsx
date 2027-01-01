@@ -45,7 +45,7 @@ export default function ValidatorDetail() {
     deps: [address],
   })
   // Fetch address activity for slashing history and proposal stats
-  const txs = useFetch((s) => nodeApi.addressTransactions(address, { limit: 200, scan: 1000 }, s), {
+  const txs = useFetch((s) => nodeApi.addressTransactions(address, { limit: 200 }, s), {
     enabled: isEvmAddress(address),
     deps: [address],
   })
@@ -219,7 +219,7 @@ export default function ValidatorDetail() {
             {profile.loading && !proposals.length
               ? Array.from({ length: 4 }).map((_, i) => <SkeletonRow key={i} cells={4} />)
               : proposals.length === 0
-                ? <tr><td colSpan={4} style={{ padding: 'var(--space-6)', textAlign: 'center', color: 'var(--text-tertiary)' }}>No recent proposals in the scan window.</td></tr>
+                ? <tr><td colSpan={4} style={{ padding: 'var(--space-6)', textAlign: 'center', color: 'var(--text-tertiary)' }}>No proposals in the blocks scanned.</td></tr>
                 : proposals.map((b) => (
                   <tr key={b.height}>
                     <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>

@@ -29,6 +29,8 @@ const R7_SIGNATURE: &str = include_str!("../../../testnet/phase-c/r7/chain-spec.
 const R7_SPEC_SIGNER: &str = "3fe87833177b04b0a18600eace041692a35fb2b85f6e14e6734d894a0fd61c01";
 const DEFAULT_NODE_ID: &str = "ext-val-primary";
 const R7_API: &str = "https://api.testnet.cregnet.dev";
+/// Shown for HTTP 503 on the admission-status route.
+pub(crate) const MEMBERSHIP_UNKNOWN: &str = "The node cannot read its certified validator set right now (HTTP 503), so membership and approvals are unknown. Try again later or use another node.";
 const LOCAL_NODE: &str = "http://127.0.0.1:8080";
 const LOCAL_NODE_UNAVAILABLE: &str = "Local node unavailable";
 const LOCAL_NODE_MISMATCH: &str = "Local node identity or network does not match";
@@ -1109,6 +1111,10 @@ async fn status(
             );
             None
         }
+        Err(Some(StatusCode::SERVICE_UNAVAILABLE)) => {
+            admission_unavailable_reason = Some(MEMBERSHIP_UNKNOWN.to_string());
+            None
+        }
         Err(_) => None,
     };
     let local_view = match &local_admission_res {
@@ -1559,6 +1565,9 @@ pub async fn show_status(
     };
 
     let resp = client.get(url).send().await?;
+    if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+        bail!(MEMBERSHIP_UNKNOWN);
+    }
     if resp.status() == StatusCode::NOT_FOUND {
         let stats: serde_json::Value = client
             .get(network.join("/v1/public/chain/stats")?)
@@ -2438,5 +2447,79 @@ mod tests {
         assert!(css.contains(".wallet-option"));
 
         enrollment.abort();
+    }
+
+    /// A node on R7 that cannot read its certified validator set.
+    async fn serve_unavailable_membership(chain_id: String) -> Url {
+        let node = Router::new()
+            .route(
+                "/v1/public/chain/stats",
+                get(|| async move {
+                    Json(json!({
+                        "chain_id": chain_id,
+                        "spec_signature_verified": true,
+                        "finalized_height": 23,
+                        "peer_count": 3,
+                        "validator_set_sync_state": "synced"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/validator/registrations",
+                get(|| async { Json(json!([])) }),
+            )
+            .route(
+                "/v1/public/validator/admission-status",
+                get(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "code": "membership_authority_unavailable" })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, node).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_membership_authority_is_explained_not_ignored() {
+        let key = SigningKey::from_bytes(&[31; 32]);
+        let config = browser_config("fixture-validator".into(), &key).unwrap();
+        let network = serve_unavailable_membership(config.chain_id.clone()).await;
+        for json in [false, true] {
+            let error = show_status(Some(network.as_str()), None, None, None, json)
+                .await
+                .expect_err("membership is unknown");
+            assert!(error.to_string().contains(MEMBERSHIP_UNKNOWN), "{error}");
+        }
+
+        let state = Enrollment {
+            config,
+            signing_key: Arc::new(key),
+            pq_binding: None,
+            pq_rotation: None,
+            client: Client::new(),
+            local_node: Url::parse("http://127.0.0.1:1").unwrap(),
+            network,
+            origin: "http://127.0.0.1".into(),
+            session: "fixture-session".into(),
+            nonce: "fixture-nonce".into(),
+            vote_height: Arc::new(Mutex::new(None)),
+            launcher: None,
+            launch_status: Arc::new(Mutex::new("idle")),
+        };
+        let wallet = Wallet {
+            address: format!("0x{}", "11".repeat(20)),
+        };
+        let Ok(Json(received)) = status(State(state), Json(wallet)).await else {
+            panic!("enrollment status must still load");
+        };
+        assert!(received.admission.is_none());
+        assert_eq!(
+            received.admission_unavailable_reason.as_deref(),
+            Some(MEMBERSHIP_UNKNOWN)
+        );
     }
 }
