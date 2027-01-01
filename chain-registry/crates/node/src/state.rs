@@ -820,10 +820,21 @@ impl NodeState {
         }
         let hashes = common::block_transaction_hashes(block);
         self.forced_inclusion_tracker.mark_included(&hashes);
-        if let Some(evidence) = self.forced_inclusion_tracker.check_block(
+        let used_bytes: usize = block
+            .transactions
+            .iter()
+            .filter_map(|transaction| common::transaction_bytes(transaction).ok())
+            .sum();
+        let fits = |transaction: &common::Transaction| {
+            block.transactions.len() < common::MAX_TXS_PER_BLOCK
+                && common::transaction_bytes(transaction)
+                    .is_ok_and(|bytes| used_bytes + bytes <= common::MAX_BLOCK_BYTES)
+        };
+        if let Some(evidence) = self.forced_inclusion_tracker.check_block_with_room(
             &block.header.proposer_id,
             block.header.height,
             &hashes,
+            fits,
         ) {
             tracing::warn!(
                 proposer = %evidence.proposer_id,

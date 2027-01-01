@@ -269,6 +269,9 @@ fn open_proposed_round(
     }
 }
 
+/// Largest gossip message a node sends or accepts.
+pub(crate) const MAX_GOSSIP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
 fn validate_pbft_pre_prepare_block(
     block: &common::Block,
     validator_set: &common::ValidatorSet,
@@ -280,6 +283,8 @@ fn validate_pbft_pre_prepare_block(
     if block.header.view_number > 0 && !crate::block_producer::PBFT_VIEW_CHANGE_READY {
         anyhow::bail!("PBFT replacement leadership is disabled pending safety recovery");
     }
+    // Checked here as well, before any signature of an oversized proposal.
+    block.check_limits()?;
     if block.header.height != tip_height.saturating_add(1) {
         anyhow::bail!("PBFT proposal is not for the next canonical height");
     }
@@ -937,7 +942,7 @@ impl P2PNode {
                     .heartbeat_interval(gossipsub_heartbeat_interval())
                     .validate_messages()
                     .validation_mode(gossipsub::ValidationMode::Strict)
-                    .max_transmit_size(4 * 1024 * 1024)
+                    .max_transmit_size(MAX_GOSSIP_MESSAGE_BYTES)
                     .message_id_fn(message_id_fn)
                     .build()
                     .map_err(std::io::Error::other)?;
@@ -3401,6 +3406,50 @@ mod tests {
             now,
         )
         .is_err());
+    }
+
+    #[test]
+    fn validate_pbft_pre_prepare_rejects_a_block_over_the_limits() {
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        let validator_set = common::ValidatorSet::new(vec![validator("node-pbft", &signing_key)]);
+        let tip_hash = common::Block::genesis().hash();
+        let now = chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap();
+        let revocation = |reason_len: usize| common::Transaction::Revoke {
+            package_canonical: "npm:limit@1.0.0".into(),
+            reason: "r".repeat(reason_len),
+            revoked_by: "node-pbft".into(),
+            evidence_hash: "ab".repeat(32),
+        };
+        let validate = |transactions: Vec<common::Transaction>| {
+            let mut block = common::Block::genesis();
+            block.header.height = 1;
+            block.header.prev_hash = tip_hash.clone();
+            block.header.merkle_root = common::merkle_root(&transactions);
+            block.header.proposer_id = "node-pbft".into();
+            block.header.timestamp = now;
+            block.header.validator_set_hash = common::canonical_validator_set_hash(&validator_set);
+            block.transactions = transactions;
+            let tip_timestamp = now - chrono::Duration::seconds(1);
+            validate_pbft_pre_prepare_block(
+                &block,
+                &validator_set,
+                0,
+                &tip_hash,
+                tip_timestamp,
+                now,
+            )
+        };
+        validate(vec![revocation(1); common::MAX_TXS_PER_BLOCK]).expect("a full block is valid");
+        for transactions in [
+            vec![revocation(1); common::MAX_TXS_PER_BLOCK + 1],
+            vec![revocation(common::MAX_BLOCK_BYTES)],
+        ] {
+            let error = validate(transactions).unwrap_err().to_string();
+            assert!(
+                error.contains("limit") || error.contains("more than"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

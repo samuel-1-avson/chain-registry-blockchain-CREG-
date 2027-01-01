@@ -39,6 +39,11 @@ const MAX_REORG_DEPTH: u64 = 64;
 const MAX_TRANSITION_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSITION_HISTORY_ENTRIES: usize = 16_384;
 
+/// Bound a block response in the same way. A full block needs 512 KiB for its
+/// transactions and, with the 50 validators a chain spec allows, about as much
+/// again for its certificates.
+const MAX_BLOCK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 struct PeerTransitionHistory {
     source: String,
@@ -1006,7 +1011,8 @@ async fn sync_once(state: Arc<RwLock<NodeState>>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Fetch a block at `height` from the first peer that serves it.
+/// Fetch a block at `height` from the first peer that serves one within the
+/// block limits.
 async fn fetch_block(
     client: &reqwest::Client,
     peer_urls: &[String],
@@ -1014,13 +1020,34 @@ async fn fetch_block(
 ) -> Option<common::Block> {
     for url in peer_urls {
         let full_url = format!("{}/v1/blocks/{}", url.trim_end_matches('/'), height);
-        if let Ok(resp) = client.get(&full_url).send().await {
-            if let Ok(b) = resp.json::<common::Block>().await {
-                return Some(b);
+        let Ok(response) = client.get(&full_url).send().await else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        match read_block(response).await {
+            Ok(block) => return Some(block),
+            Err(error) => {
+                tracing::warn!(peer = %url, height, %error, "Peer served an unusable block");
             }
         }
     }
     None
+}
+
+async fn read_block(mut response: reqwest::Response) -> anyhow::Result<common::Block> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            body.len() + chunk.len() <= MAX_BLOCK_RESPONSE_BYTES,
+            "block response is larger than {MAX_BLOCK_RESPONSE_BYTES} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    let block: common::Block = serde_json::from_slice(&body)?;
+    block.check_limits()?;
+    Ok(block)
 }
 
 fn canonical_reorg_blocks(state: &NodeState) -> anyhow::Result<Vec<common::Block>> {
@@ -1992,6 +2019,64 @@ mod tests {
         assert_eq!(super::sync_lag_blocks(10, 10), 0);
         assert_eq!(super::sync_lag_blocks(12, 10), 0);
         assert_eq!(super::sync_lag_blocks(3, 8), 5);
+    }
+
+    /// A peer that answers every request with `body`.
+    async fn block_peer(body: Vec<u8>) -> String {
+        let app = axum::Router::new().fallback(move || {
+            let body = body.clone();
+            async move { body }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{address}")
+    }
+
+    fn block_with(transactions: Vec<Transaction>) -> Block {
+        Block {
+            transactions,
+            ..Block::genesis()
+        }
+    }
+
+    fn revocation(reason_len: usize) -> Transaction {
+        Transaction::Revoke {
+            package_canonical: "npm:sync-limit@1.0.0".into(),
+            reason: "r".repeat(reason_len),
+            revoked_by: "validator-1".into(),
+            evidence_hash: "ab".repeat(32),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_passes_over_a_peer_that_serves_an_oversized_block() {
+        let client = reqwest::Client::new();
+        let good = block_with(vec![revocation(1)]);
+        let good_peer = block_peer(serde_json::to_vec(&good).unwrap()).await;
+        // The last response is small once parsed, but too long to read.
+        let mut padded = serde_json::to_vec(&good).unwrap();
+        padded.resize(super::MAX_BLOCK_RESPONSE_BYTES + 1, b' ');
+        for body in [
+            serde_json::to_vec(&block_with(vec![
+                revocation(1);
+                common::MAX_TXS_PER_BLOCK + 1
+            ]))
+            .unwrap(),
+            serde_json::to_vec(&block_with(vec![revocation(common::MAX_BLOCK_BYTES)])).unwrap(),
+            padded,
+        ] {
+            let bad_peer = block_peer(body).await;
+            assert!(
+                super::fetch_block(&client, std::slice::from_ref(&bad_peer), 1)
+                    .await
+                    .is_none()
+            );
+            let block = super::fetch_block(&client, &[bad_peer, good_peer.clone()], 1)
+                .await
+                .expect("the next peer serves the block");
+            assert_eq!(block.transactions.len(), 1);
+        }
     }
 
     #[test]

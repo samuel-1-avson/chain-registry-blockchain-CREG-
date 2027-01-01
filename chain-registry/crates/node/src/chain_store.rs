@@ -4099,6 +4099,33 @@ mod tests {
             .is_none());
     }
 
+    /// Block sync, reorg adoption and finalized PBFT rounds all end here.
+    #[test]
+    fn a_block_over_the_limits_is_not_stored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ChainStore::open(dir.path()).expect("store");
+        let genesis = store.tip_hash().expect("genesis");
+        let revocation = |index: usize, reason_len: usize| Transaction::Revoke {
+            package_canonical: format!("npm:limit-{index}@1.0.0"),
+            reason: "r".repeat(reason_len),
+            revoked_by: "node-a".into(),
+            evidence_hash: "ab".repeat(32),
+        };
+        let many = |count: usize| (0..count).map(|index| revocation(index, 1)).collect();
+        for transactions in [
+            many(common::MAX_TXS_PER_BLOCK + 1),
+            vec![revocation(0, common::MAX_BLOCK_BYTES)],
+        ] {
+            let block = block_with_transactions(1, &genesis, "node-a", transactions);
+            assert!(store.insert_block(&block).is_err());
+            assert_eq!(store.tip_height().expect("tip"), 0);
+        }
+        let full = many(common::MAX_TXS_PER_BLOCK);
+        store
+            .insert_block(&block_with_transactions(1, &genesis, "node-a", full))
+            .expect("a full block is stored");
+    }
+
     #[test]
     fn canonical_insert_rejects_gaps_wrong_parents_non_monotonic_time_and_stale_merkle() {
         let dir = tempfile::tempdir().expect("tempdir");

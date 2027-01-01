@@ -1313,6 +1313,7 @@ pub mod paths {
         responses(
             (status = 200, body = Object),
             (status = 400, body = ApiError),
+            (status = 413, description = "Publish request exceeds 128 KiB", body = ApiError),
         ),
     )]
     pub async fn submit_package() {}

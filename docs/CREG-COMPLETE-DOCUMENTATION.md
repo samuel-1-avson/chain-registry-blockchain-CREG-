@@ -645,7 +645,7 @@ The next proposer is chosen by a **VRF-seeded ranking** of the validator set. If
 
 ### 5.6 Censorship resistance
 
-A **forced-inclusion tracker** watches for transactions that proposers keep leaving out. After a delay (default 5 blocks, `CREG_FORCED_INCLUSION_DELAY`) an omitted transaction can be flagged as evidence of griefing.
+A **forced-inclusion tracker** watches for transactions that proposers keep leaving out. After a delay (default 5 blocks, `CREG_FORCED_INCLUSION_DELAY`) an omitted transaction can be flagged as evidence of griefing. In the source, but not yet on the live network, overdue work goes into the next block first, oldest first, and a transaction that did not fit within the block limits is not counted as omitted.
 
 ### 5.7 Who is in the validator set
 
@@ -1833,6 +1833,9 @@ See §17.4 for the list of stale addresses, flags and claims.
 | Max reorg depth | 64 blocks | `sync.rs` |
 | Max committee slots per EVM address | 4 | committee selection |
 | Forced-inclusion delay | 5 blocks | `forced_inclusion.rs` |
+| Transactions per block | 500 **[BUILT]** | `common/src/block.rs` |
+| Transaction bytes per block | 512 KiB **[BUILT]** | `common/src/block.rs` |
+| Publish request size | 128 KiB **[BUILT]** | `package_admission.rs` |
 | Live proposal clock window | 60 s | PBFT validation |
 | Risk thresholds | block 85 · review 55 · LLM 40 | `risk.rs` |
 | Publisher stake | 1 tCREG | `Staking.sol` |

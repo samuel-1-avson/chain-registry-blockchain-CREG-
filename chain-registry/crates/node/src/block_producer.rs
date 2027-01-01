@@ -318,9 +318,22 @@ fn retire_ineligible_unprepared_work(
         }
     }
 
+    // A block is filled one selection group at a time. Work that does not even
+    // fit into an empty block would wait forever and keep the view-change
+    // timer running.
+    let mut too_large = HashSet::new();
+    for group in selection_groups(&candidates, |canonical| {
+        s.chain.status_leaf(canonical).ok().flatten().is_some()
+    }) {
+        if group_bytes(&candidates, &group)? > common::MAX_BLOCK_BYTES {
+            too_large.extend(group);
+        }
+    }
+
     let mut ineligible = Vec::new();
-    for tx in &candidates {
+    for (index, tx) in candidates.iter().enumerate() {
         let reason = match tx {
+            _ if too_large.contains(&index) => Some("transaction is too large for a block"),
             Transaction::PublishAuthorizedV1 { authorization, .. } => {
                 let nonce_key = crate::namespace_consensus::publisher_authorization_nonce_key(
                     &authorization.publisher_address,
@@ -395,6 +408,9 @@ fn proposal_is_needed(txs: &[Transaction], ctx: &ProposerContext) -> bool {
 
 /// Select a valid new proposal while retaining competing nonce payloads until
 /// canonical inclusion makes their authorization permanently ineligible.
+///
+/// The block is filled in queue order up to the block limits. The rest stays
+/// in `pending_txs` for the next block.
 async fn prepare_unprepared_batch(
     state: &Arc<RwLock<NodeState>>,
     pending_txs: &mut Vec<Transaction>,
@@ -430,6 +446,7 @@ async fn prepare_unprepared_batch(
         pbft_signatures: Vec::new(),
     };
     let mut selected = HashSet::new();
+    let mut selected_bytes = 0;
     let groups = selection_groups(pending_txs.as_slice(), |canonical| {
         s.chain.status_leaf(canonical).ok().flatten().is_some()
     });
@@ -438,6 +455,14 @@ async fn prepare_unprepared_batch(
             if !s.chain.is_finalized_work_deliverable(&pending_txs[index])? {
                 continue 'groups;
             }
+        }
+        let bytes = group_bytes(pending_txs, &group)?;
+        if proposal.transactions.len() + group.len() > common::MAX_TXS_PER_BLOCK
+            || selected_bytes + bytes > common::MAX_BLOCK_BYTES
+        {
+            // Stop instead of looking for smaller work: otherwise a large
+            // transaction could be passed over in every block.
+            break;
         }
         for &index in &group {
             proposal.transactions.push(pending_txs[index].clone());
@@ -470,6 +495,7 @@ async fn prepare_unprepared_batch(
                 "Deferred unprepared work; retaining its original payload and authorization");
             continue;
         }
+        selected_bytes += bytes;
         for &index in &group {
             selected.insert(transaction_hash(&pending_txs[index]));
         }
@@ -477,6 +503,22 @@ async fn prepare_unprepared_batch(
     pending_txs.retain(|tx| !selected.contains(&transaction_hash(tx)));
     finalized_tx::sync_pending_buffer_depth(pending_txs.len());
     Ok(proposal.transactions)
+}
+
+/// Put overdue work first, oldest first. A block has a size limit, so newer
+/// work must not take the room that overdue work is waiting for.
+fn put_overdue_first(pending_txs: &mut Vec<Transaction>, overdue: Vec<Transaction>) {
+    let hashes: HashSet<String> = overdue.iter().map(transaction_hash).collect();
+    pending_txs.retain(|tx| !hashes.contains(&transaction_hash(tx)));
+    pending_txs.splice(0..0, overdue);
+}
+
+fn group_bytes(transactions: &[Transaction], group: &[usize]) -> anyhow::Result<usize> {
+    let mut bytes = 0;
+    for &index in group {
+        bytes += common::transaction_bytes(&transactions[index])?;
+    }
+    Ok(bytes)
 }
 
 /// Units for transaction selection, as indexes into `pending` (ADR-019 3c).
@@ -981,15 +1023,7 @@ pub async fn run(
                     continue;
                 }
             };
-            if !forced.is_empty() {
-                let mut seen: HashSet<String> = pending_txs.iter().map(transaction_hash).collect();
-                for tx in forced.into_iter().rev() {
-                    let hash = transaction_hash(&tx);
-                    if seen.insert(hash) {
-                        pending_txs.insert(0, tx);
-                    }
-                }
-            }
+            put_overdue_first(&mut pending_txs, forced);
             drop(s);
         }
 
@@ -2110,6 +2144,128 @@ mod tests {
         assert!(block.header.timestamp > genesis.header.timestamp);
         assert_eq!(block.header.timestamp.timestamp_subsec_nanos(), 0);
         assert!(pending_txs.is_empty());
+    }
+
+    /// A state whose next proposer is this node, with its signing journal.
+    async fn proposer_state() -> (Arc<RwLock<NodeState>>, TempDir, SigningKey, SigningKey) {
+        let (state, dir, primary_sk, secondary_sk) =
+            two_validator_state("validator-a", "validator-b").await;
+        let (rank0, _) = proposer_ranking(&state).await.expect("proposer ranking");
+        {
+            let mut s = state.write().await;
+            s.config.node_id = rank0.clone();
+            s.config.is_validator = true;
+            let key = privkey_for_id(
+                &rank0,
+                "validator-a",
+                &primary_sk,
+                "validator-b",
+                &secondary_sk,
+            );
+            s.config.validator_privkey = Some(key.into());
+            let pubkey = s
+                .validator_set
+                .validators
+                .iter()
+                .find(|validator| validator.id == rank0)
+                .expect("the proposer is a validator")
+                .pubkey
+                .clone();
+            let genesis_hash = s.chain.tip_hash().expect("test chain has genesis");
+            s.chain
+                .initialize_pbft_safety_journal(&genesis_hash, &rank0, &pubkey)
+                .expect("signing journal");
+        }
+        (state, dir, primary_sk, secondary_sk)
+    }
+
+    fn revocation(name: &str, reason_len: usize) -> Transaction {
+        Transaction::Revoke {
+            package_canonical: format!("npm:{name}@1.0.0"),
+            reason: "r".repeat(reason_len),
+            revoked_by: "validator-a".into(),
+            evidence_hash: "ab".repeat(32),
+        }
+    }
+
+    async fn next_batch(
+        state: &Arc<RwLock<NodeState>>,
+        pending: &mut Vec<Transaction>,
+    ) -> Vec<Transaction> {
+        let ctx = prepare_proposer_context(Arc::clone(state), &noop_p2p(), 0)
+            .await
+            .expect("this node is the proposer");
+        prepare_unprepared_batch(state, pending, &ctx)
+            .await
+            .expect("select a batch")
+    }
+
+    fn hashes(transactions: &[Transaction]) -> Vec<String> {
+        transactions.iter().map(transaction_hash).collect()
+    }
+
+    #[tokio::test]
+    async fn a_batch_stops_at_the_transaction_limit_and_keeps_the_rest() {
+        let (state, _dir, ..) = proposer_state().await;
+        let all: Vec<Transaction> = (0..common::MAX_TXS_PER_BLOCK + 3)
+            .map(|index| revocation(&format!("package-{index}"), 1))
+            .collect();
+        let mut pending = all.clone();
+        let batch = next_batch(&state, &mut pending).await;
+        assert_eq!(hashes(&batch), hashes(&all[..common::MAX_TXS_PER_BLOCK]));
+        assert_eq!(hashes(&pending), hashes(&all[common::MAX_TXS_PER_BLOCK..]));
+    }
+
+    #[tokio::test]
+    async fn a_batch_stops_at_the_byte_limit_and_keeps_the_rest_in_order() {
+        let (state, _dir, ..) = proposer_state().await;
+        // Two of the large ones fit. The small one behind the third would fit
+        // as well, but it may not overtake.
+        let large = common::MAX_BLOCK_BYTES / 3 + 1;
+        let all = vec![
+            revocation("first", large),
+            revocation("second", large),
+            revocation("third", large),
+            revocation("small", 1),
+        ];
+        let mut pending = all.clone();
+        let batch = next_batch(&state, &mut pending).await;
+        assert_eq!(hashes(&batch), hashes(&all[..2]));
+        assert_eq!(hashes(&pending), hashes(&all[2..]));
+        // What is left is a valid batch of its own.
+        let rest = next_batch(&state, &mut pending).await;
+        assert_eq!(hashes(&rest), hashes(&all[2..]));
+        assert!(pending.is_empty());
+    }
+
+    /// Pending work keeps the view-change timer running, so work that fits
+    /// into no block must leave the queue.
+    #[tokio::test]
+    async fn work_that_fits_into_no_block_is_set_aside() {
+        let (state, _dir, ..) = proposer_state().await;
+        let oversized = revocation("oversized", common::MAX_BLOCK_BYTES);
+        let normal = revocation("normal", 1);
+        let mut pending = vec![oversized.clone(), normal.clone()];
+        let mut s = state.write().await;
+        s.chain.enqueue_finalized_work(&oversized).unwrap();
+        s.forced_inclusion_tracker.submit(oversized.clone(), 0);
+
+        let retired = retire_ineligible_unprepared_work(&mut s, &mut pending).unwrap();
+        assert_eq!(retired, 1);
+        assert_eq!(hashes(&pending), hashes(&[normal]));
+        assert_eq!(s.forced_inclusion_tracker.pending_count(), 0);
+        assert!(s.chain.pending_ready_finalized_work(10).unwrap().is_empty());
+        // It is kept as a dead letter, so it is not delivered again.
+        assert!(!s.chain.is_finalized_work_deliverable(&oversized).unwrap());
+    }
+
+    #[test]
+    fn overdue_work_moves_to_the_front() {
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| revocation(name, 1));
+        // `c` already waits in the buffer, `d` is only known to the tracker.
+        let mut pending = vec![a.clone(), b.clone(), c.clone()];
+        put_overdue_first(&mut pending, vec![d.clone(), c.clone()]);
+        assert_eq!(hashes(&pending), hashes(&[d, c, a, b]));
     }
 
     #[tokio::test]
