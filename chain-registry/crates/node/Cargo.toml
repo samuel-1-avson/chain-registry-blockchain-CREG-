@@ -119,6 +119,12 @@ path = "tests/high_throughput_stress_test.rs"
 name = "admission_rehearsal"
 path = "tests/admission_rehearsal.rs"
 
+# Starts the compiled `creg-node` and `creg`; see the file header for setup.
+[[test]]
+name = "r9_hybrid_transition_binary_rehearsal"
+path = "tests/r9_hybrid_transition_binary_rehearsal.rs"
+required-features = ["phase-c-real-fleet"]
+
 [[test]]
 name = "hybrid_activation_rehearsal"
 path = "tests/hybrid_activation_rehearsal.rs"

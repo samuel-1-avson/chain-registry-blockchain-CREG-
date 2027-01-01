@@ -25,6 +25,19 @@ This runbook is drawn from the first live execution on R9.1 (2026-12-22, adding
   `previous_block_hash == tip_hash`; otherwise it rejects with `409 Conflict`.
   Collecting signatures freezes the chain tip you are replacing — if a block
   lands while you collect witnesses, rebuild the snapshot at the new tip.
+- **No change to a decided height.** A node refuses a transition (`409`) for a
+  height where it already holds a block made under another set, already signed
+  a COMMIT for one, or has seen a quorum of PREPARE votes for one. Installing it
+  would leave that block without the set that verifies it. Gossip and history
+  sync apply the same rule. A validator that only saw the PREPARE votes follows
+  the transition once a peer serves the block at that height under the new set,
+  so its `CREG_PEERS` must be set.
+- **Witness signatures do not stop a block.** When nodes approve an admission or
+  a key update themselves, each approval also stops that node from voting at the
+  height under the current set (ADR-017, section 10.9). `creg validator
+  transition sign` runs outside the node and cannot do that. The next block can
+  therefore still be finalized under the current set while you collect
+  witnesses, which is why step 1 below needs a quiet chain.
 - **Quorum of the prior set.** Signatures must come from distinct members of the
   set active at `effective_from_height - 1` (the signed bootstrap set or the
   last certified snapshot), with at least `floor(2n/3) + 1` signers:
@@ -58,7 +71,9 @@ This runbook is drawn from the first live execution on R9.1 (2026-12-22, adding
 1. **Sync and agree on the anchor.** Read `/v1/blocks/:height` (or
    `/v1/status`) on every validator; all must report the same tip height and
    hash. Record the tip hash. Freeze new package submissions until the
-   transition is accepted.
+   transition is accepted. Then check `GET /v1/consensus/pbft` on every
+   validator (private RPC): no round above the tip may be in a phase other than
+   `finalised` or `failed`. An unchanged tip alone does not show this.
 2. **Prepare the new member's host** (standard validator setup):
    - generate Ed25519 + ML-DSA-44 seeds locally with `validator_pq_keytool
      keygen`, run `bind --node-id <id> --chain-id <chain_id>`, verify `ok`;
@@ -83,7 +98,10 @@ report.
 1. **Sync the anchor and prepare the roster entry.** Read `/v1/chain/stats`
    (or `/v1/blocks/:height`) on every validator; all must report the same
    `tip_height` and `tip_hash`. Record the tip hash and freeze new package
-   submissions until the transition is accepted. Save the new member's
+   submissions until the transition is accepted. Then check that the chain is
+   quiet: `/v1/consensus/pbft` lists no round at `tip_height + 1` on any
+   validator, and the tip stays the same for several block intervals. Check
+   this again right before you submit. Save the new member's
    `Validator` JSON (`id`, `alias`, `pubkey`, `eth_address`, `stake`,
    `reputation`, `status`, `performance_score`, `contribution_count`,
    `pq_pubkey`). `pq_pubkey` is mandatory at or above hybrid activation. For a
@@ -180,12 +198,15 @@ report.
    `submit` posts the certificate to `/v1/validator/set-transitions`.
    Success is `202 Accepted` with
    `{"accepted": true, "effective_from_height": N, "validator_set_hash": "…"}`.
-   `409` means the tip moved, the anchor is wrong, or the certificate does not
-   extend the local history; `401` means the certificate is invalid or lacks a
-   prior-set quorum; `400` means malformed JSON. Fix the snapshot and rebuild
-   it rather than retrying blind. The node persists the certificate, refreshes
-   its runtime validator set, runs candidate auto-activation, and broadcasts
-   the transition to peers.
+   `409` means the tip moved, the anchor is wrong, the certificate does not
+   extend the local history, or this validator already signed a COMMIT or saw a
+   PREPARE quorum for another block at that height; `500` means that the node
+   could not store the certificate, or stored it and could not switch to the new
+   set (it then does not vote at that height); submit the same certificate
+   again. `401` means the certificate is invalid or lacks a prior-set quorum;
+   `400` means malformed JSON. Fix the snapshot and rebuild it rather than retrying blind.
+   The node persists the certificate, refreshes its runtime validator set, runs
+   candidate auto-activation, and broadcasts the transition to peers.
 
 ## 4. Post-transition verification
 
@@ -200,6 +221,11 @@ report.
 4. **Restart for full vote fan-out.** Persistent history keeps the new member
    active across restarts. Restart the existing validators with the complete
    peer/seed list so they include the new member when collecting approvals.
+   After each restart, wait until `peer_count` in `/v1/chain/stats` is back to
+   the number of other running nodes before you publish. A node announces a
+   package once, so a validator that connects later never votes on it. If that
+   vote is needed for the quorum, the package is dropped after the vote limit
+   and has to be published again.
 5. **Propose a benign package.** After the effective height block finalises,
    check the header's `validator_set_hash` equals the new set hash. Then submit
    one more package and confirm its `validator_signatures` list **includes the
@@ -255,7 +281,33 @@ report.
   (proposer `r9-val-1`, approved by `r9-val-1/3/4/5` — `r9-val-5`'s first vote).
   All five nodes at tip 3; public edge API serves the same 5-validator chain.
 
-## 7. References
+## 7. Rehearse it with the compiled programs
+
+`crates/node/tests/r9_hybrid_transition_binary_rehearsal.rs` runs sections 3 and
+4 against real `creg-node` processes on one machine: it admits a fifth
+validator, removes one that is down, restarts the new member from a pruned
+history, rebuilds it from an empty data directory with a weak-subjectivity
+checkpoint, and checks after each step that it votes. Signatures are hybrid from
+block 1, as on R9.1. Run it before a release that touches consensus, validator
+history or the `creg validator transition` commands. CI runs it in the
+`phase-c-recovery` job, and the release workflow requires it.
+
+From `chain-registry/`, with no Docker socket on the machine:
+
+```bash
+# Public half of the rehearsal's own test key. Never use it for a real build.
+export CREG_SPEC_SIGNING_PUBKEY=c2f38d34dafe402561da5a0a278e8a3255e0fc9c2e58c0209966a589fd07b631
+cargo build --locked -p chain-registry-cli --bin creg
+CREG_REQUIRE_R9_BINARY_REHEARSAL=1 cargo test --locked -p chain-registry-node \
+  --features phase-c-real-fleet --test r9_hybrid_transition_binary_rehearsal -- --nocapture
+```
+
+It does not cover the nsjail sandbox (its packages are WASM modules), separate
+machines, or the public edge. The L1 RPC, IPFS and the spec host are stubs. It
+waits until all running nodes are connected before it publishes, so it does not
+test a package that is announced while a validator is away.
+
+## 8. References
 
 - `crates/common/src/validator_snapshot.rs` — snapshot struct, canonical set
   hash, transition message, certificate/witness hashes, `validate_against`.

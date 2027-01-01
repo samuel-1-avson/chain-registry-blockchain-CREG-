@@ -490,6 +490,41 @@ impl PbftSigningJournal {
             || self.db.get(commit_key(height, prev_hash))?.is_some())
     }
 
+    /// The block this validator recorded as prepared at `height` on
+    /// `prev_hash`, if any.
+    pub fn prepared_block(&self, height: u64, prev_hash: &str) -> Result<Option<Block>> {
+        let Some(bytes) = self.db.get(prepared_key(height, prev_hash))? else {
+            return Ok(None);
+        };
+        let prepared: PersistedPrepared =
+            serde_json::from_slice(&bytes).context("decode durable prepared value")?;
+        Ok(Some(prepared.block))
+    }
+
+    /// The block this validator signed COMMIT for at `height`, if any. The
+    /// lock covers the whole height: [`Self::validate_canonical_block`]
+    /// refuses every other block there.
+    pub fn commit_locked_block(&self, height: u64) -> Result<Option<Block>> {
+        let prefix = format!("decision/commit/{height:020}/");
+        let Some(entry) = self.db.prefix_iterator(prefix.as_bytes()).next() else {
+            return Ok(None);
+        };
+        let (key, bytes) = entry.context("read height-wide durable COMMIT lock")?;
+        if !key.starts_with(prefix.as_bytes()) {
+            return Ok(None);
+        }
+        let decision: PersistedDecision = serde_json::from_slice(&bytes)?;
+        let prepared = self
+            .db
+            .get(prepared_key(height, &decision.prev_hash))?
+            .context("durable COMMIT has no prepared value")?;
+        let prepared: PersistedPrepared = serde_json::from_slice(&prepared)?;
+        if prepared.block_hash != decision.value_hash {
+            bail!("durable COMMIT does not match its prepared value");
+        }
+        Ok(Some(prepared.block))
+    }
+
     /// Recover signed local COMMIT votes so an active prepared round retains
     /// its vote and the existing rebroadcast worker can resend it after a
     /// restart. A COMMIT without its full prepared value is rejected at startup.

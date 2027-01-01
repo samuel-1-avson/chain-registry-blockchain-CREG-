@@ -210,6 +210,28 @@ jobs:
       - name: Consensus golden vectors under the Phase C encoding
         run: cargo test --locked --package common --features phase-c-canonical-transactions --test consensus_golden_vectors
 
+      # The R9.1 rehearsal starts the compiled `creg-node` and `creg` programs.
+      # A validator refuses to start next to a Docker socket, so Docker is
+      # stopped here; the override that permits one is never set.
+      - name: Stop Docker for the compiled-program rehearsal
+        run: |
+          sudo systemctl stop docker.service docker.socket
+          sudo rm -f /var/run/docker.sock
+
+      - name: Run the R9.1 hybrid-transition rehearsal with compiled programs
+        env:
+          # Public half of the test-only key that signs the rehearsal's spec.
+          # Builds without this variable do not trust it.
+          CREG_SPEC_SIGNING_PUBKEY: "c2f38d34dafe402561da5a0a278e8a3255e0fc9c2e58c0209966a589fd07b631"
+          CREG_REQUIRE_R9_BINARY_REHEARSAL: "1"
+        run: |
+          set -euo pipefail
+          cargo build --locked --package chain-registry-cli --bin creg
+          cargo test --locked --package chain-registry-node \
+            --features phase-c-real-fleet --test r9_hybrid_transition_binary_rehearsal \
+            -- --nocapture | tee r9-binary-rehearsal.log
+          grep -q "R9.1 binary rehearsal complete:" r9-binary-rehearsal.log
+
       - name: Verify relayer validation
         run: cargo test --locked --package chain-registry-relayer --bin creg-relayer
 

@@ -39,6 +39,7 @@ mod p2p_rate_limit;
 mod p2p_subnet_filter;
 mod package_admission;
 mod package_status;
+mod pbft_recovery;
 mod pbft_safety;
 mod pending_pool;
 mod pidlock;
@@ -981,103 +982,7 @@ async fn main() -> Result<()> {
         anyhow::bail!("Phase C cannot enable a reduced small-cluster quorum");
     }
     if config.is_validator {
-        let tip_hash = chain.tip_hash()?;
-        let journal = chain.pbft_safety_journal()?;
-        for (block, certificate) in journal.recovered_prepared()? {
-            let height = block.header.height;
-            let authority = validator_set_history::verification_set_at(
-                &config.data_dir,
-                height,
-                &config.validator_set,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let pbft_authority: consensus::ValidatorSet = authority.into();
-            let next_view = certificate
-                .prepared_view
-                .checked_add(1)
-                .context("recovered prepared view has no successor")?;
-            let vote_context = common::ViewChangeVote {
-                height,
-                prev_hash: block.header.prev_hash.clone(),
-                new_view: next_view,
-                validator_id: config.node_id.clone(),
-                prepared: None,
-                signature: String::new(),
-            };
-            consensus::pbft::verify_prepared_certificate(
-                &vote_context,
-                &certificate,
-                &pbft_authority,
-                pbft_engine.rules(),
-            )?;
-            if height <= tip {
-                let canonical = chain
-                    .get_block_by_height(height)?
-                    .context("recovered prepared height is absent from the canonical chain")?;
-                if canonical.hash() != block.hash() {
-                    anyhow::bail!(
-                        "recovered prepared value conflicts with finalized chain history"
-                    );
-                }
-            } else if height == tip.saturating_add(1) && block.header.prev_hash == tip_hash {
-                pbft_engine.restore_prepared(block, certificate, pbft_authority)?;
-                tracing::warn!(height, "Recovered durable PBFT prepared round");
-            } else {
-                anyhow::bail!("recovered prepared value cannot be attached to the canonical tip");
-            }
-        }
-        for (height, prev_hash, block_hash, signature, pq_signature) in
-            journal.recovered_commits()?
-        {
-            if height <= tip {
-                let canonical = chain
-                    .get_block_by_height(height)?
-                    .context("recovered COMMIT height is absent from canonical history")?;
-                if canonical.hash() != block_hash || canonical.header.prev_hash != prev_hash {
-                    anyhow::bail!("recovered COMMIT conflicts with finalized chain history");
-                }
-                continue;
-            }
-            if height != tip.saturating_add(1) || prev_hash != tip_hash {
-                anyhow::bail!("recovered COMMIT cannot be attached to the canonical tip");
-            }
-            let vote = common::BlockSignature {
-                validator_id: config.node_id.clone(),
-                pubkey: journal.validator_pubkey().to_owned(),
-                signature,
-                pq_signature,
-            };
-            pbft_engine
-                .commit(&block_hash, &config.node_id, vote)
-                .context("recovered COMMIT has no matching durable prepared round")?;
-            tracing::warn!(
-                event = "pbft_local_commit_recovered",
-                validator_id = %config.node_id,
-                chain_id = %config.chain_id,
-                genesis_hash = %config.network_genesis_hash,
-                height,
-                parent_hash = %prev_hash,
-                block_hash = %block_hash,
-                "Recovered durable local PBFT COMMIT before P2P and sync services start"
-            );
-        }
-        for vote in journal.recovered_view_change_votes()? {
-            let authority = validator_set_history::verification_set_at(
-                &config.data_dir,
-                vote.height,
-                &config.validator_set,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let pbft_authority: consensus::ValidatorSet = authority.into();
-            consensus::pbft::verify_view_change_vote(&vote, &pbft_authority, pbft_engine.rules())?;
-            if vote.height <= tip {
-                continue;
-            }
-            if vote.height != tip.saturating_add(1) || vote.prev_hash != tip_hash {
-                anyhow::bail!("recovered view-change vote cannot be attached to the canonical tip");
-            }
-            pbft_engine.receive_view_change(vote, &pbft_authority)?;
-        }
+        pbft_recovery::restore_recorded_votes(&mut pbft_engine, &chain, &config)?;
     }
 
     // â”€â”€ Rebuild publisher index from chain history â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€

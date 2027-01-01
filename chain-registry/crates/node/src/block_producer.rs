@@ -384,6 +384,15 @@ fn retire_ineligible_unprepared_work(
     Ok(retired.len())
 }
 
+/// Whether to propose `txs` in the context's view. An empty block is needed
+/// only in a certified view, where the old leader's work may not be here. The
+/// view comes from the context, not from a lookup made earlier in the tick:
+/// the tip may have advanced since, and a view certified for the previous
+/// height says nothing about the next one.
+fn proposal_is_needed(txs: &[Transaction], ctx: &ProposerContext) -> bool {
+    !txs.is_empty() || ctx.view_number > 0
+}
+
 /// Select a valid new proposal while retaining competing nonce payloads until
 /// canonical inclusion makes their authorization permanently ineligible.
 async fn prepare_unprepared_batch(
@@ -999,8 +1008,7 @@ pub async fn run(
                 }
             }
         };
-        // A certified empty view still needs its proposal to progress.
-        if txs.is_empty() && !certified_view {
+        if !proposal_is_needed(&txs, &ctx) {
             continue;
         }
         finalized_tx::sync_pending_buffer_depth(pending_txs.len());
@@ -1846,6 +1854,41 @@ mod tests {
         } else {
             panic!("unexpected validator id {id}");
         }
+    }
+
+    fn context_at(tip_height: u64, view_number: u32) -> ProposerContext {
+        ProposerContext {
+            tip_height,
+            prev_hash: "ab".repeat(32),
+            node_id: "validator-1".into(),
+            our_pubkey: None,
+            validator_set_hash: "cd".repeat(32),
+            package_authority: common::ValidatorSet::new(Vec::new()),
+            pbft_authority: common::ValidatorSet::new(Vec::new()).into(),
+            view_number,
+            view_change_certificate: Vec::new(),
+            prepared_transactions: None,
+            reproposal: None,
+            vrf_output: None,
+            vrf_proof: None,
+        }
+    }
+
+    /// Found by the R9.1 binary rehearsal: block 2 was finalized in view 1
+    /// between the producer's view lookup (height 2) and its proposal (height
+    /// 3, view 0), so it proposed an empty block 3 on an idle chain. That
+    /// block raced the validator-set transition being certified for height 3.
+    #[test]
+    fn a_view_certified_for_the_previous_height_permits_no_empty_block() {
+        let next_height = context_at(2, 0);
+        assert!(!proposal_is_needed(&[], &next_height));
+        assert!(proposal_is_needed(
+            &[sample_publish_tx("waiting-package")],
+            &next_height
+        ));
+        // A certified view at the proposal's own height needs a proposal even
+        // without transactions: nobody else may hold the old leader's work.
+        assert!(proposal_is_needed(&[], &context_at(2, 1)));
     }
 
     #[test]

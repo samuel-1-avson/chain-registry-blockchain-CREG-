@@ -671,8 +671,8 @@ fn transition_persistence_failure_acceptance(
     }
 }
 
-/// [`validate_and_persist_transition_at`] before hybrid activation, for tests
-/// of the classical rules.
+/// Validate and persist a transition before hybrid activation, for tests of
+/// the classical rules.
 #[cfg(test)]
 fn validate_and_persist_transition(
     data_dir: &std::path::Path,
@@ -682,7 +682,7 @@ fn validate_and_persist_transition(
     tip_hash: &str,
     checkpoint: Option<&common::AuthenticatedValidatorSetSnapshot>,
 ) -> anyhow::Result<gossipsub::MessageAcceptance> {
-    validate_and_persist_transition_at(
+    match validate_transition_at(
         data_dir,
         snapshot,
         trusted_bootstrap,
@@ -690,13 +690,25 @@ fn validate_and_persist_transition(
         tip_hash,
         checkpoint,
         None,
-    )
+    )? {
+        Some(transition) => persist_validated_transition(data_dir, transition, None),
+        None => Ok(gossipsub::MessageAcceptance::Ignore),
+    }
 }
 
-/// Validate a gossiped validator-set transition and persist it. Its
-/// signatures follow ADR-017's height rule for the signed
-/// `hybrid_activation_height`.
-fn validate_and_persist_transition_at(
+/// A gossiped transition whose certificate, anchor and prior set are valid.
+struct ValidatedTransition {
+    snapshot: common::AuthenticatedValidatorSetSnapshot,
+    /// The set that signed it, or `None` for the configured checkpoint, which
+    /// is trusted as configured.
+    previous: Option<common::ValidatorSet>,
+    acceptance: gossipsub::MessageAcceptance,
+}
+
+/// Validate a gossiped validator-set transition without recording it. `None`
+/// means it is already recorded for a height that is decided. Its signatures
+/// follow ADR-017's height rule for the signed `hybrid_activation_height`.
+fn validate_transition_at(
     data_dir: &std::path::Path,
     snapshot: common::AuthenticatedValidatorSetSnapshot,
     trusted_bootstrap: &common::ValidatorSet,
@@ -704,7 +716,7 @@ fn validate_and_persist_transition_at(
     tip_hash: &str,
     checkpoint: Option<&common::AuthenticatedValidatorSetSnapshot>,
     hybrid_activation_height: Option<u64>,
-) -> anyhow::Result<gossipsub::MessageAcceptance> {
+) -> anyhow::Result<Option<ValidatedTransition>> {
     let mut is_configured_checkpoint = false;
     let mut exact_checkpoint_acceptance = gossipsub::MessageAcceptance::Accept;
     if let Some(checkpoint) = checkpoint {
@@ -742,13 +754,13 @@ fn validate_and_persist_transition_at(
                 && common::validator_snapshot_certificate_hash(&existing)
                     == common::validator_snapshot_certificate_hash(&snapshot)
             {
-                return Ok(gossipsub::MessageAcceptance::Ignore);
+                return Ok(None);
             }
         }
     }
     crate::validator_set_history::validate_transition_at_tip(&snapshot, tip_height, tip_hash)?;
-    if is_configured_checkpoint {
-        crate::validator_set_history::record_configured_checkpoint(data_dir, &snapshot)?;
+    let previous = if is_configured_checkpoint {
+        None
     } else {
         let previous_height = snapshot.effective_from_height.saturating_sub(1);
         let previous = match checkpoint {
@@ -777,14 +789,96 @@ fn validate_and_persist_transition_at(
             // the deployment bootstrap set may authorize it.
             .unwrap_or_else(|| trusted_bootstrap.clone()),
         };
-        crate::validator_set_history::record_authenticated(
+        snapshot
+            .validate_against(&previous, hybrid_activation_height)
+            .map_err(|error| {
+                crate::validator_set_history::RecordAuthenticatedError::InvalidCertificate(
+                    error.to_string(),
+                )
+            })?;
+        Some(previous)
+    };
+    Ok(Some(ValidatedTransition {
+        snapshot,
+        previous,
+        acceptance: exact_checkpoint_acceptance,
+    }))
+}
+
+fn persist_validated_transition(
+    data_dir: &std::path::Path,
+    transition: ValidatedTransition,
+    hybrid_activation_height: Option<u64>,
+) -> anyhow::Result<gossipsub::MessageAcceptance> {
+    match &transition.previous {
+        Some(previous) => crate::validator_set_history::record_authenticated(
             data_dir,
-            snapshot,
-            &previous,
+            transition.snapshot,
+            previous,
             hybrid_activation_height,
-        )?;
+        )?,
+        None => crate::validator_set_history::record_configured_checkpoint(
+            data_dir,
+            &transition.snapshot,
+        )?,
     }
-    Ok(exact_checkpoint_acceptance)
+    Ok(transition.acceptance)
+}
+
+/// Validate a gossiped validator-set transition against this node's chain,
+/// record it, and follow the new set. The caller holds the state write lock
+/// throughout, so this validator cannot sign COMMIT for a block under the
+/// superseded set in between.
+pub(crate) fn install_gossiped_transition(
+    state: &mut crate::NodeState,
+    snapshot: common::AuthenticatedValidatorSetSnapshot,
+    checkpoint: Option<&common::AuthenticatedValidatorSetSnapshot>,
+) -> anyhow::Result<gossipsub::MessageAcceptance> {
+    let tip_height = state
+        .chain
+        .tip_height()
+        .map_err(crate::validator_set_history::RecordAuthenticatedError::persistence)?;
+    let tip_hash = state
+        .chain
+        .tip_hash()
+        .map_err(crate::validator_set_history::RecordAuthenticatedError::persistence)?;
+    let hybrid_activation_height = state.config.vote_v4_activation_height;
+    let Some(transition) = validate_transition_at(
+        &state.config.data_dir,
+        snapshot,
+        &state.validator_set_bootstrap,
+        tip_height,
+        &tip_hash,
+        checkpoint,
+        hybrid_activation_height,
+    )?
+    else {
+        return Ok(gossipsub::MessageAcceptance::Ignore);
+    };
+    if let Some(reason) = state
+        .transition_conflict(&transition.snapshot, false)
+        .map_err(crate::validator_set_history::RecordAuthenticatedError::persistence)?
+    {
+        // The relaying peer cannot know what this validator signed.
+        tracing::warn!(
+            effective_from_height = transition.snapshot.effective_from_height,
+            %reason,
+            "Ignored a gossiped validator-set transition"
+        );
+        return Ok(gossipsub::MessageAcceptance::Ignore);
+    }
+    let recorded = transition.snapshot.clone();
+    let acceptance =
+        persist_validated_transition(&state.config.data_dir, transition, hybrid_activation_height)?;
+    // Whatever the peer's copy is worth: an alternate witness of the configured
+    // checkpoint is not passed on, but the checkpoint itself is now recorded.
+    state
+        .follow_recorded_transition(&recorded)
+        .map_err(|error| {
+            tracing::error!("{error:#}");
+            crate::validator_set_history::RecordAuthenticatedError::persistence(error)
+        })?;
+    Ok(acceptance)
 }
 
 /// Combined P2P behaviour.
@@ -1468,7 +1562,7 @@ impl P2PNode {
                                 // synchronous history replacement with reorg
                                 // adoption, which holds the state write guard
                                 // through journal commit.
-                                let s = state.read().await;
+                                let mut s = state.write().await;
                                 let checkpoint =
                                     match crate::validator_set_history::checkpoint_from_env() {
                                         Ok(checkpoint) => checkpoint,
@@ -1483,23 +1577,11 @@ impl P2PNode {
                                             continue;
                                         }
                                     };
-                                (|| -> anyhow::Result<gossipsub::MessageAcceptance> {
-                                    let tip_height = s.chain.tip_height().map_err(
-                                        crate::validator_set_history::RecordAuthenticatedError::persistence,
-                                    )?;
-                                    let tip_hash = s.chain.tip_hash().map_err(
-                                        crate::validator_set_history::RecordAuthenticatedError::persistence,
-                                    )?;
-                                    validate_and_persist_transition_at(
-                                        &s.config.data_dir,
-                                        snapshot,
-                                        &s.validator_set_bootstrap,
-                                        tip_height,
-                                        &tip_hash,
-                                        checkpoint.as_ref(),
-                                        s.config.vote_v4_activation_height,
-                                    )
-                                })()
+                                install_gossiped_transition(
+                                    &mut s,
+                                    snapshot,
+                                    checkpoint.as_ref(),
+                                )
                             };
                             match persistence {
                                 Ok(acceptance) => {
@@ -1508,14 +1590,6 @@ impl P2PNode {
                                         admission_store
                                             .record_transition_certified_batch(&snapshot_addresses)
                                             .await;
-                                        {
-                                            let mut s = state.write().await;
-                                            if let Err(error) =
-                                                s.refresh_runtime_validator_set_from_certified_history()
-                                            {
-                                                tracing::warn!(%error, "Failed to refresh runtime validator set after transition gossip");
-                                            }
-                                        }
                                         if let Err(error) =
                                             crate::consensus_admission::try_activate_candidate_validator(&state)
                                                 .await
