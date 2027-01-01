@@ -1192,7 +1192,7 @@ async fn post_rpc_json(
 /// Max blocks per `eth_getLogs` call. Public Sepolia RPCs often cap range (e.g. 10k–50k).
 const DEFAULT_ETH_GET_LOGS_BLOCK_CHUNK: u64 = 10_000;
 
-fn eth_get_logs_block_chunk() -> u64 {
+pub(crate) fn eth_get_logs_block_chunk() -> u64 {
     std::env::var("CREG_ETH_LOG_CHUNK_BLOCKS")
         .ok()
         .and_then(|v| v.parse().ok())

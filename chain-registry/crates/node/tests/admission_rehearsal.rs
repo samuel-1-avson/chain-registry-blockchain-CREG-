@@ -14,8 +14,9 @@
 //!   5. 2-of-4 insufficiency + missing signer setup telemetry.
 //!   6. Interrupted run safe resume from durable disk journal without duplicate inflation.
 //!   7. 3-of-4 automatic quorum -> Sepolia `approveByConsensus` -> positive L1 finality lag holds
-//!      activation at `waiting_l1_finality` until the Anvil head advances -> certified R7
-//!      transition -> observer auto-activation -> 5-validator quorum (4-of-5) finalizes a block
+//!      activation at `waiting_l1_finality` until the Anvil head advances, for a validator
+//!      that missed every transaction notice and despite a false notice from an active
+//!      validator -> certified R7 transition -> observer auto-activation -> 5-validator quorum (4-of-5) finalizes a block
 //!      with the candidate's vote.
 //!   8. Separate timing measurements for all four stages + live `/v1/public/validator/admission-status`.
 
@@ -514,6 +515,45 @@ async fn query_admission_status(
         .expect("admission-status json")
 }
 
+/// Gossips a transaction notice, signed by an active validator, that claims
+/// the approval was confirmed at L1 block 0.
+async fn broadcast_false_confirmation(
+    signer: &NodeHarness,
+    applicant: Address,
+    applied_at: U256,
+    epoch: U256,
+    tx_hash: &str,
+) {
+    let applicant = format!("0x{applicant:040x}");
+    let (nonce, epoch) = (format!("{applied_at:#x}"), format!("{epoch:#x}"));
+    let message = format!(
+        "creg-admission-tx-v1\napplicant:{applicant}\nnonce:{nonce}\nepoch:{epoch}\ntx_hash:{tx_hash}\nstatus:confirmed\nconfirmed_block:0"
+    );
+    let notice = serde_json::json!({
+        "kind": "admission_tx_notice",
+        "applicant": applicant,
+        "nonce": nonce,
+        "validator_set_epoch": epoch,
+        "tx_hash": tx_hash,
+        "status": "confirmed",
+        "confirmed_block": 0,
+        "submitter": applicant,
+        "validator_id": signer.node_id,
+        "validator_pubkey": hex::encode(signer.ed_sk.verifying_key().as_bytes()),
+        "signature": hex::encode(signer.ed_sk.sign(message.as_bytes()).to_bytes()),
+        "delivery_id": uuid::Uuid::new_v4(),
+    });
+    signer
+        .p2p_handle
+        .sender
+        .send(P2PCommand::Broadcast {
+            topic: "creg/v1/admission-transitions".into(),
+            data: serde_json::to_vec(&notice).unwrap(),
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn end_to_end_automatic_validator_admission_rehearsal() {
     if !anvil_available() {
@@ -1009,6 +1049,78 @@ async fn end_to_end_automatic_validator_admission_rehearsal() {
         !applicant_node.state.read().await.config.is_validator,
         "candidate must not activate before the L1 finality lag is satisfied"
     );
+
+    // 7b-missed. v2 restarted with a store that receives no gossip, so it can
+    // only learn the confirmation block from the L1 itself.
+    let v1_status = query_admission_status(&http_client, &validators[0].http_url, addrs[4]).await;
+    let approval_block = v1_status["applicants"][0]["l1_confirmed_block"]
+        .as_u64()
+        .expect("the submitter recorded the confirmation block");
+    let approval_tx = v1_status["applicants"][0]["l1_tx_hash"]
+        .as_str()
+        .expect("the submitter recorded the transaction")
+        .to_owned();
+    assert!(approval_block > 0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let report = consensus_admission::build_admission_status_report(
+                &validators[1].state,
+                &validators[1].store,
+                Some(&candidate_identity.evm_address),
+                None,
+            )
+            .await;
+            let app = &report.applicants[0];
+            if app.l1_confirmed_block == Some(approval_block) {
+                assert_eq!(app.stage, "waiting_l1_finality");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("v2 must find the approval on L1 without any transaction notice");
+
+    // 7b-false. An active validator claims the approval was confirmed at block
+    // 0. No node may take its word for it.
+    let applied_at = gov_staking
+        .validators(addrs[4])
+        .call()
+        .await
+        .unwrap()
+        .appliedAt;
+    broadcast_false_confirmation(
+        &validators[3],
+        addrs[4],
+        applied_at,
+        U256::from(4u64),
+        &approval_tx,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for n in validators.iter().chain(std::iter::once(&applicant_node)) {
+        let status = query_admission_status(&http_client, &n.http_url, addrs[4]).await;
+        let app = &status["applicants"][0];
+        assert_ne!(
+            app["l1_confirmed_block"], 0,
+            "{} recorded a false confirmation block",
+            n.node_id
+        );
+        let s = n.state.read().await;
+        let next_height = s.chain.tip_height().unwrap() + 1;
+        let authority = validator_set_history::verification_set_at(
+            &s.config.data_dir,
+            next_height,
+            &s.validator_set_bootstrap,
+        )
+        .unwrap();
+        assert_eq!(
+            authority.validators.len(),
+            4,
+            "{} admitted the candidate before the L1 finality lag",
+            n.node_id
+        );
+    }
     anvil_mine(&anvil.rpc_url, REHEARSAL_FINALITY_LAG).await;
 
     assert_eq!(
