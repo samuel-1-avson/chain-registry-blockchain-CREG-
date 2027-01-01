@@ -482,6 +482,17 @@ impl PbftSigningJournal {
             || self.db.get(commit_key(height, prev_hash))?.is_some())
     }
 
+    /// The block this validator recorded as prepared at `height` on
+    /// `prev_hash`, if any.
+    pub fn prepared_block(&self, height: u64, prev_hash: &str) -> Result<Option<Block>> {
+        let Some(bytes) = self.db.get(prepared_key(height, prev_hash))? else {
+            return Ok(None);
+        };
+        let prepared: PersistedPrepared =
+            serde_json::from_slice(&bytes).context("decode durable prepared value")?;
+        Ok(Some(prepared.block))
+    }
+
     /// The block this validator signed COMMIT for at `height`, if any. The
     /// lock covers the whole height: [`Self::validate_canonical_block`]
     /// refuses every other block there.

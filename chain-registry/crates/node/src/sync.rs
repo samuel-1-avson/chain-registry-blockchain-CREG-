@@ -503,30 +503,91 @@ fn first_import_index(
     }) else {
         return 0;
     };
-    let mut authority = bootstrap;
-    for transition in transitions[..checkpoint_index].iter().chain([checkpoint]) {
-        if transition
-            .validate_against(authority, hybrid_activation_height)
-            .is_err()
-        {
-            return checkpoint_index;
-        }
-        authority = &transition.validators;
+    if leads_from_bootstrap(
+        &transitions[..checkpoint_index],
+        bootstrap,
+        checkpoint,
+        hybrid_activation_height,
+    ) {
+        0
+    } else {
+        checkpoint_index
     }
-    0
 }
 
-/// Persist only the prefix whose anchors are already present on the local
-/// canonical chain. The complete eligible prefix is prevalidated before the
-/// first write, preventing an invalid peer suffix from causing partial state
-/// mutation.
-fn import_transition_history_through_locked(
+/// Whether `earlier` leads from the bootstrap set to the exact checkpoint,
+/// every step signed by a quorum of the set before it.
+fn leads_from_bootstrap(
+    earlier: &[AuthenticatedValidatorSetSnapshot],
+    bootstrap: &ValidatorSet,
+    checkpoint: &AuthenticatedValidatorSetSnapshot,
+    hybrid_activation_height: Option<u64>,
+) -> bool {
+    let mut authority = bootstrap;
+    earlier.iter().chain([checkpoint]).all(|transition| {
+        let is_signed = transition
+            .validate_against(authority, hybrid_activation_height)
+            .is_ok();
+        authority = &transition.validators;
+        is_signed
+    })
+}
+
+/// Whether a node at `tip` needs transitions from before `checkpoint` that
+/// `transitions`, the best history of its peers, does not contain.
+fn lacks_history_before_checkpoint(
+    tip: u64,
+    transitions: &[AuthenticatedValidatorSetSnapshot],
+    bootstrap: &ValidatorSet,
+    checkpoint: &AuthenticatedValidatorSetSnapshot,
+    hybrid_activation_height: Option<u64>,
+) -> bool {
+    let earlier: Vec<_> = transitions
+        .iter()
+        .take_while(|transition| {
+            transition.effective_from_height < checkpoint.effective_from_height
+        })
+        .cloned()
+        .collect();
+    tip.saturating_add(1) < checkpoint.effective_from_height
+        && !leads_from_bootstrap(&earlier, bootstrap, checkpoint, hybrid_activation_height)
+}
+
+/// A transition that passed every check and may be recorded.
+struct StagedTransition {
+    transition: AuthenticatedValidatorSetSnapshot,
+    previous: ValidatorSet,
+    is_configured_checkpoint: bool,
+}
+
+/// Whether `block` carries a commit quorum of the set that `transition` names,
+/// at the height where it takes effect.
+fn is_certified_under(
+    block: &common::Block,
+    transition: &AuthenticatedValidatorSetSnapshot,
+    hybrid_activation_height: Option<u64>,
+) -> bool {
+    block.header.height == transition.effective_from_height
+        && block.header.prev_hash == transition.previous_block_hash
+        && verify_block_consensus_certificate(
+            block,
+            &transition.validators,
+            hybrid_activation_height,
+        )
+        .is_ok()
+}
+
+/// Select the prefix whose anchors are already present on the local canonical
+/// chain. The complete eligible prefix is validated before the first write,
+/// preventing an invalid peer suffix from causing partial state mutation.
+/// `next_block` is the next block as a peer serves it, if it is at hand.
+fn stage_transition_history_through(
     state: &NodeState,
     transitions: &[AuthenticatedValidatorSetSnapshot],
     requested_effective_height: u64,
-) -> anyhow::Result<usize> {
+    next_block: Option<&common::Block>,
+) -> anyhow::Result<Vec<StagedTransition>> {
     let bootstrap = state.validator_set_bootstrap.clone();
-    let data_dir = state.config.data_dir.clone();
     let canonical_tip = state.chain.tip_height()?;
     let max_effective_height = requested_effective_height.min(canonical_tip.saturating_add(1));
     let checkpoint =
@@ -595,7 +656,10 @@ fn import_transition_history_through_locked(
             // Everything after this transition descends from it, so nothing
             // later can be recorded either. The blocks stay verifiable under
             // the history already recorded here.
-            if let Some(reason) = state.decided_height_conflict(transition)? {
+            let certified_under_new_set = next_block.is_some_and(|block| {
+                is_certified_under(block, transition, hybrid_activation_height)
+            });
+            if let Some(reason) = state.transition_conflict(transition, certified_under_new_set)? {
                 tracing::warn!(
                     effective_from_height = transition.effective_from_height,
                     %reason,
@@ -603,34 +667,69 @@ fn import_transition_history_through_locked(
                 );
                 break;
             }
-            staged.push((
-                transition.clone(),
-                authority.clone(),
+            staged.push(StagedTransition {
+                transition: transition.clone(),
+                previous: authority.clone(),
                 is_configured_checkpoint,
-            ));
+            });
         }
         authority = transition.validators.clone();
     }
 
-    for (transition, previous, is_configured_checkpoint) in &staged {
-        if *is_configured_checkpoint {
-            crate::validator_set_history::record_configured_checkpoint(&data_dir, transition)?;
-        } else {
-            crate::validator_set_history::record_authenticated(
-                &data_dir,
-                transition.clone(),
-                previous,
-                hybrid_activation_height,
-            )?;
-        }
-    }
-    Ok(staged.len())
+    Ok(staged)
 }
 
+/// Record `staged` in order. Returns how many were recorded, also when a
+/// write failed after some of them.
+fn record_staged_transitions(
+    state: &NodeState,
+    staged: &[StagedTransition],
+) -> (usize, anyhow::Result<()>) {
+    let data_dir = &state.config.data_dir;
+    for (recorded, item) in staged.iter().enumerate() {
+        let result = if item.is_configured_checkpoint {
+            crate::validator_set_history::record_configured_checkpoint(data_dir, &item.transition)
+        } else {
+            crate::validator_set_history::record_authenticated(
+                data_dir,
+                item.transition.clone(),
+                &item.previous,
+                state.config.vote_v4_activation_height,
+            )
+        };
+        if let Err(error) = result {
+            return (recorded, Err(error.into()));
+        }
+    }
+    (staged.len(), Ok(()))
+}
+
+/// Record the transitions of a validated peer history that take effect through
+/// `requested_effective_height`, and follow the newest one.
 pub(crate) async fn import_transition_history_through(
     state: &Arc<RwLock<NodeState>>,
     transitions: &[AuthenticatedValidatorSetSnapshot],
     requested_effective_height: u64,
+) -> anyhow::Result<usize> {
+    import_transition_history(state, transitions, requested_effective_height, None).await
+}
+
+/// [`import_transition_history_through`] the height of `next_block`, the next
+/// block as a peer serves it.
+pub(crate) async fn import_transition_history_for_block(
+    state: &Arc<RwLock<NodeState>>,
+    transitions: &[AuthenticatedValidatorSetSnapshot],
+    next_block: &common::Block,
+) -> anyhow::Result<usize> {
+    let height = next_block.header.height;
+    import_transition_history(state, transitions, height, Some(next_block)).await
+}
+
+async fn import_transition_history(
+    state: &Arc<RwLock<NodeState>>,
+    transitions: &[AuthenticatedValidatorSetSnapshot],
+    requested_effective_height: u64,
+    next_block: Option<&common::Block>,
 ) -> anyhow::Result<usize> {
     // Keep the state write guard through synchronous history persistence and
     // the runtime refresh. That makes the local tip/anchor snapshot and the
@@ -638,17 +737,25 @@ pub(crate) async fn import_transition_history_through(
     // writers, and no vote is signed under a superseded set in between.
     let imported = {
         let mut state_guard = state.write().await;
-        let imported = import_transition_history_through_locked(
+        let staged = stage_transition_history_through(
             &state_guard,
             transitions,
             requested_effective_height,
+            next_block,
         )?;
-        if imported > 0 {
-            if let Err(error) = state_guard.refresh_runtime_validator_set_from_certified_history() {
-                tracing::warn!(%error, "Failed to refresh runtime validator set after transition import");
-            }
+        let (recorded, result) = record_staged_transitions(&state_guard, &staged);
+        // Also after a failed write: the transitions before it are recorded,
+        // and the node must not go on with the set that they superseded.
+        let followed = match staged[..recorded].last() {
+            Some(newest) => state_guard.follow_recorded_transition(&newest.transition),
+            None => Ok(()),
+        };
+        if let Err(error) = &followed {
+            tracing::error!("{error:#}");
         }
-        imported
+        result?;
+        followed?;
+        recorded
     };
     if imported > 0 {
         if let Err(error) =
@@ -737,6 +844,29 @@ async fn sync_once(state: Arc<RwLock<NodeState>>) -> anyhow::Result<()> {
         peer_height,
         peer_height - our_height
     );
+    {
+        let s = state.read().await;
+        let checkpoint =
+            crate::validator_set_history::checkpoint_from_env().map_err(anyhow::Error::msg)?;
+        if let (Some(checkpoint), Some(transitions)) = (checkpoint, transition_history.as_deref()) {
+            if lacks_history_before_checkpoint(
+                our_height,
+                transitions,
+                &s.validator_set_bootstrap,
+                &checkpoint,
+                s.config.vote_v4_activation_height,
+            ) {
+                // Blocks are still tried: those before the first missing
+                // transition can be verified.
+                tracing::error!(
+                    checkpoint_height = checkpoint.effective_from_height,
+                    "No peer serves the validator-set transitions from before the configured \
+                     checkpoint, so the blocks they cover cannot be verified. Add a peer with the \
+                     full transition history to CREG_PEERS"
+                );
+            }
+        }
+    }
 
     // Fetch each missing block in order and validate the chain linkage.
     let mut prev_hash = {
@@ -800,7 +930,7 @@ async fn sync_once(state: Arc<RwLock<NodeState>>) -> anyhow::Result<()> {
         // is canonical locally after the linkage check. Import it before
         // selecting the authority used to verify this block.
         if let Some(transitions) = transition_history.as_deref() {
-            import_transition_history_through(&state, transitions, height).await?;
+            import_transition_history_for_block(&state, transitions, &block).await?;
         }
 
         // Verify Publish evidence and the block-level PBFT certificate against
@@ -1347,11 +1477,14 @@ async fn attempt_reorg_recovery(
         // and journal commit. No API, producer, or gossip receiver can accept a
         // mutation that would otherwise be erased by crash recovery.
         if let Some(transitions) = transition_history {
-            if let Err(error) = import_transition_history_through_locked(
+            let imported = stage_transition_history_through(
                 &s,
                 transitions,
                 new_tip_height.saturating_add(1),
-            ) {
+                None,
+            )
+            .and_then(|staged| record_staged_transitions(&s, &staged).1);
+            if let Err(error) = imported {
                 let recovery = restore_reorg_branch(&mut s, &reorg_guard, &forced_inclusion_before);
                 return match recovery {
                     Ok(()) => Err(error.context(
@@ -2300,6 +2433,15 @@ mod tests {
                 1
             );
         }
+
+        // A node that still needs blocks from before the checkpoint is told
+        // when no peer can provide the transitions that verify them.
+        let lacks = |tip, history: &[AuthenticatedValidatorSetSnapshot]| {
+            super::lacks_history_before_checkpoint(tip, history, &bootstrap, &checkpoint, None)
+        };
+        assert!(!lacks(0, &full));
+        assert!(lacks(0, &full[1..]));
+        assert!(!lacks(2, &full[1..]));
     }
 
     #[test]

@@ -813,7 +813,7 @@ pub(crate) async fn submit_validator_set_transition(
                 &locked_tip_hash,
             )
             .map_err(|error| (StatusCode::CONFLICT, error.to_string()))?;
-            if let Some(reason) = s.decided_height_conflict(&snapshot).map_err(|error| {
+            if let Some(reason) = s.transition_conflict(&snapshot, false).map_err(|error| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("local PBFT state unavailable: {error}"),
@@ -888,12 +888,17 @@ pub(crate) async fn submit_validator_set_transition(
             })?;
             Ok(())
         })();
-        if recorded.is_ok() {
-            if let Err(error) = s.refresh_runtime_validator_set_from_certified_history() {
-                tracing::warn!(%error, "Failed to refresh runtime validator set after transition POST");
-            }
-        }
-        recorded
+        // Peers hear of the transition only from a node that follows it.
+        recorded.and_then(|()| {
+            s.follow_recorded_transition(&gossip_snapshot)
+                .map_err(|error| {
+                    tracing::error!("{error:#}");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("{error:#}; submit the same certificate again"),
+                    )
+                })
+        })
     };
     match persistence {
         Ok(()) => {

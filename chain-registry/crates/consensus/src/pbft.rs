@@ -1127,6 +1127,26 @@ impl PbftEngine {
         None
     }
 
+    /// Whether a quorum of PREPARE votes reached this validator for a block at
+    /// `height` on `prev_hash` that commits to a set other than
+    /// `validator_set_hash`. Such a block may be committed elsewhere.
+    pub fn has_prepared_outside_set(
+        &self,
+        height: u64,
+        prev_hash: &str,
+        validator_set_hash: &str,
+    ) -> bool {
+        self.rounds.values().any(|round| {
+            let header = &round.block.header;
+            header.height == height
+                && header.prev_hash == prev_hash
+                && !header
+                    .validator_set_hash
+                    .eq_ignore_ascii_case(validator_set_hash)
+                && round.prepare_sigs.len() >= round.quorum()
+        })
+    }
+
     /// Fence `height` for `validator_set_hash` before this validator signs a
     /// transition approval naming that set: from now on no round starts at
     /// this height for a block that commits to another set. Refused for the

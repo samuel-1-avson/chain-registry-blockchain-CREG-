@@ -26,9 +26,12 @@ This runbook is drawn from the first live execution on R9.1 (2026-12-22, adding
   Collecting signatures freezes the chain tip you are replacing — if a block
   lands while you collect witnesses, rebuild the snapshot at the new tip.
 - **No change to a decided height.** A node refuses a transition (`409`) for a
-  height where it already holds a block made under another set, or already signed
-  a COMMIT for one. Installing it would leave that block without the set that
-  verifies it. Gossip and history sync apply the same rule.
+  height where it already holds a block made under another set, already signed
+  a COMMIT for one, or has seen a quorum of PREPARE votes for one. Installing it
+  would leave that block without the set that verifies it. Gossip and history
+  sync apply the same rule. A validator that only saw the PREPARE votes follows
+  the transition once a peer serves the block at that height under the new set,
+  so its `CREG_PEERS` must be set.
 - **Witness signatures do not stop a block.** When nodes approve an admission or
   a key update themselves, each approval also stops that node from voting at the
   height under the current set (ADR-017, section 10.9). `creg validator
@@ -61,7 +64,9 @@ This runbook is drawn from the first live execution on R9.1 (2026-12-22, adding
 1. **Sync and agree on the anchor.** Read `/v1/blocks/:height` (or
    `/v1/status`) on every validator; all must report the same tip height and
    hash. Record the tip hash. Freeze new package submissions until the
-   transition is accepted.
+   transition is accepted. Then check `GET /v1/consensus/pbft` on every
+   validator (private RPC): no round above the tip may be in a phase other than
+   `finalised` or `failed`. An unchanged tip alone does not show this.
 2. **Prepare the new member's host** (standard validator setup):
    - generate Ed25519 + ML-DSA-44 seeds locally with `validator_pq_keytool
      keygen`, run `bind --node-id <id> --chain-id <chain_id>`, verify `ok`;
@@ -187,12 +192,14 @@ report.
    Success is `202 Accepted` with
    `{"accepted": true, "effective_from_height": N, "validator_set_hash": "…"}`.
    `409` means the tip moved, the anchor is wrong, the certificate does not
-   extend the local history, or this validator already signed a COMMIT for a
-   block at that height; `401` means the certificate is invalid or lacks a
-   prior-set quorum; `400` means malformed JSON. Fix the snapshot and rebuild
-   it rather than retrying blind. The node persists the certificate, refreshes
-   its runtime validator set, runs candidate auto-activation, and broadcasts
-   the transition to peers.
+   extend the local history, or this validator already signed a COMMIT or saw a
+   PREPARE quorum for another block at that height; `500` means that the node
+   could not store the certificate, or stored it and could not switch to the new
+   set (it then does not vote at that height); submit the same certificate
+   again. `401` means the certificate is invalid or lacks a prior-set quorum;
+   `400` means malformed JSON. Fix the snapshot and rebuild it rather than retrying blind.
+   The node persists the certificate, refreshes its runtime validator set, runs
+   candidate auto-activation, and broadcasts the transition to peers.
 
 ## 4. Post-transition verification
 

@@ -719,9 +719,25 @@ impl Fleet {
         }
     }
 
-    /// Wait until every running node has the same tip and keeps it for
-    /// [`QUIET_PERIOD`]: the runbook collects witnesses only on a quiet chain,
-    /// because approvals signed outside the nodes do not stop a block.
+    /// Whether a node votes on a block above `tip`. Such a block can still be
+    /// committed under the current set.
+    async fn has_open_round(&self, index: usize, tip: u64) -> bool {
+        let rounds = self.get(index, "/v1/consensus/pbft").await;
+        let Some(rounds) = rounds.as_ref().and_then(|value| value["rounds"].as_array()) else {
+            return true;
+        };
+        rounds.iter().any(|round| {
+            round["block_height"]
+                .as_u64()
+                .is_none_or(|height| height > tip)
+                && !matches!(round["phase"].as_str(), Some("finalised" | "failed"))
+        })
+    }
+
+    /// Wait until every running node has the same tip, and keeps it without an
+    /// open PBFT round for [`QUIET_PERIOD`]: the runbook collects witnesses only
+    /// on a quiet chain, because approvals signed outside the nodes do not stop
+    /// a block.
     async fn wait_until_quiet(&mut self) {
         let started = Instant::now();
         let (mut quiet_since, mut agreed) = (Instant::now(), None);
@@ -731,7 +747,14 @@ impl Fleet {
             for index in self.running() {
                 tips.push(self.tip(index).await);
             }
-            let tip = tips[0].filter(|_| tips.iter().all(|tip| *tip == tips[0]));
+            let mut tip = tips[0].filter(|_| tips.iter().all(|tip| *tip == tips[0]));
+            if let Some(height) = tip {
+                for index in self.running() {
+                    if self.has_open_round(index, height).await {
+                        tip = None;
+                    }
+                }
+            }
             if tip.is_none() || tip != agreed {
                 (quiet_since, agreed) = (Instant::now(), tip);
             } else if quiet_since.elapsed() >= QUIET_PERIOD {
@@ -739,7 +762,7 @@ impl Fleet {
             }
             assert!(
                 started.elapsed() < STEP_TIMEOUT,
-                "the running nodes did not settle on one tip: {tips:?}"
+                "the running nodes did not settle on one tip without an open round: {tips:?}"
             );
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
