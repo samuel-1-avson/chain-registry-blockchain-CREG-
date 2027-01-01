@@ -12,6 +12,16 @@ updates:
       interval: "weekly"
     versioning-strategy: "lockfile-only"
     open-pull-requests-limit: 5
+    # Dependabot moved these past what the crate manifests allow by editing only
+    # Cargo.lock, which breaks every `--locked` build (PRs 242, 244 and 245).
+    # Upgrade them by hand with a manifest bump, then raise the bound here.
+    ignore:
+      - dependency-name: "aes" # threshold-encryption requires 0.8
+        versions: [">=0.9"]
+      - dependency-name: "cipher" # threshold-encryption requires 0.4
+        versions: [">=0.5"]
+      - dependency-name: "tree-sitter" # ml-validator requires 0.20
+        versions: [">=0.21"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

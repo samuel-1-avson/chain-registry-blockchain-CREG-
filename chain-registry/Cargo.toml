@@ -61,7 +61,9 @@ tract-onnx    = "0.21"
 tokenizers    = { version = "0.15", default-features = false }
 
 # WASM dependencies
-wasmtime      = { version = "48.0.10", default-features = false, features = ["cranelift", "runtime"] }
+# 48.0.12 is the lowest 48.x release without the RUSTSEC-2026-0633..0693
+# advisories. yara-x 1.24 also needs 48.x, so both share one patched copy.
+wasmtime      = { version = "48.0.12", default-features = false, features = ["cranelift", "runtime"] }
 
 # Ethereum/EVM dependencies
 alloy         = { version = "0.6", features = ["full", "json-rpc"] }
