@@ -15,6 +15,22 @@ cd chain-registry/contracts
 forge test
 ```
 
+## Governance (`Governance.sol`)
+
+A vote that reaches the threshold queues the proposal. It does not execute it.
+
+| Step | Call | Rule |
+|------|------|------|
+| Propose | `submit(target, callData, description)` | Any signer |
+| Approve | `vote(id, true)` | Within 3 days; at `threshold` approvals the proposal is `Queued` |
+| Wait | `getQueue(id)` | `timelockDelay`: 48 hours by default, changeable by proposal between 48 hours and 3 days |
+| Execute | `execute(id)` | Any signer, within 14 days after the delay. A failed call reverts and can be tried again |
+| Stop | `voteCancel(id)` | `threshold` signers, while it is queued |
+
+`emergencyUnpause()` and `Registry.emergencyRevokePackage(...)` execute at the threshold vote, and emergency pause has its own two-signer flow. Everything else waits, including the approval of a validator by governance.
+
+Contracts deployed before this change (R7, R9.1) execute at the threshold vote and have no `execute`. `testnet/DevGovernance.sol` has no delay and deploys only on chain id 31337. Operator commands: `testnet/execute-governance-proposal.ps1` executes, checks or cancels a queued proposal.
+
 ## BatchOperations (`BatchOperations.sol`)
 
 Gas-batched package submissions and reward claims. Intended for publishers who stake CREG and use an **authorized submit relay**.

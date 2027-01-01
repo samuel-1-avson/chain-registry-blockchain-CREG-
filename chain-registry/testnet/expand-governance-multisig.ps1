@@ -10,6 +10,8 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $scriptDir
 Set-Location $repoRoot
+. (Join-Path $scriptDir "governance-proposal.ps1")
+$queuedProposals = @()
 
 $env:FOUNDRY_DISABLE_NIGHTLY_WARNING = "1"
 $toolsCast = Join-Path $scriptDir ".tools\foundry\cast.exe"
@@ -87,8 +89,10 @@ function Submit-And-Vote {
     Write-Host "  -> Proposal #$propId submitted. Voting with Authority..." -ForegroundColor DarkGray
     
     Send-Tx "vote(uint256,bool)" @($propId.ToString(), "true") | Out-Null
-    Write-Host "  -> Vote cast & executed for Proposal #$propId!" -ForegroundColor Green
     Start-Sleep -Seconds 3
+    if (-not (Write-GovernanceOutcome -Cast $cast -Governance $GovAddr -ProposalId $propId -RpcUrl $RpcUrl)) {
+        $script:queuedProposals += $propId
+    }
 }
 
 $curThresholdRaw = Call-Contract "threshold()(uint256)"
@@ -130,6 +134,13 @@ if ($curThreshold -lt 2) {
     Submit-And-Vote -Target $GovAddr -Calldata $calldataThresh -Description "Set Multi-Sig Threshold to 2-of-3"
 } else {
     Write-Host "Threshold is already $curThreshold." -ForegroundColor Green
+}
+
+if ($queuedProposals.Count -gt 0) {
+    Write-Host ""
+    Write-Host "Still a 1-of-1 multisig: proposals #$($queuedProposals -join ', #') wait for the execution delay." -ForegroundColor Yellow
+    Write-Host "Execute them in that order, then run this script again to verify. Running it earlier submits duplicates."
+    exit 0
 }
 
 # Final Verification

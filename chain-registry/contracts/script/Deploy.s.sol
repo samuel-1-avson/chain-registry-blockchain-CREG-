@@ -12,6 +12,7 @@ import "../ZKVerifier.sol";
 import "../CregToken.sol";
 import "../ValidatorRewards.sol";
 import "../PinningRewards.sol";
+import "../testnet/DevGovernance.sol";
 import "../testnet/DevZKVerifier.sol";
 
 /// @notice Deploys the full chain-registry contract suite.
@@ -45,7 +46,9 @@ contract DeployChainRegistry is Script {
 
         vm.startBroadcast(deployerKey);
 
-        governance = new Governance(signers, threshold);
+        // Anvil only (see the chain check below): no execution delay, so this one
+        // script run can also admit the first validator.
+        governance = new DevGovernance(signers, threshold);
         reputation = new Reputation(address(governance));
         vrf        = new VRF(address(1), bytes32(0), 0, address(governance));
 
@@ -142,10 +145,10 @@ contract DeployChainRegistry is Script {
     ///         consensus-based admission has a non-empty active set to bootstrap from.
     /// @dev    Without this, a fresh testnet chain has zero active validators, and
     ///         approveByConsensus requires >=2/3 of the active set to sign, which is
-    ///         unreachable. We use the emergency governance path here (threshold=1 on
-    ///         testnet auto-executes on first vote) and leave the path enabled so ops
-    ///         can recover if the seeded validator ever goes offline. Skipped if the
-    ///         bridge signer is unset or equals the deployer.
+    ///         unreachable. We use the emergency governance path here (threshold=1, and
+    ///         DevGovernance has no delay) and leave the path enabled so ops can recover
+    ///         if the seeded validator ever goes offline. Skipped if the bridge signer is
+    ///         unset or equals the deployer.
     function _seedFirstValidator(uint256 deployerKey, address deployer) internal {
         uint256 bridgeKey;
         try vm.envUint("CREG_BRIDGE_KEY") returns (uint256 k) {
@@ -180,6 +183,7 @@ contract DeployChainRegistry is Script {
             "genesis: seed first validator via emergency governance"
         );
         governance.vote(proposalId, true);
+        governance.execute(proposalId);
         vm.stopBroadcast();
 
         console.log("Genesis validator seeded:", bridgeSigner);

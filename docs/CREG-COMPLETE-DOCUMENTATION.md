@@ -1013,7 +1013,7 @@ On 2026-09-29 the treasury sent 92,000 tCREG to the faucet (on top of the earlie
 | Treasury balance | One EOA (≈ 19.9 million tCREG after the faucet top-up; verify on-chain) |
 | Staking contract `owner` | The **deployer EOA** — not the multisig |
 | PinningRewards admin and verifier roles | The deployer EOA |
-| Governance delay | **None.** Approved proposals execute immediately (no timelock) |
+| Governance delay | **None** on the deployed contract: approved proposals execute immediately. A 48-hour delay is in the source **[BUILT]** and needs a contract migration |
 
 A 2-of-3 pair of Governance signers can therefore mint up to the cap, and one EOA controls the existing balance and several economic settings. This is acceptable for a maintainer-run testnet and must be fixed before mainnet.
 
@@ -1036,7 +1036,7 @@ A 2-of-3 pair of Governance signers can therefore mint up to the cap, and one EO
 
 1. Publish a real allocation and custody policy: separate wallets or vesting contracts, signers, spending limits, reporting.
 2. Ship reward contract v2: one payout per `(chain, finalized package, finalization hash)`, bounded inputs, exact pre-funding, durable dispatcher in the node.
-3. Wire and prove equivocation slashing; add a governance **timelock**; transfer Staking ownership to Governance.
+3. Wire and prove equivocation slashing; deploy the governance **execution delay** (built, not deployed); transfer Staking ownership to Governance.
 4. Model security budget: validator costs, expected package volume, treasury runway, abuse cases.
 5. Decide whether burning should reopen mint headroom (a cumulative cap needs a new token version).
 6. External audit of token, staking, registry, rewards and governance, and a legal review of any distribution.
@@ -1087,7 +1087,7 @@ Proof-of-concept tests confirmed three bugs; fixes are in the working tree but *
 | AUD-08 | Slash-pool shares are computed from a shrinking pool (order-dependent payouts; can block the next epoch) | Epoch snapshot with carry-over |
 | AUD-09 | A publisher who self-revokes gets the bond released without a slash | Bond stays reserved for the 30-day window |
 
-Other open items: no governance timelock; an emergency admission path that remains enabled; silent `try/catch` blocks hide accounting failures in `Registry`.
+Other open items: the governance execution delay is built but not deployed; an emergency admission path that remains enabled; silent `try/catch` blocks hide accounting failures in `Registry`.
 
 ---
 
@@ -1460,7 +1460,7 @@ Pinners keep package bytes available on IPFS (content addressing proves bytes ar
 
 ### 12.4 Governance signer
 
-Three signers control the 2-of-3 `Governance` contract: submit, vote and execute proposals such as parameter changes, emergency pause and token mints. There is currently **no timelock**, so signer key hygiene is critical. See §14.
+Three signers control the 2-of-3 `Governance` contract: submit, vote and execute proposals such as parameter changes, emergency pause and token mints. The deployed contract has **no execution delay**, so signer key hygiene is critical. See §14.
 
 ### 12.5 Service operators
 
@@ -1503,7 +1503,7 @@ The **faucet** (PostgreSQL-backed, fail-closed, reconciles against Sepolia trans
 
 - **Single-operator control** — all validators belong to one party, so this is not yet independent BFT.
 - **Scanner depth** — rule-and-hash detection; limited threat intel (a 100-record MalwareBazaar sample); false positives on popular packages; novel malware can pass.
-- **Governance immediacy** — no timelock; any two compromised signers act at once.
+- **Governance immediacy** — the deployed contract has no execution delay; any two compromised signers act at once. The delay that is built gives 48 hours of warning, but two signers of three still decide.
 - **Economic enforcement** — no slashing, rewards or fees in operation.
 - **External audit** — contracts, consensus and sandbox have not had an independent review.
 - **Hardening gaps** — one shared operator API key; permissive CORS on faucet and relayer; the dependency audit in CI is advisory only. (Ed25519 consensus signatures are now verified with `verify_strict` in source, which rejects weak keys; this is not yet deployed, and a mixed fleet only disagrees on signatures honest signers never produce.)
@@ -1514,14 +1514,14 @@ The **faucet** (PostgreSQL-backed, fail-closed, reconciles against Sepolia trans
 
 | Aspect | Today |
 |---|---|
-| **Structure** | `Governance.sol`: 2-of-3 multisig; submit → vote → execute |
+| **Structure** | `Governance.sol`: 2-of-3 multisig; submit → vote → execute (the vote that reaches the threshold executes) |
 | **Powers** | Token mint, minimum stakes, slashing, revocation, emergency pause and (while enabled) emergency validator admission |
 | **Validator admission** | Mechanical via `approveByConsensus` (two-thirds of active validators); governance emergency path still enabled on R7 |
-| **Delay** | None — approved proposals execute immediately |
+| **Delay** | None on the deployed contract — approved proposals execute immediately. **[BUILT]**: 48 hours, with cancellation by as many signers as approve and a 14-day expiry; see [the governance model](./governance/GOVERNANCE_MODEL.md) |
 | **Other owners** | `Staking.owner` and PinningRewards admin and verifier roles are the deployer EOA |
 | **Off-chain** | Operators coordinate through GitHub and the operator channels; chain-spec updates are re-signed |
 
-**Principles for maturing governance** (from the roadmap): add an execution delay with a cancel path; disable the emergency admission path once consensus admission is proven end to end; move all owner roles to the multisig (or a successor); separate signer custody across independent people; publish a proposal and incident process.
+**Principles for maturing governance** (from the roadmap): deploy the execution delay and its cancel path; disable the emergency admission path once consensus admission is proven end to end; move all owner roles to the multisig (or a successor); separate signer custody across independent people; publish a proposal and incident process.
 
 ---
 

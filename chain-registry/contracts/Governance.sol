@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+/// @dev The one Registry call that skips the timelock.
+interface IEmergencyRevocation {
+    function emergencyRevokePackage(string calldata canonical, string calldata reason, uint8 severity)
+        external;
+}
+
 /// @title Governance
 /// @notice CANONICAL governance contract — M-of-N multisig for the chain registry.
 /// @dev This is the ACTIVE governance contract used by Registry.sol and Staking.sol.
-///      Proposals are submitted, voted on by signers, and executed
-///      automatically once the approval threshold is met.
+///      Signers submit and vote on proposals. A proposal that reaches the approval
+///      threshold is queued, and a signer can execute it once `timelockDelay` has
+///      passed. While it waits, as many signers as approve it can cancel it.
+///      Emergency pause, unpause and package revocation do not wait.
 ///      This prevents any single entity from controlling the registry.
 ///
 ///      See GovernanceV2.sol for the planned token-based governance upgrade
@@ -22,7 +30,9 @@ contract Governance {
 
     // ── Structs ───────────────────────────────────────────────────────────────
 
-    enum ProposalStatus { Pending, Executed, Cancelled }
+    /// @dev Nodes and explorers decode these numbers from deployed contracts:
+    ///      only ever append.
+    enum ProposalStatus { Pending, Executed, Cancelled, Queued }
     enum SystemStatus { Active, Paused }
 
     struct Proposal {
@@ -36,6 +46,9 @@ contract Governance {
         uint256 rejectionCount;
         mapping(address => bool) voted;
         mapping(address => bool) approval;
+        uint256 executeAfter;    // Set when queued; 0 if the proposal never waited
+        uint256 cancelVoteCount;
+        mapping(address => bool) cancelVoted;
     }
 
     // ── Storage ───────────────────────────────────────────────────────────────
@@ -45,6 +58,20 @@ contract Governance {
     uint256 public threshold;            // Minimum approvals to execute
     uint256 public proposalCount;
     uint256 public votingPeriod;         // Seconds proposals are open
+
+    /// @notice Shortest possible wait between approval and execution.
+    uint256 public constant MIN_TIMELOCK_DELAY = 48 hours;
+
+    /// @notice Longest possible wait. With the 3-day vote it still ends before
+    ///         Staking.APPLICATION_TIMEOUT (7 days), so governance can approve a
+    ///         validator before the application expires.
+    uint256 public constant MAX_TIMELOCK_DELAY = 3 days;
+
+    /// @notice How long an approved proposal stays executable after its delay.
+    uint256 public constant EXECUTION_GRACE_PERIOD = 14 days;
+
+    /// @notice Seconds an approved proposal waits before it can be executed.
+    uint256 public timelockDelay;
 
     mapping(uint256 => Proposal) private _proposals;
 
@@ -94,11 +121,14 @@ contract Governance {
 
     event ProposalSubmitted(uint256 indexed id, address indexed proposer, string description);
     event ProposalVoted    (uint256 indexed id, address indexed signer, bool approved);
+    event ProposalQueued   (uint256 indexed id, uint256 executeAfter);
     event ProposalExecuted (uint256 indexed id);
+    event ProposalCancelVoted(uint256 indexed id, address indexed signer, uint256 cancelVotes);
     event ProposalCancelled(uint256 indexed id);
     event SignerAdded      (address indexed signer);
     event SignerRemoved    (address indexed signer);
     event ThresholdUpdated (uint256 newThreshold);
+    event TimelockDelayUpdated(uint256 newDelay);
     event EmergencyPaused  (address indexed triggeredBy, string reason, uint256 timestamp);
     event EmergencyUnpaused(address indexed triggeredBy, uint256 timestamp);
     event PauseRequestOpened   (address indexed opener, string reason, uint256 openedAt);
@@ -110,6 +140,9 @@ contract Governance {
     error NotSigner();
     error AlreadyVoted();
     error ProposalNotPending();
+    error ProposalNotQueued();
+    error TimelockNotElapsed(uint256 executeAfter);
+    error ProposalExpired();
     error ThresholdNotMet(uint256 got, uint256 required);
     error VotingPeriodExpired();
     error ExecutionFailed();
@@ -136,6 +169,7 @@ contract Governance {
         }
         threshold    = _threshold;
         votingPeriod = 3 days;
+        timelockDelay = MIN_TIMELOCK_DELAY;
         systemStatus = SystemStatus.Active;
     }
 
@@ -372,24 +406,84 @@ contract Governance {
 
         emit ProposalVoted(id, msg.sender, approve);
 
-        // Auto-execute once threshold is met.
         if (p.approvalCount >= threshold) {
-            _execute(id);
+            if (_isEmergencyAction(p.target, p.callData)) {
+                _execute(id);
+            } else {
+                p.status       = ProposalStatus.Queued;
+                p.executeAfter = block.timestamp + timelockDelay;
+                emit ProposalQueued(id, p.executeAfter);
+            }
         }
     }
 
-    /// @notice Cancel a proposal (only if voting period has expired and threshold not met).
+    /// @notice Execute an approved proposal once its delay has passed.
+    /// @dev Signers only, as before the delay existed: whoever executes picks the
+    ///      moment and the gas, and that should not be the person a proposal is
+    ///      about. A failed execution reverts, so the proposal stays queued and can
+    ///      be tried again until it expires.
+    function execute(uint256 id) external nonReentrant {
+        if (!isSigner[msg.sender]) revert NotSigner();
+
+        Proposal storage p = _proposals[id];
+        if (p.status != ProposalStatus.Queued) revert ProposalNotQueued();
+        if (block.timestamp < p.executeAfter) revert TimelockNotElapsed(p.executeAfter);
+        if (block.timestamp > p.executeAfter + EXECUTION_GRACE_PERIOD) revert ProposalExpired();
+
+        _execute(id);
+    }
+
+    /// @notice Vote to cancel a queued proposal.
+    /// @dev Needs as many signers as an approval, so one hostile signer cannot
+    ///      block governance. Signers who approved the proposal can vote to cancel it.
+    function voteCancel(uint256 id) external {
+        if (!isSigner[msg.sender]) revert NotSigner();
+
+        Proposal storage p = _proposals[id];
+        if (p.status != ProposalStatus.Queued) revert ProposalNotQueued();
+        if (p.cancelVoted[msg.sender]) revert AlreadyVoted();
+
+        p.cancelVoted[msg.sender] = true;
+        p.cancelVoteCount++;
+        emit ProposalCancelVoted(id, msg.sender, p.cancelVoteCount);
+
+        if (p.cancelVoteCount >= threshold) {
+            p.status = ProposalStatus.Cancelled;
+            emit ProposalCancelled(id);
+        }
+    }
+
+    /// @notice Cancel a proposal that ran out of time: the vote ended without
+    ///         reaching the threshold, or nobody executed it before it expired.
     function cancel(uint256 id) external {
         if (!isSigner[msg.sender]) revert NotSigner();
         Proposal storage p = _proposals[id];
-        if (p.status != ProposalStatus.Pending) revert ProposalNotPending();
-        if (block.timestamp <= p.submittedAt + votingPeriod) revert ProposalNotExpired();
+
+        uint256 deadline;
+        if (p.status == ProposalStatus.Pending) {
+            deadline = p.submittedAt + votingPeriod;
+        } else if (p.status == ProposalStatus.Queued) {
+            deadline = p.executeAfter + EXECUTION_GRACE_PERIOD;
+        } else {
+            revert ProposalNotPending();
+        }
+        if (block.timestamp <= deadline) revert ProposalNotExpired();
 
         p.status = ProposalStatus.Cancelled;
         emit ProposalCancelled(id);
     }
 
     // ── Internal ──────────────────────────────────────────────────────────────
+
+    /// @dev Calls that run as soon as they are approved. Both only contain an
+    ///      incident: neither can change rules, signers or balances other than the
+    ///      slash that comes with a revocation. The Registry address is not known
+    ///      here, so the revocation is recognised by its selector.
+    function _isEmergencyAction(address target, bytes memory callData) internal view returns (bool) {
+        bytes4 selector = bytes4(callData);
+        return (target == address(this) && selector == this.emergencyUnpause.selector)
+            || selector == IEmergencyRevocation.emergencyRevokePackage.selector;
+    }
 
     function _execute(uint256 id) internal {
         Proposal storage p = _proposals[id];
@@ -441,6 +535,17 @@ contract Governance {
         emit ThresholdUpdated(newThreshold);
     }
 
+    /// @notice Change the delay for proposals approved from now on.
+    function updateTimelockDelay(uint256 newDelay) external {
+        require(msg.sender == address(this), "Only via governance proposal");
+        require(
+            newDelay >= MIN_TIMELOCK_DELAY && newDelay <= MAX_TIMELOCK_DELAY,
+            "Invalid timelock delay"
+        );
+        timelockDelay = newDelay;
+        emit TimelockDelayUpdated(newDelay);
+    }
+
     // ── Views ─────────────────────────────────────────────────────────────────
 
     function getProposal(uint256 id) external view returns (
@@ -453,6 +558,21 @@ contract Governance {
     ) {
         Proposal storage p = _proposals[id];
         return (p.target, p.description, p.submittedAt, p.status, p.approvalCount, p.rejectionCount);
+    }
+
+    /// @notice When a queued proposal can be executed, and who wants it cancelled.
+    /// @return executeAfter Earliest execution time, or 0 if it was never queued
+    /// @return expiresAt    Last moment it can be executed, or 0 if it was never queued
+    /// @return cancelVotes  Signers who voted to cancel it
+    function getQueue(uint256 id) external view returns (
+        uint256 executeAfter,
+        uint256 expiresAt,
+        uint256 cancelVotes
+    ) {
+        Proposal storage p = _proposals[id];
+        executeAfter = p.executeAfter;
+        expiresAt    = executeAfter == 0 ? 0 : executeAfter + EXECUTION_GRACE_PERIOD;
+        cancelVotes  = p.cancelVoteCount;
     }
 
     function signerCount() external view returns (uint256) {

@@ -764,9 +764,18 @@ contract RegistryTest is Test {
         (,,,Governance.ProposalStatus status,,) = governance.getProposal(id);
         assertEq(uint(status), uint(Governance.ProposalStatus.Pending));
 
-        // Bob votes — threshold met, auto-executes.
+        // Bob votes — threshold met, but the change still has to wait.
+        uint8 quorumBefore = registry.quorumPct();
         vm.prank(bob);
         governance.vote(id, true);
+
+        (,,,status,,) = governance.getProposal(id);
+        assertEq(uint(status), uint(Governance.ProposalStatus.Queued));
+        assertEq(registry.quorumPct(), quorumBefore);
+
+        vm.warp(block.timestamp + governance.timelockDelay());
+        vm.prank(alice);
+        governance.execute(id);
 
         (,,,status,,) = governance.getProposal(id);
         assertEq(uint(status), uint(Governance.ProposalStatus.Executed));

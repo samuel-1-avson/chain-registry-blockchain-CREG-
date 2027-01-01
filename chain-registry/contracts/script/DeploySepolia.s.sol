@@ -179,7 +179,17 @@ contract DeploySepolia is Script {
         governance.vote(proposalId, true);
         vm.stopBroadcast();
 
-        console.log("Genesis validator seeded:", bridgeSigner);
+        console.log("Genesis validator applied, not active yet:", bridgeSigner);
+        _logQueued(proposalId);
+    }
+
+    /// @dev Approval only queues a proposal. Say so, or the operator reads the end
+    ///      of this script as "done" and the change is never executed.
+    function _logQueued(uint256 proposalId) internal view {
+        (uint256 executeAfter, uint256 expiresAt,) = governance.getQueue(proposalId);
+        console.log("  Queued as Governance proposal:", proposalId);
+        console.log("  A signer must call execute() after unix time:", executeAfter);
+        console.log("  and before:", expiresAt);
     }
 
     /// @dev ISSUE-008: enable finalize relay allowlist on testnet so only the chain
@@ -231,8 +241,10 @@ contract DeploySepolia is Script {
 
         vm.stopBroadcast();
 
-        console.log("Finalize relay authorized:", relay);
-        console.log("enforceFinalizeRelays: true");
+        console.log("Finalize relay approved, not authorized yet:", relay);
+        _logQueued(authId);
+        console.log("Relay allowlist enforcement approved (already the deploy default)");
+        _logQueued(enforceId);
     }
 
     function _writeManifest(address deployer) internal {

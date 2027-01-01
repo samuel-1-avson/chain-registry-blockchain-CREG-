@@ -12,6 +12,7 @@ import "../ZKVerifier.sol";
 import "../CregToken.sol";
 import "../ValidatorRewards.sol";
 import "../PinningRewards.sol";
+import "../testnet/DevGovernance.sol";
 
 contract DeployAnvil is Script {
     uint256 internal constant GENESIS_VALIDATOR_STAKE = 1000 ether;
@@ -27,7 +28,7 @@ contract DeployAnvil is Script {
 
         vm.startBroadcast(deployerKey);
 
-        Governance governance = new Governance(
+        Governance governance = new DevGovernance(
             _makeSigners(deployer), threshold
         );
         Reputation reputation = new Reputation(address(governance));

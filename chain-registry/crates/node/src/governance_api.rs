@@ -7,6 +7,11 @@
 // POST: missing operator ACL is 401/503 at the private-API middleware. Missing
 // CREG_GOVERNANCE_KEY is HTTP 503 (not CREG_BRIDGE_KEY). This node does not
 // expose write routes on /v1/public or the legacy GET path.
+//
+// Two contract generations are supported. Current contracts queue an approved
+// proposal and need a separate execute() after a delay. The ones deployed for
+// R7 and R9.1 cannot be upgraded: they execute at the last approval vote and
+// never report a queued proposal.
 
 use alloy::network::EthereumWallet;
 use alloy::primitives::{Address, Bytes, B256, U256};
@@ -15,7 +20,7 @@ use alloy::rpc::types::Filter;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::sol_types::SolEvent;
-use alloy::transports::Transport;
+use alloy::transports::{RpcError, Transport};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -55,6 +60,19 @@ sol!(
             string calldata description
         ) external returns (uint256 id);
         function vote(uint256 id, bool approve) external;
+
+        // Not on contracts that predate the execution delay.
+        function timelockDelay() external view returns (uint256 _0);
+        function getQueue(uint256 id) external view returns (
+            uint256 executeAfter,
+            uint256 expiresAt,
+            uint256 cancelVotes
+        );
+        function execute(uint256 id) external;
+        error TimelockNotElapsed(uint256 executeAfter);
+        error ProposalExpired();
+        error ExecutionFailed();
+
         event ProposalSubmitted(uint256 indexed id, address indexed proposer, string description);
     }
 );
@@ -78,6 +96,12 @@ pub struct GovernanceProposalView {
     pub quorum: u64,
     pub submitted_at: u64,
     pub created_at: String,
+    /// Unix time from which a queued proposal can be executed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execute_after: Option<u64>,
+    /// Unix time after which a queued proposal can no longer be executed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,11 +150,18 @@ struct GovernanceWriteErrorBody {
     message: Option<String>,
 }
 
+// Governance.sol ProposalStatus.
+const PENDING: u8 = 0;
+const EXECUTED: u8 = 1;
+const CANCELLED: u8 = 2;
+const QUEUED: u8 = 3;
+
 pub fn proposal_status_label(status: u8) -> &'static str {
     match status {
-        0 => "active",
-        1 => "executed",
-        2 => "cancelled",
+        PENDING => "active",
+        EXECUTED => "executed",
+        CANCELLED => "cancelled",
+        QUEUED => "queued",
         _ => "unknown",
     }
 }
@@ -543,7 +574,17 @@ async fn send_governance_tx(
             })
         }
         WriteAction::Vote { id, approve } => {
-            require_pending_proposal(&contract, id).await?;
+            let status = read_proposal_status(&contract, id).await?;
+            if status != PENDING {
+                return Err(not_open_for_votes(id, status));
+            }
+            let execution = if !approve {
+                None
+            } else if has_execution_delay(&contract).await? {
+                Some("queued_on_threshold".to_string())
+            } else {
+                Some("automatic_on_threshold".to_string())
+            };
             let tx_hash = contract
                 .vote(U256::from(id), approve)
                 .send()
@@ -558,11 +599,54 @@ async fn send_governance_tx(
                 tx_hash: format!("{tx_hash:#x}"),
                 proposal_id: Some(id),
                 approved: Some(approve),
-                execution: approve.then(|| "automatic_on_threshold".to_string()),
+                execution,
             })
         }
         WriteAction::Execute { id } => {
-            require_pending_proposal(&contract, id).await?;
+            let status = read_proposal_status(&contract, id).await?;
+            if status == QUEUED {
+                let execute = contract.execute(U256::from(id)).from(signer_addr);
+                // Ask first: a refusal then costs no gas and says why.
+                execute
+                    .call()
+                    .await
+                    .map_err(|err| execution_refused(id, err))?;
+                let receipt = execute
+                    .send()
+                    .await
+                    .map_err(l1_rejected)?
+                    .get_receipt()
+                    .await
+                    .map_err(l1_unavailable)?;
+                if !receipt.status() {
+                    return Err(write_error(
+                        StatusCode::CONFLICT,
+                        "proposal_execution_failed",
+                        format!(
+                            "transaction {:#x} to execute proposal {id} failed",
+                            receipt.transaction_hash
+                        ),
+                    ));
+                }
+                return Ok(GovernanceWriteBody {
+                    action: "execute".into(),
+                    signer: format!("{signer_addr:#x}"),
+                    tx_hash: format!("{:#x}", receipt.transaction_hash),
+                    proposal_id: Some(id),
+                    approved: None,
+                    execution: Some("executed".into()),
+                });
+            }
+            if status != PENDING {
+                return Err(not_open_for_votes(id, status));
+            }
+            if has_execution_delay(&contract).await? {
+                return Err(write_error(
+                    StatusCode::CONFLICT,
+                    "proposal_not_approved",
+                    format!("proposal {id} does not have enough approvals yet; vote on it first"),
+                ));
+            }
             let tx_hash = contract
                 .vote(U256::from(id), true)
                 .send()
@@ -578,7 +662,7 @@ async fn send_governance_tx(
                 proposal_id: Some(id),
                 approved: Some(true),
                 execution: Some(
-                    "Governance.sol has no public execute(); this approval vote auto-executes when threshold is met."
+                    "This Governance.sol has no execute(); this approval vote auto-executes when threshold is met."
                         .into(),
                 ),
             })
@@ -587,10 +671,10 @@ async fn send_governance_tx(
 }
 
 #[allow(clippy::result_large_err)]
-async fn require_pending_proposal<T, P>(
+async fn read_proposal_status<T, P>(
     contract: &IGovernance::IGovernanceInstance<T, P>,
     id: u64,
-) -> Result<(), Response>
+) -> Result<u8, Response>
 where
     T: Transport + Clone,
     P: Provider<T>,
@@ -614,24 +698,80 @@ where
         .call()
         .await
         .map_err(l1_unavailable)?;
-    match proposal.status {
-        0 => Ok(()),
-        1 => Err(write_error(
+    Ok(proposal.status)
+}
+
+fn not_open_for_votes(id: u64, status: u8) -> Response {
+    match status {
+        EXECUTED => write_error(
             StatusCode::CONFLICT,
             "proposal_already_executed",
             format!("proposal {id} is already executed"),
-        )),
-        2 => Err(write_error(
+        ),
+        CANCELLED => write_error(
             StatusCode::CONFLICT,
             "proposal_cancelled",
             format!("proposal {id} is cancelled"),
-        )),
-        other => Err(write_error(
+        ),
+        QUEUED => write_error(
+            StatusCode::CONFLICT,
+            "proposal_already_approved",
+            format!("proposal {id} is approved and waiting to be executed"),
+        ),
+        other => write_error(
             StatusCode::BAD_REQUEST,
             "proposal_not_pending",
             format!("proposal {id} has unknown status {other}"),
-        )),
+        ),
     }
+}
+
+/// Whether the contract queues approved proposals. Only a revert proves that it
+/// does not: any other failure says nothing about the contract.
+#[allow(clippy::result_large_err)]
+async fn has_execution_delay<T, P>(
+    contract: &IGovernance::IGovernanceInstance<T, P>,
+) -> Result<bool, Response>
+where
+    T: Transport + Clone,
+    P: Provider<T>,
+{
+    match contract.timelockDelay().call().await {
+        Ok(_) => Ok(true),
+        Err(alloy::contract::Error::TransportError(RpcError::ErrorResp(err)))
+            if err.message.contains("revert") =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(l1_unavailable(err)),
+    }
+}
+
+fn execution_refused(id: u64, err: alloy::contract::Error) -> Response {
+    use IGovernance::IGovernanceErrors as Refusal;
+
+    let alloy::contract::Error::TransportError(RpcError::ErrorResp(response)) = &err else {
+        return l1_unavailable(err);
+    };
+    let (error, message) = match response.as_decoded_error::<Refusal>(true) {
+        Some(Refusal::TimelockNotElapsed(refusal)) => (
+            "proposal_timelocked",
+            format!(
+                "proposal {id} can be executed from {}",
+                rfc3339_from_unix(refusal.executeAfter.saturating_to())
+            ),
+        ),
+        Some(Refusal::ProposalExpired(_)) => (
+            "proposal_expired",
+            format!("proposal {id} expired before it was executed; submit it again"),
+        ),
+        Some(Refusal::ExecutionFailed(_)) => (
+            "proposal_execution_failed",
+            format!("the call that proposal {id} makes failed; it stays queued"),
+        ),
+        None => return l1_rejected(err),
+    };
+    write_error(StatusCode::CONFLICT, error, message)
 }
 
 fn l1_unavailable(err: impl ToString) -> Response {
@@ -690,6 +830,15 @@ async fn fetch_l1_proposals(
     for id in ids {
         let p = contract.getProposal(U256::from(id)).call().await?;
         let submitted_at = p.submittedAt.to::<u64>();
+        let (execute_after, expires_at) = if p.status == QUEUED {
+            let queue = contract.getQueue(U256::from(id)).call().await?;
+            (
+                Some(queue.executeAfter.to::<u64>()),
+                Some(queue.expiresAt.to::<u64>()),
+            )
+        } else {
+            (None, None)
+        };
         proposals.push(GovernanceProposalView {
             id,
             title: proposal_title(&p.description),
@@ -702,6 +851,8 @@ async fn fetch_l1_proposals(
             quorum,
             submitted_at,
             created_at: rfc3339_from_unix(submitted_at),
+            execute_after,
+            expires_at,
         });
     }
 
@@ -758,6 +909,7 @@ mod tests {
         assert_eq!(proposal_status_label(0), "active");
         assert_eq!(proposal_status_label(1), "executed");
         assert_eq!(proposal_status_label(2), "cancelled");
+        assert_eq!(proposal_status_label(3), "queued");
         assert_eq!(proposal_status_label(9), "unknown");
     }
 

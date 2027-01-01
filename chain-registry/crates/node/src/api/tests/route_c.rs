@@ -630,11 +630,11 @@ async fn governance_proposals_l1_error_returns_503_not_501() -> anyhow::Result<(
 }
 
 // Anvil account #0 — valid secp256k1 material for signer-parse tests only.
-const TEST_GOVERNANCE_KEY: &str =
+pub(super) const TEST_GOVERNANCE_KEY: &str =
     "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 const GOVERNANCE_SUBMIT_BODY: &str = r#"{"target":"0x1111111111111111111111111111111111111111","calldata":"0x","description":"test proposal"}"#;
 
-async fn governance_write_app(
+pub(super) async fn governance_write_app(
     state: SharedState,
     p2p_handle: crate::p2p::P2PHandle,
     tx_sender: FinalizedTxSender,
