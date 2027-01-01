@@ -93,15 +93,18 @@ impl ForcedInclusionTracker {
     }
 
     /// Return all transactions that have exceeded the forced-inclusion
-    /// deadline at the given block height.
+    /// deadline at the given block height, the longest waiting first.
     pub fn forced_transactions(&self, current_height: u64) -> Vec<&PendingTransaction> {
-        self.pending
+        let mut forced: Vec<&PendingTransaction> = self
+            .pending
             .values()
             .filter(|tx| {
                 current_height.saturating_sub(tx.submitted_at_height)
                     >= forced_inclusion_block_delay()
             })
-            .collect()
+            .collect();
+        forced.sort_by_key(|tx| (tx.submitted_at_height, &tx.tx_hash));
+        forced
     }
 
     /// Check a newly-proposed block for censorship of forced-inclusion
@@ -112,6 +115,19 @@ impl ForcedInclusionTracker {
         block_height: u64,
         included_tx_hashes: &[String],
     ) -> Option<CensorshipEvidence> {
+        self.check_block_with_room(proposer_id, block_height, included_tx_hashes, |_| true)
+    }
+
+    /// [`Self::check_block`] for a block of limited size. An honest proposer
+    /// stops at the first overdue transaction that does not fit, so nothing is
+    /// reported if `fits` is false for any omitted one.
+    pub fn check_block_with_room(
+        &self,
+        proposer_id: &str,
+        block_height: u64,
+        included_tx_hashes: &[String],
+        fits: impl Fn(&Transaction) -> bool,
+    ) -> Option<CensorshipEvidence> {
         let forced = self.forced_transactions(block_height);
         if forced.is_empty() {
             return None;
@@ -119,15 +135,15 @@ impl ForcedInclusionTracker {
 
         let included_set: std::collections::HashSet<&String> = included_tx_hashes.iter().collect();
 
-        let omitted: Vec<String> = forced
-            .iter()
+        let omitted: Vec<&PendingTransaction> = forced
+            .into_iter()
             .filter(|tx| !included_set.contains(&tx.tx_hash))
-            .map(|tx| tx.tx_hash.clone())
             .collect();
 
-        if omitted.is_empty() {
+        if omitted.is_empty() || !omitted.iter().all(|tx| fits(&tx.transaction)) {
             return None;
         }
+        let omitted: Vec<String> = omitted.iter().map(|tx| tx.tx_hash.clone()).collect();
 
         tracing::warn!(
             "[CENSORSHIP] Proposer {} at height {} omitted {} forced-inclusion txs",
@@ -213,6 +229,40 @@ mod tests {
         assert!(evidence.is_some());
         let ev = evidence.unwrap();
         assert_eq!(ev.omitted_tx_hashes, vec![tx2_hash]);
+    }
+
+    #[test]
+    fn forced_transactions_come_oldest_first() {
+        let mut tracker = ForcedInclusionTracker::new();
+        for height in [7, 3, 9, 1, 5, 8, 2, 6, 4] {
+            tracker.submit(sample_tx(&format!("tx{height}")), height);
+        }
+        let heights: Vec<u64> = tracker
+            .forced_transactions(20)
+            .iter()
+            .map(|tx| tx.submitted_at_height)
+            .collect();
+        assert_eq!(heights, (1..=9).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_full_block_is_not_censorship() {
+        let mut tracker = ForcedInclusionTracker::new();
+        tracker.submit(sample_tx("large"), 10);
+        tracker.submit(sample_tx("small"), 11);
+        let is_small = |tx: &Transaction| {
+            tx.published_record()
+                .is_some_and(|record| record.id.name == "small")
+        };
+        // The proposer stopped at the large one, so the small one waits too.
+        assert!(tracker
+            .check_block_with_room("proposer_a", 20, &[], is_small)
+            .is_none());
+        // With room for both, leaving them out is still reported.
+        let evidence = tracker
+            .check_block_with_room("proposer_a", 20, &[], |_| true)
+            .expect("both were left out");
+        assert_eq!(evidence.omitted_tx_hashes.len(), 2);
     }
 
     #[test]

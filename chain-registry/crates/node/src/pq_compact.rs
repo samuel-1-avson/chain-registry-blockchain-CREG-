@@ -243,8 +243,11 @@ mod tests {
     /// validators: `q` votes, each with a prepared certificate holding the
     /// same `q` PREPARE signatures.
     fn hybrid_reproposal(n: usize) -> GossipMessage {
+        hybrid_reproposal_of(n, Block::genesis())
+    }
+
+    fn hybrid_reproposal_of(n: usize, block: Block) -> GossipMessage {
         let q = 2 * n / 3 + 1;
-        let block = Block::genesis();
         let prepare_signatures: Vec<BlockSignature> = (0..q)
             .map(|i| BlockSignature {
                 validator_id: format!("validator-{i}"),
@@ -258,7 +261,7 @@ mod tests {
             prepared_view: 0,
             original_view_change_certificate: Vec::new(),
             reproposal_proof: None,
-            transactions: Vec::new(),
+            transactions: block.transactions.clone(),
             prepare_signatures,
         };
         let certificate = (0..q)
@@ -302,6 +305,42 @@ mod tests {
         assert_eq!(restored_value, original_value);
         let parsed: GossipMessage = serde_json::from_slice(&restored).unwrap();
         assert!(matches!(parsed, GossipMessage::PbftRepropose { .. }));
+    }
+
+    /// The block limit must leave room for this message: if the new leader
+    /// cannot send a prepared block again, the chain stops at that height.
+    /// The transaction here shares no byte with a signature, the worst case.
+    #[test]
+    fn a_full_block_can_be_proposed_again_with_up_to_eight_validators() {
+        let full_block = |bytes: usize| {
+            let revocation = |reason: String| common::Transaction::Revoke {
+                package_canonical: "npm:full-block@1.0.0".into(),
+                reason,
+                revoked_by: "validator-1".into(),
+                evidence_hash: "ab".repeat(32),
+            };
+            let overhead = common::transaction_bytes(&revocation(String::new())).unwrap();
+            Block {
+                transactions: vec![revocation("r".repeat(bytes - overhead))],
+                ..Block::genesis()
+            }
+        };
+        let sent_bytes = |validators: usize, block: Block| {
+            let message = serde_json::to_vec(&hybrid_reproposal_of(validators, block)).unwrap();
+            compact_if_hybrid(message).len()
+        };
+        // Gossip adds the topic, the sender and its signature.
+        let limit = crate::p2p::MAX_GOSSIP_MESSAGE_BYTES - 1_024;
+        let full = full_block(common::MAX_BLOCK_BYTES);
+        full.check_limits().unwrap();
+        for validators in 4..=8 {
+            assert!(
+                sent_bytes(validators, full.clone()) <= limit,
+                "{validators} validators"
+            );
+        }
+        // With five validators, 2 MiB of transactions would not fit.
+        assert!(sent_bytes(5, full_block(2 * 1024 * 1024)) > limit);
     }
 
     #[test]

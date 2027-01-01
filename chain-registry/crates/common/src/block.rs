@@ -7,6 +7,22 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// Most transactions a block may carry.
+pub const MAX_TXS_PER_BLOCK: usize = 500;
+
+/// Most bytes the transactions of a block may take together, each measured in
+/// the encoding that [`transaction_hash`] covers.
+///
+/// Certificates are not counted: they are not part of the block hash, and
+/// honest nodes can hold different ones for the same block.
+///
+/// Every view-change vote repeats the block that was prepared, so a block that
+/// a new leader proposes again is in one gossip message quorum + 1 times. That
+/// message may take 4 MiB. 512 KiB fits with up to eight validators, whatever
+/// the transactions contain. Blocks made under a lower limit stay valid under
+/// a higher one, but not the other way round.
+pub const MAX_BLOCK_BYTES: usize = 512 * 1024;
+
 /// A single block in the package registry blockchain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
@@ -18,6 +34,25 @@ pub struct Block {
 }
 
 impl Block {
+    /// Refuse a block with more than [`MAX_TXS_PER_BLOCK`] transactions or
+    /// [`MAX_BLOCK_BYTES`] transaction bytes.
+    pub fn check_limits(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.transactions.len() <= MAX_TXS_PER_BLOCK,
+            "block carries {} transactions; the limit is {MAX_TXS_PER_BLOCK}",
+            self.transactions.len()
+        );
+        let mut bytes = 0;
+        for transaction in &self.transactions {
+            bytes += transaction_bytes(transaction)?;
+            anyhow::ensure!(
+                bytes <= MAX_BLOCK_BYTES,
+                "block transactions take more than {MAX_BLOCK_BYTES} bytes"
+            );
+        }
+        Ok(())
+    }
+
     /// Compute the block hash over the serialized header.
     pub fn hash(&self) -> String {
         // The view-change certificate authorizes the view and leader but is
@@ -423,6 +458,11 @@ impl Transaction {
     }
 }
 
+/// What a transaction counts towards [`MAX_BLOCK_BYTES`].
+pub fn transaction_bytes(tx: &Transaction) -> anyhow::Result<usize> {
+    Ok(crate::consensus_json_bytes(tx)?.len())
+}
+
 /// SHA-256 leaf hash used by both durable work and [`merkle_root`]. Phase C
 /// canonicalizes nested map keys. Ordinary builds retain the legacy encoding.
 pub fn transaction_hash(tx: &Transaction) -> String {
@@ -586,5 +626,70 @@ mod view_hash_tests {
 
         let parsed: Transaction = serde_json::from_str(&json).unwrap();
         assert_eq!(transaction_hash(&parsed), transaction_hash(&revoke));
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    fn revocation(reason_len: usize) -> Transaction {
+        Transaction::Revoke {
+            package_canonical: "npm:limit@1.0.0".into(),
+            reason: "r".repeat(reason_len),
+            revoked_by: "validator-1".into(),
+            evidence_hash: "ab".repeat(32),
+        }
+    }
+
+    fn block(transactions: Vec<Transaction>) -> Block {
+        Block {
+            transactions,
+            ..Block::genesis()
+        }
+    }
+
+    #[test]
+    fn a_block_may_carry_the_most_transactions_but_not_one_more() {
+        assert!(block(vec![revocation(1); MAX_TXS_PER_BLOCK])
+            .check_limits()
+            .is_ok());
+        let error = block(vec![revocation(1); MAX_TXS_PER_BLOCK + 1])
+            .check_limits()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("501 transactions"), "{error}");
+    }
+
+    #[test]
+    fn a_block_may_take_the_most_bytes_but_not_one_more() {
+        let overhead = transaction_bytes(&revocation(0)).unwrap();
+        let half = MAX_BLOCK_BYTES / 2 - overhead;
+        assert!(block(vec![revocation(half), revocation(half)])
+            .check_limits()
+            .is_ok());
+        let error = block(vec![revocation(half), revocation(half + 1)])
+            .check_limits()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("more than 524288 bytes"), "{error}");
+    }
+
+    /// Nodes hold different certificates for the same block, so these must not
+    /// decide whether it is valid.
+    #[test]
+    fn certificates_do_not_count_towards_the_limit() {
+        let overhead = transaction_bytes(&revocation(0)).unwrap();
+        let mut full = block(vec![revocation(MAX_BLOCK_BYTES - overhead)]);
+        full.pbft_signatures = vec![
+            BlockSignature {
+                validator_id: "validator-1".into(),
+                pubkey: "ab".repeat(32),
+                signature: "cd".repeat(64),
+                pq_signature: Some("ef".repeat(2_420)),
+            };
+            50
+        ];
+        assert!(full.check_limits().is_ok());
     }
 }
