@@ -140,6 +140,10 @@ locally available block anchors that do not match the canonical chain. A
 poisoned descendant invalidates the authenticated read; readers may not ignore
 an invalid tail merely because they requested an earlier height.
 
+A node MUST NOT sign at a height governed by a certified transition or by the
+configured checkpoint unless that validator set lists it as active. Membership
+in the bootstrap set is sufficient only while neither governs the height.
+
 Checkpoint installation is atomic. It may remove a conflicting local tail only
 after every retained descendant has been validated against the configured
 checkpoint. A failed validation MUST leave the existing history bytes

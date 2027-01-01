@@ -691,24 +691,20 @@ async fn reconcile_state_from_worker(
     // Phase C consensus history starts from the signed specification and
     // advances through quorum-signed transitions. An L1 approval can appear
     // before its certificate is installed, and once certified transitions exist
-    // they govern active membership and PBFT verification.
-    let has_certified_history = s
-        .chain
-        .tip_height()
-        .ok()
-        .and_then(|height| height.checked_add(1))
-        .and_then(|next_height| {
-            crate::validator_set_history::authenticated_at_checked(
-                &s.config.data_dir,
-                next_height,
-                &s.validator_set_bootstrap,
-            )
-            .ok()
-            .flatten()
-        })
-        .is_some();
+    // or a checkpoint is configured, they govern active membership and PBFT
+    // verification. A history that cannot be read is left alone.
+    let follows_certified_history = cfg!(feature = "phase-c-real-fleet")
+        || crate::validator_set_history::has_certified_authority(&s.config.data_dir)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    target: "validator_set_sync",
+                    %error,
+                    "cannot read the validator-set history; not applying the L1 validator set"
+                );
+                true
+            });
 
-    if cfg!(feature = "phase-c-real-fleet") || has_certified_history {
+    if follows_certified_history {
         if let Err(error) = s.refresh_runtime_validator_set_from_certified_history() {
             tracing::warn!(
                 target: "validator_set_sync",
@@ -1862,6 +1858,167 @@ mod tests {
             .unwrap();
         assert!(registration.active);
         assert!(registration.admitted_to_consensus);
+    }
+
+    /// A node whose genesis set has five validators and whose L1 view still
+    /// lists all of them, plus a certificate for height `effective` that
+    /// removes the first one. The certificate follows `previous`.
+    async fn removal_fixture(
+        effective: u64,
+        previous: Option<common::ValidatorSet>,
+    ) -> (
+        Arc<RwLock<NodeState>>,
+        TempDir,
+        WorkerState,
+        common::AuthenticatedValidatorSetSnapshot,
+    ) {
+        use crate::validator_set_history::tests::{anchored_transition, keyed_set};
+        let keys: Vec<_> = (1u8..=5)
+            .map(|seed| ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+            .collect();
+        let bootstrap = keyed_set(&keys);
+        let remaining = common::ValidatorSet::new(bootstrap.validators[1..].to_vec());
+        let (state, dir) = make_test_state(bootstrap.clone()).await.unwrap();
+        crate::validator_set_history::record(dir.path(), 0, &bootstrap).unwrap();
+        let genesis_hash = state.read().await.chain.tip_hash().unwrap();
+        let certificate = anchored_transition(
+            effective,
+            genesis_hash,
+            &previous.unwrap_or_else(|| bootstrap.clone()),
+            &remaining,
+            &keys,
+        );
+        let l1_view = WorkerState {
+            cursor: Some((12, 0)),
+            cursor_block_hash: Some("0xabc".into()),
+            observed_active: bootstrap
+                .validators
+                .iter()
+                .map(|validator| normalized_validator_key(&validator.eth_address))
+                .collect(),
+        };
+        (state, dir, l1_view, certificate)
+    }
+
+    /// Move the chain one block past genesis.
+    async fn append_block(state: &Arc<RwLock<NodeState>>) {
+        let s = state.read().await;
+        let genesis = s.chain.get_block_by_height(0).unwrap().unwrap();
+        let block = common::Block {
+            header: common::BlockHeader {
+                height: 1,
+                prev_hash: genesis.hash(),
+                merkle_root: common::merkle_root(&[]),
+                proposer_id: "v1".into(),
+                timestamp: genesis.header.timestamp + chrono::Duration::seconds(5),
+                validator_set_hash: set_hash(&s.validator_set),
+                vrf_output: None,
+                vrf_proof: None,
+                view_number: 0,
+                view_change_certificate: Vec::new(),
+                status_root: None,
+            },
+            transactions: Vec::new(),
+            pbft_signatures: Vec::new(),
+        };
+        s.chain.insert_block(&block).unwrap();
+    }
+
+    fn set_hash(set: &common::ValidatorSet) -> String {
+        common::canonical_validator_set_hash(set)
+    }
+
+    #[tokio::test]
+    async fn l1_view_cannot_overwrite_checkpointed_history() {
+        use crate::validator_set_history::{self as history, tests as fixtures};
+        // The checkpoint follows a set this node never saw, as it does after
+        // the older history was pruned.
+        let unseen = fixtures::keyed_set(
+            &(1u8..=5)
+                .map(|seed| ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+                .chain([ed25519_dalek::SigningKey::from_bytes(&[9; 32])])
+                .collect::<Vec<_>>(),
+        );
+        for configured in [true, false] {
+            let (state, dir, l1_view, checkpoint) = removal_fixture(1, Some(unseen.clone())).await;
+            append_block(&state).await;
+            fixtures::write_history(dir.path(), &[fixtures::certified_entry(&checkpoint)]);
+            let environment = configured.then(|| serde_json::to_string(&checkpoint).unwrap());
+
+            history::with_checkpoint_env_override(
+                environment,
+                reconcile_state_from_worker(Arc::clone(&state), &l1_view),
+            )
+            .await
+            .unwrap();
+
+            let entries = history::load_checked(dir.path()).unwrap();
+            assert_eq!(
+                entries.len(),
+                1,
+                "configured={configured}: the L1 view was written after the checkpoint"
+            );
+            assert!(entries[0].certificate.is_some());
+            if configured {
+                assert_eq!(
+                    set_hash(&state.read().await.validator_set),
+                    checkpoint.validator_set_hash,
+                    "the checkpoint decides who is active, not the L1 view"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn l1_view_is_not_recorded_while_a_checkpoint_is_pending() {
+        use crate::validator_set_history as history;
+        let (state, dir, mut l1_view, checkpoint) = removal_fixture(7, None).await;
+        let bootstrap = state.read().await.validator_set_bootstrap.clone();
+        let removed = normalized_validator_key(&bootstrap.validators[0].eth_address);
+        l1_view.observed_active.remove(&removed);
+
+        history::with_checkpoint_env_override(
+            Some(serde_json::to_string(&checkpoint).unwrap()),
+            reconcile_state_from_worker(Arc::clone(&state), &l1_view),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(history::load_checked(dir.path()).unwrap().len(), 1);
+        assert_eq!(
+            set_hash(&state.read().await.validator_set),
+            set_hash(&bootstrap),
+            "today's L1 view says nothing about the set at an earlier height"
+        );
+    }
+
+    #[tokio::test]
+    async fn removed_genesis_validator_is_not_activated_again() {
+        use crate::validator_set_history as history;
+        let (state, dir, _l1_view, removal) = removal_fixture(1, None).await;
+        let bootstrap = state.read().await.validator_set_bootstrap.clone();
+        history::record_authenticated(dir.path(), removal, &bootstrap, None).unwrap();
+        {
+            let mut s = state.write().await;
+            s.config.node_id = bootstrap.validators[0].id.clone();
+            s.config.validator_privkey = Some(hex::encode([1u8; 32]).into());
+            s.config.admission_auto_activate = true;
+        }
+
+        let activated = history::with_checkpoint_env_override(
+            None,
+            crate::consensus_admission::try_activate_candidate_validator(&state),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !activated,
+            "a removed genesis validator must stay an observer"
+        );
+        let s = state.read().await;
+        assert!(!s.config.is_validator);
+        assert!(s.chain.pbft_safety_journal().is_err());
     }
 
     #[tokio::test]
