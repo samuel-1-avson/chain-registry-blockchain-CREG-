@@ -18,7 +18,21 @@
 > the L1-admission background; the R7 contract addresses and `creg validator
 > onboard` flow in them do **not** apply to R9.1.
 
-For R9.1, start with [VALIDATOR_ONBOARDING_R9.md](./VALIDATOR_ONBOARDING_R9.md). This document is the legacy R7 prerequisite checklist retained for background and historical hardware/sizing guidance; the R7 L1-registration sections are not the R9.1 admission path.
+## Joining R9.1
+
+The `testnet/register-validator-identity` helper and its `.js`, `.sh` and
+`.cmd` entrypoints are retired. They exit with status 1 without reading
+credentials or submitting a registration. Disregard any earlier
+“Registration Complete” message from this helper. It could appear even
+when every submission failed.
+
+Follow the [R9.1 operator guide](./VALIDATOR_ONBOARDING_R9.md) before
+spending funds. Confirm the staking requirements for your cohort with
+the existing operators. Only a certified roster transition can admit
+your candidate to the R9.1 voting set.
+
+<details>
+<summary>Historical R7 wallet enrollment</summary>
 
 ## Guided R7 enrollment (legacy — not used for R9.1 admission)
 
@@ -37,6 +51,8 @@ Open the flow from the CREG checkout and select **Start local R7 sync**. The lau
 
 The deployed R7 image starts voting nodes from the original signed roster. The external signing path in source also accepts a prior-set quorum certificate for the node's exact identity, anchored to its local canonical chain. A voting trial requires that runtime and a coordinated certified validator-set transition. Confirm observer readiness and the transition plan before changing governance or quorum.
 
+</details>
+
 Running several nodes for the same person or organization does not create
 Byzantine fault tolerance. An operator counts as independent only when its
 governance, validator keys, host/cloud account, deployment credentials,
@@ -45,13 +61,13 @@ operator. Control-domain disclosures are retained with the onboarding record.
 
 ## 1. Admission Policy (VAL-001)
 
-A validator is admitted to the public testnet validator set when all of the following hold:
+Review these requirements with the R9.1 operators before activation.
 
 | Requirement | Threshold | How it is checked |
 | --- | --- | --- |
-| Stake | ≥ 100 tCREG staked as validator on the Sepolia Staking contract | `validator_set_sync` reads L1 state; explorer validator page |
-| Identity | EVM address + node ID + Ed25519 pubkey registered and signed | `POST /v1/validators/register` (dual signature) |
-| Consensus admission | Approved via 2-of-3 multisig governance or `approveByConsensus` | L1 event, then validator-set sync |
+| Stake | Confirm roster stake and any separate Sepolia staking requirement | Check the agreed roster entry and any required L1 receipt |
+| Identity | Fresh EVM address, node ID, Ed25519 and ML-DSA-44 public keys, and PQ binding signature | Verify the binding and match the candidate to the proposed roster |
+| Consensus admission | Quorum of the preceding validator set certifies the transition | Verify the certificate and the first block under the new roster |
 | Sandbox | Real behavioural sandbox (nsjail/gVisor/Docker). `CREG_DEV_SANDBOX=true` is **prohibited** | `/v1/runtime/config` → `sandbox_engine`, `sandbox_dev_bypass`; vote metadata |
 | Scanner profile | Scanner ruleset digest matches the fleet profile (`testnet/scanner-fleet.env`) | `creg doctor` profile digest; consensus rejects mismatched evidence |
 | Uptime | Node reachable and participating in rounds (target ≥ 95% during alpha) | Health endpoint polling, vote participation history |
@@ -66,9 +82,8 @@ Votes from nodes that do not meet the sandbox and scanner-profile requirements a
 
 - [ ] Linux host (bare metal, VM, or Docker) or Windows host with Docker Desktop.
 - [ ] Docker installed, or ability to run a release `creg-node` binary.
-- [ ] Staking CLI tool (`creg stake` or `.\testnet\stake-validator.cmd`).
 - [ ] A Sepolia RPC that can return staking logs from the R9.1 deployment onward. The reviewed observer profile uses `https://sepolia.gateway.tenderly.co`.
-- [ ] Sepolia ETH for gas and tCREG for stake (faucet: `creg testnet drip --address 0x...` or web faucet).
+- [ ] If the operators require L1 staking, arrange Sepolia ETH for gas and tCREG for the agreed stake.
 - [ ] Read [PUBLIC_TESTNET_QUICKSTART.md](./PUBLIC_TESTNET_QUICKSTART.md).
 
 Active contract addresses on Ethereum Sepolia for the R9 network (from the signed
@@ -86,36 +101,19 @@ Addresses from the retired `creg-testnet-1` network (`0x3060…7331`, `0x167A…
 
 ## 3. Keys
 
-Two distinct key types — do not mix them (see [WALLET_KEY_DERIVATION.md](./WALLET_KEY_DERIVATION.md)):
+- [ ] Follow [Phase 1 of the R9.1 guide](./VALIDATOR_ONBOARDING_R9.md) to generate a fresh Ed25519 and ML-DSA-44 pair and verify the binding to the agreed node ID and chain ID.
+- [ ] Use a separate, fresh EVM wallet. Keep all private material and backups outside the checkout and out of shell history.
 
-- [ ] **Ed25519 consensus key** — generate with `creg keygen validator --key-path ~/.creg/validator.key`. Signs votes and identity registration.
-- [ ] **secp256k1 EOA** — a normal Ethereum wallet. Holds tCREG, signs staking transactions.
-- [ ] Both keys stored outside the repo, never in shell history or compose files committed to git.
-- [ ] Backup of both keys in a secure location (loss of the Ed25519 key requires re-registration; loss of the EOA strands the stake).
+## 4. Coordinate admission
 
-## 4. Stake And Register
+- [ ] Start a non-voting candidate as described in Phase 2 of the R9.1 guide. Check that it has synced before requesting admission.
+- [ ] Share only the public identity, binding signature, agreed roster stake and public P2P endpoint with the operators.
+- [ ] Follow the [transition runbook](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md) to verify the certified roster and the first block under it. Check the candidate's own finalized vote separately.
 
-- [ ] Stake as validator:
+<details>
+<summary>Historical R7 approval procedures after L1 registration</summary>
 
-```bash
-export SEPOLIA_RPC_URL=https://sepolia.infura.io/v3/YOUR_KEY
-creg stake 100 --role validator \
-  --key-file ~/.creg/validator-eoa.key \
-  --rpc-url "$SEPOLIA_RPC_URL" \
-  --staking-addr 0x5F165997262589B80025A1D210Afcd9CFb404dAE \
-  --token-addr 0x28d9D64dC8D360Fb9f33D93E7986C5676A8750eb
-```
-
-- [ ] Register identity (binds EVM address, node ID, Ed25519 pubkey with both signatures):
-
-```bash
-# POST /v1/validators/register on a reachable node (the public API is paused).
-# See /v1/runtime/config → validator_registration_note for the exact payload.
-export CREG_NODE_URL=http://127.0.0.1:8080
-```
-
-- [ ] Coordinate with the maintainer to collect the signatures for `approveByConsensus` on the R9.1 staking contract (only if your cohort requires L1-economic admission; activation on R9.1 still needs a prior-set-certified validator-set transition).
-- [ ] Confirm membership: your address appears in the explorer validator list and `validator_set_sync_state` is healthy.
+The legacy checklist called for staking 100 tCREG and registering a dual-signed identity before seeking approval.
 
 ### Prepare a consensus approval with existing validator wallets
 
@@ -140,14 +138,16 @@ An operator can collect Sepolia approvals from the wallets that already hold act
 4. Fund the designated submitter's active validator wallet with Sepolia ETH and set `CREG_VALIDATOR_ADMISSION_PLAN` to the staged file on the participating nodes. In Docker, use a path readable inside the container, such as `/data/admission-plan.json` on the existing data mount. On restart, the nodes validate the certificate and exchange EIP-712 attestations over CREG P2P. The designated wallet simulates the exact approval call before submitting it when quorum arrives. If the CREG tip moves before submission, stage a fresh plan anchored to the new tip and reload it on the participating nodes.
 5. Verify the successful Sepolia receipt. Complete the certified validator-set transition and confirm the applicant's first vote before ending the trial.
 
+</details>
+
 ## 5. Configure The Node
 
 - [ ] Required environment:
 
 | Variable | Value |
 | --- | --- |
-| `CREG_IS_VALIDATOR` | `true` |
-| `CREG_VALIDATOR_KEY` | Ed25519 private key (hex) |
+| `CREG_IS_VALIDATOR` | `false` during candidate sync. Follow the [R9.1 guide](./VALIDATOR_ONBOARDING_R9.md) for activation. |
+| `CREG_VALIDATOR_KEY_FILE`, `CREG_VALIDATOR_PQ_KEY_FILE` | Protected files for the same Ed25519 and ML-DSA-44 identity that the operators will certify |
 | `CREG_NODE_ID` | Your registered node ID |
 | `CREG_CHAIN_ID` | `creg-r9-testnet-2026-12-21` (adopted from the signed spec) |
 | `CREG_TESTNET` | `true` |
@@ -266,7 +266,7 @@ A validator running the dev bypass produces SB012 (High) findings on every packa
 
 Operator onboarding is complete when:
 
-1. All checklist items above are checked.
+1. All applicable checklist items are checked. Exclude the historical R7 procedures.
 2. The node has participated in at least one verification round with a consensus-grade vote.
 3. Sandbox evidence (`/v1/runtime/config` output or `verify-fleet-sandbox.ps1` JSON) is archived.
 4. The independently reviewed control-domain statement, checkpoint evidence,

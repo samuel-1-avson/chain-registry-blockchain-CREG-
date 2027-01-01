@@ -1,6 +1,3 @@
 @echo off
-REM ==============================================================================
-REM Chain Registry (CREG) - Dual-Signed Validator Registration (Windows CMD)
-REM ==============================================================================
-
-node "%~dp0register-validator-identity.js" %*
+echo Validator identity registration via this helper is retired. For R9.1, follow docs/VALIDATOR_ONBOARDING_R9.md. 1>&2
+exit /b 1

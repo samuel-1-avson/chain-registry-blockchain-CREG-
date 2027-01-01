@@ -1256,6 +1256,8 @@ sequenceDiagram
 
 ## 10. Validator flow
 
+> **R9.1 operators** should follow the [R9.1 onboarding guide](./VALIDATOR_ONBOARDING_R9.md) and [certified transition runbook](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md). Confirm any separate staking requirement before spending funds. The stake and registration sequence below describes the legacy network.
+
 > **In plain words.** To run a validator you stake 100 tCREG, set up a server that can safely open untrusted software, register your keys, get admitted by the existing validators, and then keep the server healthy and honest. In return you help secure the registry; today there is no payout, because rewards are not live.
 
 > **Heads-up.** External validator onboarding is documented but **not yet rehearsed with an independent operator**, and the live set is four maintainer-run validators. Admission needs two-thirds of the *existing* validators to sign an attestation, so a new operator coordinates with them.
@@ -1312,7 +1314,7 @@ creg stake 100 --role validator \
 
 Your state becomes `Pending`. You have **7 days** to be admitted before the application expires and the stake is refunded. (Helper scripts also exist: `testnet/stake-validator.sh|.cmd`.)
 
-**Step 4 — Register your dual-signed identity.** This binds your EVM address, node ID and Ed25519 public key with both signatures and a replay-protecting nonce, via `POST /v1/validators/register` on a reachable node. The helper script is `testnet/register-validator-identity.sh` (also `.cmd` and `.js`); `GET /v1/runtime/config` shows the exact payload in `validator_registration_note`.
+**Step 4 — Legacy identity registration.** The `testnet/register-validator-identity` helper is retired. Its old completion message did not prove that a node accepted the registration.
 
 **Step 5 — Get admitted.** Active validators evaluate your application and sign attestations; any node with two thirds submits `approveByConsensus`. Governance has an emergency path, but the design goal is that no foundation key is needed. Confirm admission in the explorer's validator list.
 
