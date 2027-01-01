@@ -609,6 +609,53 @@ pub fn verification_set_at(
     verification_set_at_with_checkpoint(data_dir, height, trusted_bootstrap, checkpoint.as_ref())
 }
 
+/// The set that voted at `height`, for a vote recovered from this validator's
+/// journal at startup, or `None` when that set was pruned.
+///
+/// A node may keep only the configured checkpoint and its descendants, while
+/// its journal still holds votes for earlier heights. Those heights are
+/// decided (`height <= tip`), so the caller only has to compare the recorded
+/// value with the canonical block. Every other height needs its authority.
+pub fn recovered_vote_authority_at(
+    data_dir: &Path,
+    height: u64,
+    tip: u64,
+    trusted_bootstrap: &ValidatorSet,
+) -> Result<Option<ValidatorSet>, String> {
+    if let Some(checkpoint) = checkpoint_from_env()? {
+        if height <= tip
+            && height < checkpoint.effective_from_height
+            && starts_after_bootstrap(data_dir, trusted_bootstrap, &checkpoint)
+                .map_err(|error| format!("validator-set history unavailable: {error}"))?
+        {
+            return Ok(None);
+        }
+    }
+    verification_set_at(data_dir, height, trusted_bootstrap).map(Some)
+}
+
+/// Whether the local history holds `checkpoint` with valid descendants, but no
+/// longer the transitions that lead to it from the deployment bootstrap set.
+fn starts_after_bootstrap(
+    data_dir: &Path,
+    trusted_bootstrap: &ValidatorSet,
+    checkpoint: &AuthenticatedValidatorSetSnapshot,
+) -> anyhow::Result<bool> {
+    let at_checkpoint = authenticated_at_from_checkpoint_checked(
+        data_dir,
+        checkpoint.effective_from_height,
+        checkpoint,
+    )?;
+    let first = load_checked(data_dir)?
+        .into_iter()
+        .find_map(|entry| entry.certificate);
+    Ok(at_checkpoint.is_some()
+        && first.is_some_and(|first| {
+            first.previous_validator_set_hash
+                != common::canonical_validator_set_hash(trusted_bootstrap)
+        }))
+}
+
 /// Return the highest-height certified validator-set transition in `data_dir`.
 pub fn latest_certified_transition(
     data_dir: &Path,
@@ -1255,6 +1302,56 @@ mod tests {
         )
         .await;
         assert!(wrong_block.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pruned_node_restarts_with_votes_from_before_its_checkpoint() {
+        // Found by the R9.1 binary rehearsal: the node voted at height 3,
+        // pruned its history to the checkpoint at height 7, and then refused
+        // to start because nothing could verify its old vote.
+        let data = tempfile::tempdir().unwrap();
+        let keys: Vec<_> = (0..9).map(|_| SigningKey::generate(&mut OsRng)).collect();
+        let bootstrap = keyed_set(&keys[..4]);
+        let intermediate = keyed_set(&keys[4..8]);
+        let latest = keyed_set(&keys[4..9]);
+        let first = signed_transition(3, &bootstrap, &intermediate, &keys[..4]);
+        let checkpoint = signed_transition(7, &intermediate, &latest, &keys[4..8]);
+        let entry = |certificate: &AuthenticatedValidatorSetSnapshot| ValidatorSetSnapshot {
+            effective_from_height: certificate.effective_from_height,
+            validators: certificate.validators.clone(),
+            certificate: Some(certificate.clone()),
+        };
+        let configured = Some(serde_json::to_string(&checkpoint).unwrap());
+        let (directory, trusted) = (data.path(), &bootstrap);
+        let authority = |height, tip| {
+            with_checkpoint_env_override(configured.clone(), async move {
+                recovered_vote_authority_at(directory, height, tip, trusted)
+            })
+        };
+
+        write_history(data.path(), &[entry(&checkpoint)]);
+        assert_eq!(authority(3, 9).await.map(|set| set.is_none()), Ok(true));
+        // From the checkpoint on, and for a height that is still open, the
+        // authority is required.
+        let hash = |set: Result<Option<ValidatorSet>, String>| {
+            set.map(|set| set.map(|set| common::canonical_validator_set_hash(&set)))
+        };
+        let latest_hash = common::canonical_validator_set_hash(&latest);
+        assert_eq!(hash(authority(7, 9).await), Ok(Some(latest_hash)));
+        assert!(authority(5, 4).await.is_err());
+
+        // With the earlier history present, old votes are still verified.
+        write_history(data.path(), &[entry(&first), entry(&checkpoint)]);
+        let intermediate_hash = common::canonical_validator_set_hash(&intermediate);
+        assert_eq!(hash(authority(3, 9).await), Ok(Some(intermediate_hash)));
+
+        // Without the configured checkpoint a gap is never accepted.
+        write_history(data.path(), &[entry(&checkpoint)]);
+        let unconfigured = with_checkpoint_env_override(None, async {
+            recovered_vote_authority_at(data.path(), 3, 9, &bootstrap)
+        })
+        .await;
+        assert!(unconfigured.is_err());
     }
 
     #[test]

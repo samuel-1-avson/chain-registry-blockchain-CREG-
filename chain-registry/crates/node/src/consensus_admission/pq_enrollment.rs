@@ -1139,6 +1139,200 @@ mod tests {
         assert!(error.to_string().contains("this view"), "{error:#}");
     }
 
+    // ── Transitions and a height this node already decided ───────────────────
+    //
+    // Approvals signed with `creg validator transition sign` are made outside
+    // the node, so they take no fence. The R9.1 binary rehearsal certified
+    // such a transition for a height whose block was being committed: the node
+    // it was submitted to installed it after signing COMMIT for that block,
+    // and the others recorded it after committing the block.
+
+    /// The transition to `next` at height 2, signed by validators 1, 2 and 3
+    /// as the CLI signs it: outside the node.
+    fn offline_transition(
+        f: &Fixture,
+        next: &common::ValidatorSet,
+    ) -> common::AuthenticatedValidatorSetSnapshot {
+        common::AuthenticatedValidatorSetSnapshot {
+            schema_version: common::VALIDATOR_SNAPSHOT_SCHEMA_VERSION,
+            effective_from_height: 2,
+            previous_block_hash: f.tip_hash.clone(),
+            previous_validator_set_hash: common::canonical_validator_set_hash(&f.bootstrap),
+            validators: next.clone(),
+            validator_set_hash: common::canonical_validator_set_hash(next),
+            transition_signatures: [1, 2, 3]
+                .into_iter()
+                .map(|signer| approval(next, &f.bootstrap, &f.tip_hash, signer))
+                .collect(),
+        }
+    }
+
+    /// Prepare `block` for height 2 and sign this validator's COMMIT for it in
+    /// the durable journal, as the PBFT vote path does.
+    async fn sign_commit_at_height_two(
+        f: &Fixture,
+        (block, authority): (common::Block, consensus::ValidatorSet),
+    ) {
+        let mut s = f.state.write().await;
+        let own = key(1);
+        let genesis = s.chain.get_block_by_height(0).unwrap().unwrap().hash();
+        s.chain
+            .initialize_pbft_safety_journal_at_height(
+                &genesis,
+                "validator-1",
+                &own.public_key().to_hex(),
+                Some(1),
+            )
+            .unwrap();
+        let hash = s.pbft_engine.start_round(block, authority.clone()).unwrap();
+        let prepare = consensus::pbft::pbft_signature_message("prepare", &hash);
+        for signer in 1..=3u8 {
+            let id = format!("validator-{signer}");
+            let vote = common::BlockSignature {
+                validator_id: id.clone(),
+                pubkey: key(signer).public_key().to_hex(),
+                signature: key(signer).sign(prepare.as_bytes()).to_hex(),
+                pq_signature: None,
+            };
+            s.pbft_engine.prepare(&hash, &id, vote).unwrap();
+        }
+        let (prepared, certificate) = s.pbft_engine.prepared_certificate(&hash).unwrap();
+        let journal = s.chain.pbft_safety_journal().unwrap();
+        journal
+            .record_prepared(&prepared, &certificate, &authority, s.pbft_engine.rules())
+            .unwrap();
+        let commit = consensus::pbft::pbft_signature_message("commit", &hash);
+        journal
+            .record_decision(
+                crate::pbft_safety::PbftVotePhase::Commit,
+                2,
+                &f.tip_hash,
+                0,
+                &hash,
+                &commit,
+                &own.sign(commit.as_bytes()).to_hex(),
+                None,
+            )
+            .unwrap();
+    }
+
+    /// The hash of the set this node verifies block 2 with.
+    async fn set_hash_at_height_two(f: &Fixture) -> String {
+        let data_dir = f.state.read().await.config.data_dir.clone();
+        common::canonical_validator_set_hash(
+            &crate::validator_set_history::verification_set_at(&data_dir, 2, &f.bootstrap).unwrap(),
+        )
+    }
+
+    async fn submit(
+        f: &Fixture,
+        transition: &common::AuthenticatedValidatorSetSnapshot,
+    ) -> axum::http::StatusCode {
+        crate::api::submit_validator_set_transition(
+            axum::extract::State(f.state.clone()),
+            axum::Json(transition.clone()),
+        )
+        .await
+        .status()
+    }
+
+    #[tokio::test]
+    async fn no_path_installs_a_transition_over_a_signed_commit() {
+        let f = fixture(HashMap::new());
+        let next = enrolment(&f);
+        let transition = offline_transition(&f, &next);
+        sign_commit_at_height_two(&f, proposal(&f, &f.bootstrap)).await;
+        let current = common::canonical_validator_set_hash(&f.bootstrap);
+
+        // This validator can only accept the block it signed at height 2, and
+        // that block names the current set.
+        assert_eq!(
+            submit(&f, &transition).await,
+            axum::http::StatusCode::CONFLICT
+        );
+        assert_eq!(set_hash_at_height_two(&f).await, current);
+
+        // The peer relaying it did nothing wrong, so it is not penalized.
+        assert!(matches!(
+            crate::p2p::install_gossiped_transition(
+                &mut *f.state.write().await,
+                transition.clone(),
+                None
+            ),
+            Ok(libp2p::gossipsub::MessageAcceptance::Ignore)
+        ));
+        assert_eq!(set_hash_at_height_two(&f).await, current);
+
+        assert_eq!(
+            crate::sync::import_transition_history_through(&f.state, &[transition], 2)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(set_hash_at_height_two(&f).await, current);
+        // The round this validator signed for is still open.
+        assert!(f
+            .state
+            .read()
+            .await
+            .pbft_engine
+            .non_terminal_round_at_height(2)
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_commit_under_the_new_set_does_not_block_its_transition() {
+        let f = fixture(HashMap::new());
+        let next = enrolment(&f);
+        sign_commit_at_height_two(&f, proposal(&f, &next)).await;
+        assert_eq!(
+            submit(&f, &offline_transition(&f, &next)).await,
+            axum::http::StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            set_hash_at_height_two(&f).await,
+            common::canonical_validator_set_hash(&next)
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_records_no_transition_that_contradicts_a_committed_block() {
+        // Block 2 was committed under the current set. Recording the
+        // transition would leave it without the set that verifies it.
+        let f = fixture(HashMap::new());
+        let next = enrolment(&f);
+        let transition = offline_transition(&f, &next);
+        let (block, _) = proposal(&f, &f.bootstrap);
+        f.state.read().await.chain.insert_block(&block).unwrap();
+        assert_eq!(
+            crate::sync::import_transition_history_through(&f.state, &[transition], 3)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            set_hash_at_height_two(&f).await,
+            common::canonical_validator_set_hash(&f.bootstrap)
+        );
+
+        // With block 2 committed under the new set, the same call restores a
+        // missing history.
+        let f = fixture(HashMap::new());
+        let transition = offline_transition(&f, &next);
+        let (block, _) = proposal(&f, &next);
+        f.state.read().await.chain.insert_block(&block).unwrap();
+        assert_eq!(
+            crate::sync::import_transition_history_through(&f.state, &[transition], 3)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            set_hash_at_height_two(&f).await,
+            common::canonical_validator_set_hash(&next)
+        );
+    }
+
     #[tokio::test]
     async fn a_transition_fence_survives_a_restart() {
         let f = fixture(HashMap::new());

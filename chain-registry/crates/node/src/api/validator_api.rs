@@ -788,11 +788,13 @@ pub(crate) async fn submit_validator_set_transition(
         .cloned()
         .unwrap_or_else(|| snapshot.clone());
     let persistence = {
-        // Keep a state read guard through the synchronous history replacement.
-        // A reorg writer therefore cannot journal/truncate/import/commit around
-        // a transition that was validated against a different canonical tip.
-        let s = state.read().await;
-        (|| -> Result<(), (StatusCode, String)> {
+        // Keep the state write guard through the synchronous history
+        // replacement and the runtime refresh. A reorg writer therefore cannot
+        // journal/truncate/import/commit around a transition that was
+        // validated against a different canonical tip, and this validator
+        // cannot sign COMMIT under the superseded set in between.
+        let mut s = state.write().await;
+        let recorded = (|| -> Result<(), (StatusCode, String)> {
             let locked_tip_height = s.chain.tip_height().map_err(|error| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -811,6 +813,17 @@ pub(crate) async fn submit_validator_set_transition(
                 &locked_tip_hash,
             )
             .map_err(|error| (StatusCode::CONFLICT, error.to_string()))?;
+            if let Some(reason) = s.decided_height_conflict(&snapshot).map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("local PBFT state unavailable: {error}"),
+                )
+            })? {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("{reason}; rebuild the transition on the next chain tip"),
+                ));
+            }
             let record_result = if is_configured_checkpoint {
                 // A rebuilding node may intentionally lack the checkpoint's
                 // historical prior set. Install only the exact, independently
@@ -874,16 +887,16 @@ pub(crate) async fn submit_validator_set_transition(
                 )
             })?;
             Ok(())
-        })()
+        })();
+        if recorded.is_ok() {
+            if let Err(error) = s.refresh_runtime_validator_set_from_certified_history() {
+                tracing::warn!(%error, "Failed to refresh runtime validator set after transition POST");
+            }
+        }
+        recorded
     };
     match persistence {
         Ok(()) => {
-            {
-                let mut s = state.write().await;
-                if let Err(error) = s.refresh_runtime_validator_set_from_certified_history() {
-                    tracing::warn!(%error, "Failed to refresh runtime validator set after transition POST");
-                }
-            }
             if let Err(error) =
                 crate::consensus_admission::try_activate_candidate_validator(&state).await
             {

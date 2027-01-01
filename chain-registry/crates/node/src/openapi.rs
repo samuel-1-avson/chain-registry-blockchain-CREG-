@@ -985,7 +985,7 @@ pub mod paths {
         responses(
             (status = 202, body = ValidatorSetTransitionAccepted),
             (status = 401, body = ApiError, description = "Invalid or insufficient prior-set certificate"),
-            (status = 409, body = ApiError, description = "Stale height, replay/checkpoint conflict, or local fork-anchor mismatch"),
+            (status = 409, body = ApiError, description = "Stale height, replay/checkpoint conflict, local fork-anchor mismatch, or a block this validator already committed or signed COMMIT for at that height under another set"),
             (status = 413, description = "Transition body exceeds the 1 MiB endpoint limit"),
             (status = 500, body = ApiError, description = "Local validator-history read, retention, serialization, or durable persistence failure"),
             (status = 503, body = ApiError, description = "Configured weak-subjectivity checkpoint is malformed"),

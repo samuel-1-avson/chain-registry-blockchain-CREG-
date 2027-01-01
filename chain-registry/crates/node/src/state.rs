@@ -365,6 +365,47 @@ impl NodeState {
         self.sync_validator_set_snapshot();
     }
 
+    /// Why `transition` cannot take effect on this node, or `None` when it may:
+    /// the block at its effective height is already decided here and names
+    /// another validator set. Either it is committed, or this validator signed
+    /// COMMIT for it and can accept no other block at that height.
+    ///
+    /// Recording the transition anyway would leave that block without the set
+    /// that verifies it, so this node (and every node that syncs from it)
+    /// would halt there. The transition fence (ADR-017 section 10.9) keeps
+    /// nodes from approving such a transition; approvals signed outside the
+    /// node with `creg validator transition sign` take no fence.
+    pub fn decided_height_conflict(
+        &self,
+        transition: &common::AuthenticatedValidatorSetSnapshot,
+    ) -> anyhow::Result<Option<String>> {
+        let height = transition.effective_from_height;
+        let names_another_set = |block: &common::Block| {
+            !block
+                .header
+                .validator_set_hash
+                .eq_ignore_ascii_case(&transition.validator_set_hash)
+        };
+        if let Some(block) = self.chain.get_block_by_height(height)? {
+            return Ok(names_another_set(&block).then(|| {
+                format!("block {height} is already committed under another validator set")
+            }));
+        }
+        // Observers have no signing journal and no COMMIT to protect.
+        if let Ok(journal) = self.chain.pbft_safety_journal() {
+            if journal
+                .commit_locked_block(height)?
+                .is_some_and(|block| names_another_set(&block))
+            {
+                return Ok(Some(format!(
+                    "this validator already signed COMMIT for a block at height {height} under \
+                     another validator set"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     /// Reconcile `validator_set`, `validator_set_snapshot`, and
     /// `validator_registrations` from certified validator-set history, and
     /// end PBFT rounds at the next height that commit to another set.

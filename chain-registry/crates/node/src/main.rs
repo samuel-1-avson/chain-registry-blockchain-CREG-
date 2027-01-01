@@ -1019,13 +1019,17 @@ async fn main() -> Result<()> {
         let journal = chain.pbft_safety_journal()?;
         for (block, certificate) in journal.recovered_prepared()? {
             let height = block.header.height;
-            let authority = validator_set_history::verification_set_at(
-                &config.data_dir,
-                height,
-                &config.validator_set,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let pbft_authority: consensus::ValidatorSet = authority.into();
+            // `None` only for a decided height before the configured
+            // checkpoint; the canonical block still has to match below.
+            let pbft_authority: Option<consensus::ValidatorSet> =
+                validator_set_history::recovered_vote_authority_at(
+                    &config.data_dir,
+                    height,
+                    tip,
+                    &config.validator_set,
+                )
+                .map_err(anyhow::Error::msg)?
+                .map(Into::into);
             let next_view = certificate
                 .prepared_view
                 .checked_add(1)
@@ -1038,12 +1042,14 @@ async fn main() -> Result<()> {
                 prepared: None,
                 signature: String::new(),
             };
-            consensus::pbft::verify_prepared_certificate(
-                &vote_context,
-                &certificate,
-                &pbft_authority,
-                pbft_engine.rules(),
-            )?;
+            if let Some(authority) = &pbft_authority {
+                consensus::pbft::verify_prepared_certificate(
+                    &vote_context,
+                    &certificate,
+                    authority,
+                    pbft_engine.rules(),
+                )?;
+            }
             if height <= tip {
                 let canonical = chain
                     .get_block_by_height(height)?
@@ -1054,7 +1060,9 @@ async fn main() -> Result<()> {
                     );
                 }
             } else if height == tip.saturating_add(1) && block.header.prev_hash == tip_hash {
-                pbft_engine.restore_prepared(block, certificate, pbft_authority)?;
+                let authority = pbft_authority
+                    .context("recovered prepared value has no validator authority")?;
+                pbft_engine.restore_prepared(block, certificate, authority)?;
                 tracing::warn!(height, "Recovered durable PBFT prepared round");
             } else {
                 anyhow::bail!("recovered prepared value cannot be attached to the canonical tip");
@@ -1096,12 +1104,16 @@ async fn main() -> Result<()> {
             );
         }
         for vote in journal.recovered_view_change_votes()? {
-            let authority = validator_set_history::verification_set_at(
+            let Some(authority) = validator_set_history::recovered_vote_authority_at(
                 &config.data_dir,
                 vote.height,
+                tip,
                 &config.validator_set,
             )
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg)?
+            else {
+                continue; // decided before the configured checkpoint
+            };
             let pbft_authority: consensus::ValidatorSet = authority.into();
             consensus::pbft::verify_view_change_vote(&vote, &pbft_authority, pbft_engine.rules())?;
             if vote.height <= tip {

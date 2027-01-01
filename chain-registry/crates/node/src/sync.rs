@@ -480,6 +480,42 @@ async fn select_transition_history_for_sync(
     }
 }
 
+/// Index of the first transition to record from a validated peer history.
+///
+/// Peers may have pruned the history before a configured checkpoint; the
+/// import then starts at the checkpoint. When the earlier transitions are
+/// there, they are recorded too: a node rebuilt from genesis needs them to
+/// verify the blocks between the first transition and the checkpoint. They are
+/// used only if they lead from the deployment's bootstrap set, quorum by
+/// quorum, to the exact checkpoint.
+fn first_import_index(
+    transitions: &[AuthenticatedValidatorSetSnapshot],
+    bootstrap: &ValidatorSet,
+    checkpoint: Option<&AuthenticatedValidatorSetSnapshot>,
+    hybrid_activation_height: Option<u64>,
+) -> usize {
+    let Some(checkpoint) = checkpoint else {
+        return 0;
+    };
+    let checkpoint_id = common::validator_snapshot_certificate_hash(checkpoint);
+    let Some(checkpoint_index) = transitions.iter().position(|transition| {
+        common::validator_snapshot_certificate_hash(transition) == checkpoint_id
+    }) else {
+        return 0;
+    };
+    let mut authority = bootstrap;
+    for transition in transitions[..checkpoint_index].iter().chain([checkpoint]) {
+        if transition
+            .validate_against(authority, hybrid_activation_height)
+            .is_err()
+        {
+            return checkpoint_index;
+        }
+        authority = &transition.validators;
+    }
+    0
+}
+
 /// Persist only the prefix whose anchors are already present on the local
 /// canonical chain. The complete eligible prefix is prevalidated before the
 /// first write, preventing an invalid peer suffix from causing partial state
@@ -509,15 +545,12 @@ fn import_transition_history_through_locked(
     )
     .map_err(anyhow::Error::msg)?;
 
-    let first_import_index = checkpoint
-        .as_ref()
-        .and_then(|checkpoint| {
-            let checkpoint_id = common::validator_snapshot_certificate_hash(checkpoint);
-            transitions.iter().position(|transition| {
-                common::validator_snapshot_certificate_hash(transition) == checkpoint_id
-            })
-        })
-        .unwrap_or(0);
+    let first_import_index = first_import_index(
+        transitions,
+        &bootstrap,
+        checkpoint.as_ref(),
+        hybrid_activation_height,
+    );
     let importable = transitions
         .iter()
         .enumerate()
@@ -534,16 +567,14 @@ fn import_transition_history_through_locked(
             })?;
         anchors.insert(anchor_height, block.hash());
     }
-    let mut authority = checkpoint
-        .as_ref()
-        .map(|checkpoint| checkpoint.validators.clone())
-        .unwrap_or(bootstrap);
+    // The configured checkpoint itself needs no prior set, so this is used
+    // only when the import starts at the first transition.
+    let mut authority = bootstrap;
     let mut staged = Vec::new();
-    for (index, transition) in transitions.iter().enumerate().skip(first_import_index) {
+    for transition in transitions.iter().skip(first_import_index) {
         let is_configured_checkpoint = checkpoint.as_ref().is_some_and(|checkpoint| {
-            index == first_import_index
-                && common::validator_snapshot_certificate_hash(transition)
-                    == common::validator_snapshot_certificate_hash(checkpoint)
+            common::validator_snapshot_certificate_hash(transition)
+                == common::validator_snapshot_certificate_hash(checkpoint)
         });
         if !is_configured_checkpoint {
             transition
@@ -560,6 +591,17 @@ fn import_transition_history_through_locked(
                     "transition at height {} anchors a conflicting fork",
                     transition.effective_from_height
                 );
+            }
+            // Everything after this transition descends from it, so nothing
+            // later can be recorded either. The blocks stay verifiable under
+            // the history already recorded here.
+            if let Some(reason) = state.decided_height_conflict(transition)? {
+                tracing::warn!(
+                    effective_from_height = transition.effective_from_height,
+                    %reason,
+                    "Not recording a peer's validator-set transition"
+                );
+                break;
             }
             staged.push((
                 transition.clone(),
@@ -585,29 +627,30 @@ fn import_transition_history_through_locked(
     Ok(staged.len())
 }
 
-async fn import_transition_history_through(
+pub(crate) async fn import_transition_history_through(
     state: &Arc<RwLock<NodeState>>,
     transitions: &[AuthenticatedValidatorSetSnapshot],
     requested_effective_height: u64,
 ) -> anyhow::Result<usize> {
-    // Keep the state read guard through synchronous history persistence. That
-    // makes the local tip/anchor snapshot and the resulting file replacement
-    // one serialization interval with canonical writers.
+    // Keep the state write guard through synchronous history persistence and
+    // the runtime refresh. That makes the local tip/anchor snapshot and the
+    // resulting file replacement one serialization interval with canonical
+    // writers, and no vote is signed under a superseded set in between.
     let imported = {
-        let state_guard = state.read().await;
-        import_transition_history_through_locked(
+        let mut state_guard = state.write().await;
+        let imported = import_transition_history_through_locked(
             &state_guard,
             transitions,
             requested_effective_height,
-        )?
-    };
-    if imported > 0 {
-        {
-            let mut s = state.write().await;
-            if let Err(error) = s.refresh_runtime_validator_set_from_certified_history() {
+        )?;
+        if imported > 0 {
+            if let Err(error) = state_guard.refresh_runtime_validator_set_from_certified_history() {
                 tracing::warn!(%error, "Failed to refresh runtime validator set after transition import");
             }
         }
+        imported
+    };
+    if imported > 0 {
         if let Err(error) =
             crate::consensus_admission::try_activate_candidate_validator(state).await
         {
@@ -1531,10 +1574,10 @@ pub(crate) fn verify_block_signatures(
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_histories_are_prefix_compatible, reconciled_forced_inclusion_tracker,
-        validate_peer_transition_anchors, validate_peer_transition_certificate_chain,
-        validate_peer_transition_history, verify_block_consensus_certificate,
-        verify_block_signatures, PeerTransitionHistory,
+        ensure_histories_are_prefix_compatible, first_import_index,
+        reconciled_forced_inclusion_tracker, validate_peer_transition_anchors,
+        validate_peer_transition_certificate_chain, validate_peer_transition_history,
+        verify_block_consensus_certificate, verify_block_signatures, PeerTransitionHistory,
     };
     use chrono::Utc;
     use common::{
@@ -2217,6 +2260,46 @@ mod tests {
                 .contains("only 0 valid signatures, need 3"),
             "unexpected sync failure: {error}"
         );
+    }
+
+    /// The protocol specification (weak-subjectivity rebuild, path 1): when
+    /// history before the checkpoint is available, it is validated from the
+    /// bootstrap set and kept. Without it, a node rebuilt from genesis halted
+    /// at the first block after the first transition.
+    #[test]
+    fn a_rebuild_keeps_the_history_before_its_checkpoint() {
+        let keys: Vec<_> = (21..=25)
+            .map(|byte| SigningKey::from_bytes(&[byte; 32]))
+            .collect();
+        let (bootstrap, admitted) = (validator_set(&keys[..4]), validator_set(&keys));
+        let reduced = ValidatorSet::new(admitted.validators[1..].to_vec());
+        let admission = signed_transition(2, &"a".repeat(64), &bootstrap, &admitted, &keys[..4]);
+        let checkpoint = signed_transition(3, &"b".repeat(64), &admitted, &reduced, &keys);
+        let full = [admission.clone(), checkpoint.clone()];
+
+        assert_eq!(first_import_index(&full, &bootstrap, None, None), 0);
+        assert_eq!(
+            first_import_index(&full, &bootstrap, Some(&checkpoint), None),
+            0,
+            "the admission must be recorded as well"
+        );
+
+        // A pruned history starts at the checkpoint.
+        assert_eq!(
+            first_import_index(&full[1..], &bootstrap, Some(&checkpoint), None),
+            0
+        );
+        // Earlier entries that do not lead from the bootstrap set to the
+        // checkpoint are left out; the checkpoint alone stays the trust root.
+        let forged = signed_transition(2, &"a".repeat(64), &bootstrap, &admitted, &keys[3..]);
+        let foreign = signed_transition(2, &"a".repeat(64), &bootstrap, &reduced, &keys[..4]);
+        for unrelated in [forged, foreign] {
+            let history = [unrelated, checkpoint.clone()];
+            assert_eq!(
+                first_import_index(&history, &bootstrap, Some(&checkpoint), None),
+                1
+            );
+        }
     }
 
     #[test]
