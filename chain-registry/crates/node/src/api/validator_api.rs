@@ -1051,47 +1051,12 @@ pub(crate) async fn consensus_pbft(State(state): State<SharedState>) -> impl Int
     }))
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct VoteMessage {
-    /// Package-consensus subject identifier.
-    ///
-    /// Deserializes legacy `block_hash` payloads during the field rename.
-    #[serde(alias = "block_hash")]
-    pub consensus_subject: String,
-    /// SHA-256 of the tarball bytes — bound into the signed message to prevent
-    /// cross-version replay. Defaults to empty for backwards compatibility.
-    #[serde(default)]
-    pub content_hash: String,
-    #[serde(default)]
-    pub publisher_authorization_digest: String,
-    pub validator_id: String,
-    pub phase: String,
-    /// Hex-encoded Ed25519 signature of `gossip::canonical_vote_message(...)`.
-    pub signature: String,
-    /// Hex-encoded Ed25519 public key of the voting validator.
-    pub validator_pubkey: String,
-    /// ML model version used by this validator during deep scan.
-    #[serde(default)]
-    pub ml_model_version: String,
-    /// Versioned analysis bundles active for this vote.
-    #[serde(default)]
-    pub analysis_bundles: common::AnalysisBundleRefs,
-    /// Digest over deterministic evidence considered by the voting validator.
-    #[serde(default)]
-    pub evidence_digest: String,
-    /// Compact deterministic risk summary captured when the vote was formed.
-    #[serde(default)]
-    pub deterministic_risk: common::DeterministicRiskSummary,
-    pub approved: bool,
-    pub reject_reason: Option<String>,
-    #[serde(default)]
-    pub is_mandatory: bool,
-}
-
+/// Receives the vote that `Gossip::broadcast_vote` posts. It is read as the
+/// same type it is sent as, so no part of it is lost on the way.
 pub(crate) async fn receive_vote(
     State(state): State<SharedState>,
     Extension(_event_bus): Extension<EventBus>,
-    Json(vote): Json<VoteMessage>,
+    Json(vote): Json<crate::gossip::VoteGossip>,
 ) -> Response {
     // ── Authenticate: verify the vote is from a known validator ──────────────
     {
@@ -1250,31 +1215,9 @@ pub(crate) async fn receive_vote(
         }
     }
 
-    let mut s = state.write().await;
-
-    let sig = common::ValidatorSignature {
-        validator_id: vote.validator_id.clone(),
-        validator_pubkey: vote.validator_pubkey.clone(),
-        signature: vote.signature.clone(),
-        vote: if vote.approved {
-            common::ValidatorVote::Approve
-        } else {
-            common::ValidatorVote::Reject {
-                reason: vote.reject_reason.clone().unwrap_or_default(),
-            }
-        },
-        signed_at: chrono::Utc::now(),
-        ml_model_version: vote.ml_model_version.clone(),
-        analysis_bundles: vote.analysis_bundles.clone(),
-        evidence_digest: vote.evidence_digest.clone(),
-        deterministic_risk: vote.deterministic_risk.clone(),
-        is_mandatory: vote.is_mandatory,
-        ..Default::default()
-    };
-
-    s.record_package_vote(vote.consensus_subject.clone(), sig);
-    // Accepted signed consensus message over REST (WP-3.2).
-    crate::liveness::record(&vote.validator_id);
+    // Store it as the gossipsub path does, with the v4 envelope and the
+    // certificate signature a hybrid round is decided from.
+    crate::p2p::record_validated_vote_gossip(&state, &vote).await;
 
     Json(serde_json::json!({ "status": "accepted" })).into_response()
 }

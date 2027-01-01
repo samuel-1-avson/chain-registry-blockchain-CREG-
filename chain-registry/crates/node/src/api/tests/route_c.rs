@@ -229,6 +229,134 @@ async fn rest_receive_vote_replaces_duplicate_validator_entry_in_round() -> anyh
     Ok(())
 }
 
+/// Once hybrid signatures are active a round is decided from the v4 envelopes
+/// and the certificate signatures, so a vote that arrives only over HTTP must
+/// keep them, as one from gossipsub does.
+#[tokio::test]
+async fn rest_receive_vote_keeps_hybrid_vote_parts() -> anyhow::Result<()> {
+    let (state, _tempdir, p2p_handle, tx_sender, _tx_receiver) = make_test_state(0).await?;
+    let seed = [21u8; 32];
+    let signing_key = SigningKey::from_bytes(&seed);
+    let validator_pubkey = hex::encode(signing_key.verifying_key().as_bytes());
+    let hybrid_key = common::crypto::SigningKey::hybrid_from_seeds(&seed, &[22u8; 32]);
+    let (_, pq_pubkey) = hybrid_key.public_key().hybrid_parts().expect("hybrid key");
+    let mut voter = validator("node-1", &validator_pubkey);
+    voter.pq_pubkey = Some(hex::encode(pq_pubkey));
+    let committee = common::AnalysisCommittee {
+        size: 1,
+        effective_size: 1,
+        members: vec![voter.id.clone()],
+        ..Default::default()
+    };
+    let canonical = "npm:test@1.0.0";
+    let content_hash = common::sha256_hex(b"vote-payload");
+
+    state
+        .write()
+        .await
+        .set_validator_set(common::ValidatorSet::new(vec![voter.clone()]));
+
+    let app = router(
+        state.clone(),
+        new_event_bus(),
+        RateLimiter::new(RateLimitConfig::default()),
+        AttestationStore::new(),
+        crate::config::CorsConfig::default(),
+        tx_sender,
+        p2p_handle,
+    );
+    let post_vote = |vote: &crate::gossip::VoteGossip| {
+        let request = Request::post("/v1/consensus/vote")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(vote).expect("vote serializes"),
+            ))
+            .expect("request");
+        let app = app.clone();
+        async move { app.oneshot(request).await.expect("response").status() }
+    };
+
+    // A node that does not know these fields omits them; its vote counts as
+    // before.
+    let plain = make_vote_message(
+        canonical,
+        &content_hash,
+        "node-1",
+        &signing_key,
+        &validator_pubkey,
+        "creg-detect-v2.0.0",
+        true,
+    );
+    let wire = serde_json::to_value(&plain)?;
+    for field in ["vote_v4", "committee_qc_signature", "committee_qc_domain"] {
+        assert!(wire.get(field).is_none(), "{field} should be omitted");
+    }
+    assert_eq!(post_vote(&plain).await, StatusCode::OK);
+    {
+        let s = state.read().await;
+        let round = s.package_round(canonical).expect("round should exist");
+        assert_eq!(round.vote_count(), 1);
+        assert!(round.v4_votes().is_empty());
+        assert_eq!(round.qc_signatures().count(), 0);
+    }
+
+    // Parts that name another validator are not stored.
+    let mut hybrid = plain.clone();
+    add_hybrid_parts(&mut hybrid, &committee, &hybrid_key)?;
+    let mut foreign = hybrid.clone();
+    foreign.vote_v4.as_mut().expect("envelope").validator_id = "node-2".into();
+    foreign
+        .committee_qc_signature
+        .as_mut()
+        .expect("certificate signature")
+        .validator_id = "node-2".into();
+    assert_eq!(post_vote(&foreign).await, StatusCode::OK);
+    {
+        let s = state.read().await;
+        let round = s.package_round(canonical).expect("round should exist");
+        assert!(round.v4_votes().is_empty());
+        assert_eq!(round.qc_signatures().count(), 0);
+    }
+
+    // The voter's own parts are, and the envelope still verifies.
+    assert_eq!(post_vote(&hybrid).await, StatusCode::OK);
+    // A Class C hold resends the vote with a quarantine signature.
+    let hold_signature = crate::committee_qc::sign_qc(
+        &committee,
+        common::QUARANTINE_QC_DOMAIN,
+        canonical,
+        &content_hash,
+        &hybrid.evidence_digest,
+        "node-1",
+        &hybrid_key,
+    );
+    let mut hold = hybrid.clone();
+    hold.committee_qc_signature = Some(hold_signature.clone());
+    hold.committee_qc_domain = Some(common::QUARANTINE_QC_DOMAIN.into());
+    assert_eq!(post_vote(&hold).await, StatusCode::OK);
+
+    let s = state.read().await;
+    let round = s.package_round(canonical).expect("round should exist");
+    assert_eq!(round.vote_count(), 1);
+    let envelopes = round.v4_votes();
+    assert_eq!(envelopes.len(), 1, "the v4 envelope should be stored");
+    envelopes[0].verify(&voter, true)?;
+    for (domain, signature) in [
+        (common::APPROVAL_QC_DOMAIN, hybrid.committee_qc_signature),
+        (common::QUARANTINE_QC_DOMAIN, Some(hold_signature)),
+    ] {
+        let stored = round
+            .qc_signatures()
+            .find(|entry| entry.domain == domain)
+            .unwrap_or_else(|| panic!("no {domain} signature stored"));
+        assert_eq!(Some(&stored.signature), signature.as_ref());
+        assert_eq!(stored.content_hash, content_hash);
+        assert_eq!(stored.evidence_digest, hybrid.evidence_digest);
+    }
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn consensus_state_exposes_vote_metadata() -> anyhow::Result<()> {
     let (state, _tempdir, p2p_handle, tx_sender, _tx_receiver) = make_test_state(0).await?;

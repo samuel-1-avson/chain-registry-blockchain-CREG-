@@ -162,7 +162,7 @@ fn make_vote_message(
     validator_pubkey: &str,
     ml_model_version: &str,
     approved: bool,
-) -> VoteMessage {
+) -> crate::gossip::VoteGossip {
     let analysis_bundles = test_analysis_bundles();
     let evidence_digest = common::sha256_hex(
         format!("{canonical}:{content_hash}:{validator_id}:{ml_model_version}").as_bytes(),
@@ -176,7 +176,7 @@ fn make_vote_message(
         &evidence_digest,
     );
 
-    VoteMessage {
+    crate::gossip::VoteGossip {
         consensus_subject: canonical.into(),
         content_hash: content_hash.into(),
         publisher_authorization_digest: String::new(),
@@ -191,7 +191,59 @@ fn make_vote_message(
         approved,
         reject_reason: None,
         is_mandatory: false,
+        committee_qc_signature: None,
+        committee_qc_domain: None,
+        vote_v4: None,
     }
+}
+
+/// Add the parts a vote carries once hybrid signatures are active, built as
+/// the validator pipeline builds them: the signed `creg-vote-v4` envelope and
+/// the committee certificate signature for the vote's own decision.
+fn add_hybrid_parts(
+    vote: &mut crate::gossip::VoteGossip,
+    committee: &common::AnalysisCommittee,
+    key: &common::crypto::SigningKey,
+) -> anyhow::Result<()> {
+    let mut envelope = common::VoteV4Envelope {
+        package_canonical: vote.consensus_subject.clone(),
+        content_hash: vote.content_hash.clone(),
+        approved: vote.approved,
+        reject_reason: vote.reject_reason.clone(),
+        validator_id: vote.validator_id.clone(),
+        voter_key_id: String::new(),
+        scanner_profile_digest: common::scanner_profile_digest(
+            &vote.ml_model_version,
+            &vote.analysis_bundles,
+        ),
+        evidence_digest: vote.evidence_digest.clone(),
+        publisher_authorization_digest: vote.publisher_authorization_digest.clone(),
+        vote_metadata_digest: crate::gossip::vote_metadata_digest(
+            vote.is_mandatory,
+            &vote.deterministic_risk,
+            vote.reject_reason.as_deref(),
+        ),
+        ml_model_version: vote.ml_model_version.clone(),
+        analysis_bundles: vote.analysis_bundles.clone(),
+        deterministic_risk: vote.deterministic_risk.clone(),
+        is_mandatory: vote.is_mandatory,
+        witness: None,
+        semantic_vote: None,
+        signature: String::new(),
+        pq_signature: None,
+    };
+    envelope.sign_with(key)?;
+    vote.vote_v4 = Some(envelope);
+    vote.committee_qc_signature = Some(crate::committee_qc::sign_qc(
+        committee,
+        crate::committee_qc::vote_qc_domain(vote.approved),
+        &vote.consensus_subject,
+        &vote.content_hash,
+        &vote.evidence_digest,
+        &vote.validator_id,
+        key,
+    ));
+    Ok(())
 }
 
 fn test_analysis_bundles() -> common::AnalysisBundleRefs {
