@@ -510,6 +510,24 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // A one-shot scanner test for a disposable, network-isolated preflight
+    // container. Do not load the chain spec, node keys, or data directory.
+    if args.get(1).is_some_and(|arg| arg == "--sandbox-self-test") {
+        anyhow::ensure!(
+            args.len() == 2,
+            "Unexpected arguments to --sandbox-self-test"
+        );
+        let status =
+            validator::sandbox_backend::probe_engine_status(signing_gate::SANDBOX_STARTUP_WAIT)
+                .await;
+        anyhow::ensure!(
+            signing_gate::sandbox_error(&status).is_none(),
+            "Isolated sandbox self-test failed"
+        );
+        println!("CREG isolated sandbox self-test passed");
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
