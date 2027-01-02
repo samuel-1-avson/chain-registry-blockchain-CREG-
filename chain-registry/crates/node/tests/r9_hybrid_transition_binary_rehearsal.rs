@@ -45,6 +45,9 @@
 //! `CREG_REQUIRE_R9_BINARY_REHEARSAL=1` (set in CI) turns a skip into a
 //! failure. `CREG_R9_REHEARSAL_DIR` keeps the node logs in that directory.
 
+#[path = "support/r9_finalized_benchmark.rs"]
+mod finalized_benchmark;
+
 use axum::{
     body::Bytes,
     extract::{Query, State},
@@ -376,6 +379,12 @@ struct NodeProcess {
     starts: usize,
     /// Set once the node has to start from a weak-subjectivity checkpoint.
     checkpoint: Option<String>,
+}
+
+struct PreparedPackage {
+    id: String,
+    content_hash: String,
+    file: PathBuf,
 }
 
 struct Fleet {
@@ -814,8 +823,7 @@ impl Fleet {
             .unwrap_or_default()
     }
 
-    /// Run the compiled `creg` and return its output.
-    async fn creg(&self, args: &[&str]) -> Output {
+    fn creg_command(&self, args: &[&str]) -> Command {
         let evm_key = hex::encode(PUBLISHER_EVM_KEY);
         let mut command = isolated_command(&self.cli, &self.root);
         command
@@ -824,6 +832,12 @@ impl Fleet {
             .env("CREG_STAKING_ADDR", STAKING)
             .env("CREG_PUBLISHER_EVM_KEY", evm_key)
             .args(args);
+        command
+    }
+
+    /// Run the compiled `creg` and return its output.
+    async fn creg(&self, args: &[&str]) -> Output {
+        let mut command = self.creg_command(args);
         tokio::task::spawn_blocking(move || command.output())
             .await
             .expect("join the creg process")
@@ -837,14 +851,12 @@ impl Fleet {
         text
     }
 
-    /// Publish one new package with `creg publish`, wait until every running
-    /// node has finalized it, and check the block. Returns the block height.
-    async fn publish_and_finalize(&mut self, via: usize, authority: &ValidatorSet) -> u64 {
-        self.wait_until_connected().await;
+    fn prepare_package(&mut self) -> PreparedPackage {
         self.packages += 1;
         let name = format!("creg-rehearsal-{}-wasm", self.packages);
         let archive = wasm_package(&name);
-        let cid = format!("bafkrehearsal{}", &common::sha256_hex(&archive)[..40]);
+        let content_hash = common::sha256_hex(&archive);
+        let cid = format!("bafkrehearsal{}", &content_hash[..40]);
         let file = self.path(&format!("{name}.tgz"));
         std::fs::write(&file, &archive).expect("write the package");
         self.stub
@@ -852,14 +864,20 @@ impl Fleet {
             .lock()
             .expect("stub packages")
             .insert(cid, archive);
+        PreparedPackage {
+            id: format!("npm:{name}@1.0.0"),
+            content_hash,
+            file,
+        }
+    }
 
-        let mut height = self.tip(via).await.expect("tip before publishing") + 1;
+    fn publish_command(&self, via: usize, file: &Path) -> Command {
         let evm = alloy::signers::local::PrivateKeySigner::from_slice(&PUBLISHER_EVM_KEY)
             .expect("publisher EVM key")
             .address();
-        self.creg_ok(&[
+        self.creg_command(&[
             "publish",
-            path_str(&file),
+            path_str(file),
             "--key-file",
             path_str(&self.path("publisher.key")),
             "--publisher-address",
@@ -869,8 +887,25 @@ impl Fleet {
             "--node-url",
             &self.url(via),
         ])
-        .await;
-        println!("  published {name}");
+    }
+
+    /// Publish one new package with `creg publish`, wait until every running
+    /// node has finalized it, and check the block. Returns the block height.
+    async fn publish_and_finalize(&mut self, via: usize, authority: &ValidatorSet) -> u64 {
+        self.wait_until_connected().await;
+        let package = self.prepare_package();
+        let mut height = self.tip(via).await.expect("tip before publishing") + 1;
+        let output = tokio::process::Command::from(self.publish_command(via, &package.file))
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("run creg publish");
+        assert!(
+            output.status.success(),
+            "publish failed: {}",
+            text_of(&output)
+        );
+        println!("  published {}", package.id);
         loop {
             self.wait_for_tip(height).await;
             let block = self.check_block(height, authority).await;
@@ -881,7 +916,7 @@ impl Fleet {
                 .map(|record| record.id.canonical())
                 .collect();
             if !published.is_empty() {
-                assert_eq!(published, [format!("npm:{name}@1.0.0")]);
+                assert_eq!(published, [package.id]);
                 return height;
             }
             // After a view change the new leader may not hold the package
@@ -1178,10 +1213,12 @@ async fn new_fleet(cli: PathBuf) -> Fleet {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compiled_binaries_admit_restart_and_rebuild_a_hybrid_validator() {
+    let benchmark = finalized_benchmark::Config::read().expect("benchmark configuration");
     let cli = match prerequisites() {
         Ok(cli) => cli,
         Err(reason) => {
-            let required = std::env::var("CREG_REQUIRE_R9_BINARY_REHEARSAL").as_deref() == Ok("1");
+            let required = benchmark.is_some()
+                || std::env::var("CREG_REQUIRE_R9_BINARY_REHEARSAL").as_deref() == Ok("1");
             assert!(!required, "R9.1 binary rehearsal cannot run: {reason}");
             eprintln!("SKIPPED R9.1 binary rehearsal: {reason}");
             return;
@@ -1220,6 +1257,12 @@ async fn compiled_binaries_admit_restart_and_rebuild_a_hybrid_validator() {
         .wait_for_transitions(&[admission.effective_from_height])
         .await;
     fleet.wait_until_voting(CANDIDATE).await;
+
+    if let Some(config) = benchmark {
+        finalized_benchmark::run(&mut fleet, &admission.validators, config)
+            .await
+            .expect("five-validator finalized throughput benchmark");
+    }
 
     println!("[4] with one old validator stopped, a block needs the candidate's vote");
     fleet.kill(LEAVER);

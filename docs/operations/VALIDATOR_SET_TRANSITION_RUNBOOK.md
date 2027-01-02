@@ -292,7 +292,8 @@ block 1, as on R9.1. Run it before a release that touches consensus, validator
 history or the `creg validator transition` commands. CI runs it in the
 `phase-c-recovery` job, and the release workflow requires it.
 
-From `chain-registry/`, with no Docker socket on the machine:
+From `chain-registry/` on an isolated host with a supported scanner isolation
+engine and no Docker socket:
 
 ```bash
 # Public half of the rehearsal's own test key. Never use it for a real build.
@@ -306,6 +307,47 @@ It does not cover the nsjail sandbox (its packages are WASM modules), separate
 machines, or the public edge. The L1 RPC, IPFS and the spec host are stubs. It
 waits until all running nodes are connected before it publishes, so it does not
 test a package that is announced while a validator is away.
+
+### Measure five-validator batch finalization
+
+Use the same compiled programs and strict rehearsal command above on an isolated
+host with a supported scanner isolation engine. Set these variables for the test
+process. The report path must be absolute and its parent directory must exist.
+
+```bash
+export CREG_R9_BENCHMARK_REPORT="$PWD/r9-finalized-batch.json"
+export CREG_R9_BENCHMARK_PACKAGES=10
+export CREG_R9_BENCHMARK_WORKERS=5
+CREG_REQUIRE_R9_BINARY_REHEARSAL=1 cargo test --locked -p chain-registry-node \
+  --features phase-c-real-fleet --test r9_hybrid_transition_binary_rehearsal -- --nocapture
+```
+
+The mode runs after the fifth validator joins, while all five are voting. It
+warms up the new roster, waits for a quiet tip and prepares distinct small WASM
+packages before starting the timer. It submits them with `creg publish` and
+distributes them across the five nodes. The workload accepts 1–25 packages and
+1–5 concurrent CLI workers, with defaults of 10 and 5. Normal publish limits and
+admission checks apply.
+
+The observer polls all five nodes every 200 ms while the CLI submissions are
+in flight. It counts a package after all five agree on the canonical block and
+it has verified the block commitment and a hybrid commit quorum for the
+admitted roster. It reconciles the finalized package ID and archive hash with the
+request. Incomplete results, conflicting blocks and duplicate publications fail
+the run. Use a fresh report path for each run.
+
+The JSON records each package's submission, acceptance and finalization offsets,
+its confirmed block height, the measured batch rate, and nearest-rank p95/p99
+latency. The rate is the number of unique confirmed packages divided by elapsed
+time through the last confirmation. Latency starts just before each CLI launch.
+It includes upload, admission, scanning, consensus, propagation and observation
+delay. Plan larger, repeated workloads for sustained capacity or tail-latency
+claims. A batch of ten has the same nearest-rank p95 and p99. This local workload
+uses stub services and small WASM fixtures. Compare reports only across runs
+with the same workload and note the host, build and sandbox configuration.
+
+Check the test exit code as well as the report. The remaining removal and
+restart checks run after the measured batch.
 
 ## 8. References
 
