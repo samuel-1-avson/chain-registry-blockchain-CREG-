@@ -183,13 +183,46 @@ fn wallet_address(path: &Path, pass: &str) -> Result<String> {
     Ok(format!("{:#x}", wallet.address()))
 }
 
-fn valid_name(s: &str) -> bool {
+pub(crate) fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         && !s.ends_with('.')
+}
+
+pub(crate) use runtime::{runtime_container_args, runtime_seccomp};
+
+/// Shared runtime inputs without opening the profile envelope, wallet or signer.
+pub(crate) fn host_inputs(
+    profile: &str,
+    profiles_dir: Option<&Path>,
+) -> Result<(PathBuf, String, Zeroizing<String>)> {
+    let (root, dir) = profile_directory(profile, profiles_dir)?;
+    check_private(&root, true)?;
+    check_private(&dir, true)?;
+    check_private(&dir.join(PROFILE), false)?;
+    let (image, env) = runtime::host_configuration(&dir)?;
+    Ok((dir.join("data"), image, env))
+}
+
+pub(crate) fn verify_data_dir(path: &Path) -> Result<()> {
+    check_private(path, true)?;
+    runtime::verify_data_mount_path(path)
+}
+
+fn profile_directory(profile: &str, profiles_dir: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    ensure!(valid_name(profile), "Invalid profile name");
+    let root = match profiles_dir {
+        Some(path) => input_path(path)?,
+        None => dirs::home_dir()
+            .context("Missing home directory")?
+            .join(".creg/validators"),
+    };
+    let dir = root.join(profile);
+    validate_path(&dir)?;
+    Ok((root, dir))
 }
 
 fn profile_id(dir: &Path) -> Result<&str> {
@@ -325,15 +358,7 @@ pub async fn run(cmd: Command, global_json: bool) -> Result<()> {
         | Command::Verify(options)
         | Command::Show(options) => options,
     };
-    ensure!(valid_name(&opts.profile), "Invalid profile name");
-    let root = match &opts.profiles_dir {
-        Some(path) => input_path(path)?,
-        None => dirs::home_dir()
-            .context("Missing home directory")?
-            .join(".creg/validators"),
-    };
-    let dir = root.join(&opts.profile);
-    validate_path(&dir)?;
+    let (root, dir) = profile_directory(&opts.profile, opts.profiles_dir.as_deref())?;
     if let Command::Init {
         spec, signature, ..
     } = &cmd

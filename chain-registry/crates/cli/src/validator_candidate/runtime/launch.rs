@@ -89,13 +89,37 @@ fn tmpfs() -> Result<tempfile::TempDir> {
     anyhow::bail!("Local Linux tmpfs required")
 }
 
-pub(super) fn prepare(
-    dir: &Path,
-    profile: &Profile,
-    identity: &KeyFileV2,
-    passfile: Option<&Path>,
-    binding: &str,
-) -> Result<Plan> {
+pub(crate) fn runtime_container_args() -> Vec<String> {
+    [
+        "create",
+        "--pull=never",
+        "--restart=no",
+        "--read-only",
+        "--user",
+        "10002:10002",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--pids-limit",
+        "512",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=512m",
+        "--tmpfs",
+        "/run:rw,nosuid,nodev,size=64m",
+        "--tmpfs",
+        "/var/lib/creg-sandbox-scratch:rw,nosuid,nodev,size=1g",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+pub(crate) fn runtime_seccomp() -> &'static str {
+    include_str!("../../../../../config/sandbox/zone3-docker-seccomp.json")
+}
+
+fn configuration(dir: &Path) -> Result<(Settings, Zeroizing<String>)> {
     let config = dir.join("runtime.json");
     check_private(&config, false)?;
     let settings: Settings = serde_json::from_slice(&bounded_read(&config, 8192)?)
@@ -116,8 +140,31 @@ pub(super) fn prepare(
     let env_path = dir.join("node.env");
     check_private(&env_path, false)?;
     let raw = Zeroizing::new(bounded_read(&env_path, 64 * 1024)?);
-    let env = std::str::from_utf8(&raw)?;
+    let env = std::str::from_utf8(&raw).map_err(|_| anyhow::anyhow!("Invalid node.env UTF-8"))?;
     check_env(env)?;
+    Ok((settings, Zeroizing::new(env.to_owned())))
+}
+
+pub(in crate::validator_candidate) fn host_configuration(
+    dir: &Path,
+) -> Result<(String, Zeroizing<String>)> {
+    let (settings, env) = configuration(dir)?;
+    Ok((settings.image, env))
+}
+
+pub(in crate::validator_candidate) fn verify_data_mount_path(path: &Path) -> Result<()> {
+    mount(path, "/data", false)?;
+    Ok(())
+}
+
+pub(super) fn prepare(
+    dir: &Path,
+    profile: &Profile,
+    identity: &KeyFileV2,
+    passfile: Option<&Path>,
+    binding: &str,
+) -> Result<Plan> {
+    let (settings, env) = configuration(dir)?;
     let scanner = dir.join("scanner");
     validate_path(&scanner)?;
     for name in [
@@ -147,7 +194,7 @@ pub(super) fn prepare(
         ),
         binding,
         (&data, &scanner),
-        env,
+        &env,
     )
 }
 
@@ -166,33 +213,8 @@ fn stage(
     private_write(&ed, seeds.0)?;
     private_write(&pq, seeds.1)?;
     private_write(&file("node.env"), env)?;
-    private_write(
-        &file("seccomp.json"),
-        include_str!("../../../../../config/sandbox/zone3-docker-seccomp.json"),
-    )?;
-    let mut args: Vec<String> = [
-        "create",
-        "--pull=never",
-        "--restart=no",
-        "--read-only",
-        "--user",
-        "10002:10002",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges:true",
-        "--pids-limit",
-        "512",
-        "--tmpfs",
-        "/tmp:rw,noexec,nosuid,size=512m",
-        "--tmpfs",
-        "/run:rw,nosuid,nodev,size=64m",
-        "--tmpfs",
-        "/var/lib/creg-sandbox-scratch:rw,nosuid,nodev,size=1g",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+    private_write(&file("seccomp.json"), runtime_seccomp())?;
+    let mut args = runtime_container_args();
     args.extend([
         "--security-opt".into(),
         format!("seccomp={}", file("seccomp.json").display()),

@@ -6,6 +6,8 @@ use tokio::{process::Command as Process, time::timeout};
 mod launch;
 #[cfg(test)]
 use launch::check_env;
+pub(super) use launch::{host_configuration, verify_data_mount_path};
+pub(crate) use launch::{runtime_container_args, runtime_seccomp};
 #[cfg(test)]
 mod tests;
 
