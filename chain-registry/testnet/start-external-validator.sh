@@ -69,14 +69,18 @@ HTTP_BIND="$HTTP_PORT"
 if [ -n "$CREG_ONBOARDING_KEY_FILE" ]; then
     EXISTING_CONTAINERS=$(docker container ls -a --format '{{.Names}}')
     EXPECTED_LABEL="$CHAIN_ID/$CREG_ONBOARDING_PUBLIC_KEY"
+    existing_id=""
     if printf '%s\n' "$EXISTING_CONTAINERS" | grep -Fxq "$CONTAINER_NAME"; then
         MATCHING_CONTAINERS=$(docker container ls -a --filter "label=dev.creg.validator=$EXPECTED_LABEL" --format '{{.Names}}')
         if ! printf '%s\n' "$MATCHING_CONTAINERS" | grep -Fxq "$CONTAINER_NAME"; then
             echo "Container $CONTAINER_NAME belongs to another configuration. Review it before starting this validator." >&2
             exit 1
         fi
-        docker start "$CONTAINER_NAME"
-        exit 0
+        if ! existing_id=$(docker container inspect --format '{{.Id}}' "$CONTAINER_NAME" 2>/dev/null) ||
+           [[ ! "$existing_id" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "Could not resolve the existing observer container ID." >&2
+            exit 1
+        fi
     fi
     HTTP_BIND="127.0.0.1:"
     if [ "$HTTP_PORT" != 0 ]; then
@@ -101,7 +105,11 @@ if [ -n "$CREG_ONBOARDING_KEY_FILE" ]; then
         IMAGE="$REVIEWED_CONFIG_ID"
     else
         IMAGE="us-central1-docker.pkg.dev/gen-lang-client-0022105784/creg-testnet/creg-node@$REVIEWED_IMAGE_ID"
-        if ! docker pull "$IMAGE"; then
+        if [[ -n "$existing_id" && -z "${CREG_OBSERVER_IMAGE:-}" ]]; then
+            echo "The reviewed observer image must be available locally before restart." >&2
+            exit 1
+        fi
+        if [[ -z "${CREG_OBSERVER_IMAGE:-}" ]] && ! docker pull "$IMAGE"; then
             echo "The reviewed R7 image is unavailable. Use the maintainer-provided image." >&2
             exit 1
         fi
@@ -110,7 +118,14 @@ if [ -n "$CREG_ONBOARDING_KEY_FILE" ]; then
     if [ "$NODE_ID" = "ext-val-primary" ]; then
         OBSERVER_DATA="$HOME/.creg-validator/onboarding-observer-r7"
     fi
-    mkdir -p "$OBSERVER_DATA"
+    if [[ -n "$existing_id" ]]; then
+        if [[ ! -d "$OBSERVER_DATA" ]]; then
+            echo "The existing observer data directory is missing. Restart refused." >&2
+            exit 1
+        fi
+    else
+        mkdir -p "$OBSERVER_DATA"
+    fi
     if [ -n "${CREG_OBSERVER_IMAGE:-}" ]; then
         IMAGE="$CREG_OBSERVER_IMAGE"
     fi
@@ -141,14 +156,76 @@ if [ -n "$CREG_ONBOARDING_KEY_FILE" ]; then
             )
         fi
     fi
-    docker run -d --name "$CONTAINER_NAME" --restart unless-stopped \
-        --label "dev.creg.validator=$EXPECTED_LABEL" --env-file "$PROFILE" \
-        --env "CREG_NODE_ID=$NODE_ID" --env "CREG_IS_VALIDATOR=false" \
-        --publish "$HTTP_BIND:8080" \
-        --user "$(id -u):$(id -g)" \
-        --mount "type=bind,source=$OBSERVER_DATA,target=/data" \
-        --mount "type=bind,source=$SCANNER_DIR,target=/scanner,readonly" \
-        "${EXTRA_AUTO_ARGS[@]}" "$IMAGE" >/dev/null
+    observer_args=(
+        --restart unless-stopped
+        --label "dev.creg.validator=$EXPECTED_LABEL" --env-file "$PROFILE"
+        --env "CREG_NODE_ID=$NODE_ID" --env "CREG_IS_VALIDATOR=false"
+        --publish "$HTTP_BIND:8080"
+        --user "$(id -u):$(id -g)"
+        --mount "type=bind,source=$OBSERVER_DATA,target=/data"
+        --mount "type=bind,source=$SCANNER_DIR,target=/scanner,readonly"
+        "${EXTRA_AUTO_ARGS[@]}" "$IMAGE"
+    )
+    if [[ -n "$existing_id" ]]; then
+        verify_observer_restart() (
+            # Let Docker resolve the current env file, image defaults, mounts
+            # and options into a stopped reference. Use exact IDs throughout.
+            reference=""
+            cleanup_reference() {
+                if [[ "$reference" =~ ^[a-f0-9]{64}$ ]]; then
+                    docker container rm --volumes "$reference" >/dev/null 2>&1
+                fi
+            }
+            trap cleanup_reference EXIT
+            trap 'exit 1' HUP INT TERM
+            if ! reference=$(docker create --pull=never "${observer_args[@]}" 2>/dev/null) ||
+               [[ ! "$reference" =~ ^[a-f0-9]{64}$ || "$reference" == "$existing_id" ]]; then
+                reference=""
+                echo "Could not create a local observer configuration for comparison." >&2
+                exit 1
+            fi
+
+            # Skip generated hostnames and the mutable image reference. Check
+            # the resolved image ID and effective environment independently.
+            config_format='{{json .Path}} {{json .Args}} {{json .Config.User}} {{json .Config.Domainname}}
+{{json .Config.WorkingDir}} {{json .Config.Labels}} {{json .Config.ExposedPorts}} {{json .Config.Volumes}}
+{{json .Config.Healthcheck}} {{json .Config.StopSignal}} {{json .HostConfig}}'
+            mount_format='{{range .Mounts}}{{println (json .)}}{{end}}'
+            inspect_digest() {
+                docker container inspect --format "$1" "$2" 2>/dev/null | {
+                    if [[ "$1" == "$config_format" ]]; then
+                        # Docker materializes these equivalent defaults after
+                        # the first start. Preserve nonempty DNS and true OOM flags.
+                        sed -e 's/"Dns":null/"Dns":[]/' -e 's/"OomKillDisable":null/"OomKillDisable":false/'
+                    elif [[ "$1" == "$mount_format" ]]; then
+                        LC_ALL=C sort
+                    else
+                        cat
+                    fi
+                } | sha256sum
+            }
+            for format in '{{.Image}}' "$config_format" "$mount_format" '{{json .Config.Env}}'; do
+                if ! expected=$(inspect_digest "$format" "$reference") ||
+                   ! actual=$(inspect_digest "$format" "$existing_id") ||
+                   [[ "$actual" != "$expected" ]]; then
+                    echo "Existing observer image, configuration, or environment could not be verified. Restart refused." >&2
+                    exit 1
+                fi
+            done
+            if ! cleanup_reference; then
+                echo "Could not remove the temporary observer configuration. Restart refused." >&2
+                exit 1
+            fi
+            reference=""
+        )
+        verify_observer_restart
+        if ! docker start "$existing_id" >/dev/null 2>&1; then
+            echo "The verified observer container did not start." >&2
+            exit 1
+        fi
+        exit 0
+    fi
+    docker run -d --name "$CONTAINER_NAME" "${observer_args[@]}" >/dev/null
     echo "R7 observer started. The onboarding page will show its sync status."
     exit 0
 fi
