@@ -65,6 +65,8 @@ chain spec, and the node accepts a certificate only for the exact next block.
 If the tip advances before submission, rebuild at the new tip and re-collect
 the prior-set witnesses; never edit the snapshot by hand or re-sign the spec.
 
+For departures, follow the [offboarding and L1 unbonding procedure](./operations/VALIDATOR_SET_TRANSITION_RUNBOOK.md#offboard-a-validator-and-unbond-l1-stake).
+
 ## Start with the read-only preflight
 
 Run `creg validator preflight` (add `--output json` for automation). If the

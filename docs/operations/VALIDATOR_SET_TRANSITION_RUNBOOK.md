@@ -238,6 +238,68 @@ report.
    `is_validator: true`, although its votes no longer count. A restart as a
    validator fails with `outside the certified validator set`.
 
+### Offboard a validator and unbond L1 stake
+
+Coordinate the removal with the current operators. Record the departing node
+ID, its roster EVM account, the verified chain ID and the staking contract
+address from the signed spec. Confirm that the remaining validators are synced
+to the same finalized tip, have their peer connections, and can meet the
+prior-set quorum for the transition and the new quorum afterwards.
+
+1. **Certify the removal.** Follow [section 3](#3-build-certify-and-submit-cli)
+   with `--remove-validator <departing-node-id>` in place of `--add-validator`.
+   Compare the unsigned next roster with the certified current roster. The
+   requested removal should be the only member change. Collect the prior-set
+   witness quorum at the anchored height and verify the combined certificate
+   against the signed spec and certified history before submission.
+2. **Verify the finalized boundary.** On each remaining validator, compare the
+   committed transition certificate hash, the canonical block hash at the
+   effective height from `GET /v1/blocks/:height`, and the new
+   `validator_set_hash`. Require that each node's finalized height covers
+   the boundary. Verify the block and its hybrid commit quorum against the
+   new roster. Confirm the removed member is absent from the active set.
+   Finalize one benign follow-up package and verify its proof with
+   `creg verify <package> --node-url <validator-api> --require-v4-quorum --json`.
+   Hold further offboarding steps if the views disagree or the new set
+   cannot finalize.
+3. **Stop the departing signer.** Stop the recorded validator container or
+   run the host as an observer with signing disabled. For an encrypted
+   candidate, use `creg validator candidate inspect --profile <name>` and
+   `creg validator candidate stop --profile <name>`. Confirm the signer is
+   stopped before clearing any automatic startup path. Preserve the signed
+   certificate, block hashes, and existing data for audit and recovery.
+4. **Start L1 unbonding if the account has active stake.** Verify that the
+   wallet is on the signed spec's L1 and controls the roster EVM account.
+   Query the pinned staking contract's `isActiveValidator(address)` and
+   `isUnbonding(address)` through the approved RPC. After CREG finality is
+   verified, have the authorized wallet send `initiateUnbonding()`. Verify
+   the finalized receipt, the `ValidatorUnbonding` event for the departing
+   account, and the new status. An account already unbonding continues from
+   its existing deadline. A roster-only member with zero L1 stake has no
+   L1 withdrawal.
+5. **Withdraw when eligible.** Use the deadline returned by
+   `isUnbonding(address)` and wait until the L1 timestamp reaches it.
+   With the same wallet, submit `withdrawValidatorStake()` and verify the
+   finalized receipt, `ValidatorWithdrawn` event and zero remaining stake.
+   Record transaction hashes and public outcome data in the offboarding
+   record. Keep wallet and validator signing material in their existing custody.
+
+The [strict five-validator Linux rehearsal](https://github.com/samuel-1-avson/chain-registry-blockchain-CREG-/pull/282)
+covers removal of a stopped validator and subsequent hybrid finality.
+The shipped staking contract's `test_validatorUnbondingPeriod` separately
+covers the epoch update, withdrawal rejection during the lock, and successful
+withdrawal after the deadline. Use disposable fixtures when rehearsing the
+L1 steps.
+
+### Verify a legacy observer restart
+
+The Bash launcher compares the existing observer against a stopped reference
+built from the current launch options and the locally available image. It
+checks the resolved image, Docker configuration and effective environment
+before starting the inspected container ID. If it reports drift, retain the
+existing data, review the intended inputs, and reconcile the deployment
+before trying again. Encrypted R9.1 candidates use the candidate CLI lifecycle.
+
 ## 5. Pitfalls from the R9.1 rollout
 
 - **Per-subnet P2P cap.** When all validators share one cloud VPC subnet
