@@ -1202,8 +1202,12 @@ pub(crate) async fn fence_before_transition_approval(
     effective_from_height: u64,
     previous_block_hash: &str,
     validator_set_hash: &str,
+    readiness: Option<&crate::transition_readiness::Evidence>,
 ) -> anyhow::Result<TransitionSigning> {
     let mut s = state.write().await;
+    if readiness.is_some_and(|evidence| !evidence.is_fresh()) {
+        return Ok(TransitionSigning::Wait("transition readiness expired"));
+    }
     let tip_height = s.chain.tip_height()?;
     if tip_height.checked_add(1) != Some(effective_from_height)
         || s.chain.tip_hash()? != previous_block_hash
@@ -2430,6 +2434,25 @@ async fn auto_tick(
         let prev_set_hash = common::canonical_validator_set_hash(&fresh_authority);
         let next_set_hash = common::canonical_validator_set_hash(&next_set);
 
+        let unsigned = common::AuthenticatedValidatorSetSnapshot {
+            schema_version: common::VALIDATOR_SNAPSHOT_SCHEMA_VERSION,
+            effective_from_height,
+            previous_block_hash: fresh_tip_hash.clone(),
+            previous_validator_set_hash: prev_set_hash.clone(),
+            validators: next_set.clone(),
+            validator_set_hash: next_set_hash.clone(),
+            transition_signatures: Vec::new(),
+        };
+        let readiness = match crate::transition_readiness::check(state, &fresh_authority, &unsigned)
+            .await
+        {
+            Ok(readiness) => readiness,
+            Err(error) => {
+                tracing::debug!(reason = %format!("{error:#}"), "Validator-set approval waits for readiness");
+                return Ok(());
+            }
+        };
+
         // Equivocation guard: never sign two distinct validator sets for the
         // same height. ADR-017 transition fence: never approve a set for a
         // height this validator already votes at under the current one.
@@ -2439,6 +2462,7 @@ async fn auto_tick(
             effective_from_height,
             &fresh_tip_hash,
             &next_set_hash,
+            readiness.as_ref(),
         )
         .await?
         {
@@ -2462,15 +2486,6 @@ async fn auto_tick(
             }
         }
 
-        let unsigned = common::AuthenticatedValidatorSetSnapshot {
-            schema_version: common::VALIDATOR_SNAPSHOT_SCHEMA_VERSION,
-            effective_from_height,
-            previous_block_hash: fresh_tip_hash.clone(),
-            previous_validator_set_hash: prev_set_hash.clone(),
-            validators: next_set.clone(),
-            validator_set_hash: next_set_hash.clone(),
-            transition_signatures: Vec::new(),
-        };
         let message = common::validator_set_transition_message(&unsigned);
         // ADR-017: the transition governs `effective_from_height`, so that
         // height decides whether the approval is hybrid.
@@ -2542,8 +2557,24 @@ async fn auto_tick(
             hybrid_activation_height,
         )?;
 
+        let readiness = match crate::transition_readiness::check(state, &fresh_authority, &snapshot)
+            .await
+        {
+            Ok(readiness) => readiness,
+            Err(error) => {
+                tracing::debug!(reason = %format!("{error:#}"), "Certified validator-set transition waits for readiness");
+                return Ok(());
+            }
+        };
+
         {
             let mut s = state.write().await;
+            if readiness
+                .as_ref()
+                .is_some_and(|evidence| !evidence.confirms(&snapshot))
+            {
+                return Ok(());
+            }
             let locked_tip_height = s.chain.tip_height()?;
             let locked_tip_hash = s.chain.tip_hash()?;
             crate::validator_set_history::validate_transition_at_tip(

@@ -379,6 +379,40 @@ fn operator_routes() -> Router<SharedState> {
         )
         .layer(RequestBodyLimitLayer::new(OPERATOR_MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn(private_api_acl_middleware))
+        .route(
+            crate::transition_readiness::ROUTE,
+            get(transition_readiness_status),
+        )
+}
+
+#[derive(Deserialize)]
+struct TransitionReadinessQuery {
+    nonce: uuid::Uuid,
+}
+
+async fn transition_readiness_status(
+    State(state): State<SharedState>,
+    Extension(p2p): Extension<crate::p2p::P2PHandle>,
+    Query(query): Query<TransitionReadinessQuery>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    use crate::transition_readiness as readiness;
+
+    let Ok(token) = readiness::local_token().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|value| constant_time_eq(value, token.expose_secret()));
+    if !authorized {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match readiness::sample(&state, &p2p, query.nonce).await {
+        Ok(sample) => ([(header::CACHE_CONTROL, "no-store")], Json(sample)).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 fn internal_routes() -> Router<SharedState> {

@@ -87,6 +87,69 @@ This runbook is drawn from the first live execution on R9.1 (2026-12-22, adding
    replace the key/identity fields with the new member's public output. Keep
    the rest of the set byte-identical.
 
+### Quorum increase readiness
+
+On a hybrid-configured network such as R9.1, a transition that raises the
+PBFT vote threshold needs every member of the proposed roster ready. For a
+four-to-five transition the submitting validator checks the candidate and all
+four incumbents. Automatic admission runs the same check before signing and
+again before recording the certified transition.
+
+Provision the following through the private operator channel before collecting
+witnesses.
+
+- Each participating node serves `GET /v1/operator/transition-readiness`
+  over its authenticated private connection. Provision its dedicated
+  read-only token in an owner-only file named by
+  `CREG_TRANSITION_READINESS_TOKEN_FILE`. A candidate launched from an encrypted
+  profile can supply `CREG_TRANSITION_READINESS_TOKEN` in its owner-only
+  `node.env`. Use a separately generated token for this route.
+- On each automatic admission signer and the node accepting the CLI
+  submission, set `CREG_TRANSITION_READINESS_FILE` to an absolute path on the
+  host or in the container. The file contains a JSON array with one entry per
+  proposed validator. Provision each peer's token separately in an owner-only
+  file accessible to the process. The roster stores file references. Verify
+  each libp2p peer ID through the operator channel. A node rebuilt with a new
+  P2P identity requires its roster entry to be updated.
+- Use HTTPS with a trusted server certificate or a literal loopback HTTP
+  origin through a private local tunnel. Give each node its own origin.
+  Include the local node and the prospective candidate. Set a unique origin
+  and peer ID for every entry.
+
+```json
+[
+  {
+    "node_id": "incumbent-example",
+    "peer_id": "<verified libp2p peer ID>",
+    "origin": "https://validator-a.example",
+    "token_file": "/run/creg/readiness/validator-a.token"
+  }
+]
+```
+
+The probes compare the signed-network genesis commitment, finalized block
+height and hash, prior roster commitment, and the expected validator and
+P2P identities. Each node must be connected to every other expected peer,
+report an isolated sandbox that passed its self-test, and be ready for its
+role. The sandbox check uses the running node's engine status. The candidate
+can report observer mode with auto-activation enabled. The check rejects
+missing evidence, duplicate endpoint or peer mappings, and responses that
+fail the identity checks. The result is bound to the exact transition and
+expires after ten seconds. The node still rechecks the tip under its signing
+or persistence guard.
+
+If submission returns HTTP `503` with a transition readiness diagnostic,
+correct the named check and repeat readiness on the same anchor. If the tip
+advanced, rebuild and recollect witnesses. If automatic admission already
+signed before a node became unavailable, its persisted PBFT fence stays in
+effect. Restore readiness and retry the same proposal. Allow all participating
+nodes to finish the readiness rollout before attempting a quorum increase.
+
+The readiness checks govern local automatic admission and the private
+submission route. Certificate verification and history replay continue to use
+the signed prior-set rules. Treat any older node capable of initiating a
+transition as outside the readiness gate until it is upgraded.
+
 ## 3. Build, certify, and submit (CLI)
 
 Use `creg validator transition` rather than ad-hoc helper scripts. The CLI
@@ -204,7 +267,10 @@ report.
    could not store the certificate, or stored it and could not switch to the new
    set (it then does not vote at that height); submit the same certificate
    again. `401` means the certificate is invalid or lacks a prior-set quorum;
-   `400` means malformed JSON. Fix the snapshot and rebuild it rather than retrying blind.
+   `400` means malformed JSON. `503` with a transition readiness diagnostic
+   means the quorum increase is waiting on current fleet evidence. Resolve
+   the reported check and retry while the anchor is current. Fix malformed
+   snapshots before retrying.
    The node persists the certificate, refreshes its runtime validator set, runs
    candidate auto-activation, and broadcasts the transition to peers.
 

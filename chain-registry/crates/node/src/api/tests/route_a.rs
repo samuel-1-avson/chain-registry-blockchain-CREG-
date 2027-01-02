@@ -207,6 +207,78 @@ async fn transition_routes_distinguish_local_corruption_stale_and_bad_checkpoint
 }
 
 #[tokio::test]
+async fn quorum_increase_waits_for_operator_readiness_before_recording() -> anyhow::Result<()> {
+    let (state, tempdir, p2p_handle, tx_sender, _tx_receiver) = make_test_state(0).await?;
+    let keys: Vec<_> = (1..=5)
+        .map(|seed| SigningKey::from_bytes(&[seed; 32]))
+        .collect();
+    let next = common::ValidatorSet::new(
+        keys.iter()
+            .enumerate()
+            .map(|(index, key)| common::Validator {
+                id: format!("member-{index}"),
+                pubkey: hex::encode(key.verifying_key().as_bytes()),
+                stake: 100,
+                status: "active".into(),
+                ..Default::default()
+            })
+            .collect(),
+    );
+    let previous = common::ValidatorSet::new(next.validators[..4].to_vec());
+    let tip_hash = {
+        let mut s = state.write().await;
+        // A hybrid-configured chain at a height immediately before activation.
+        s.config.vote_v4_activation_height = Some(2);
+        s.validator_set_bootstrap = previous.clone();
+        s.set_validator_set(previous.clone());
+        s.chain.tip_hash()?
+    };
+    let mut proposal = transition_request_for_tip(1, tip_hash);
+    proposal.previous_validator_set_hash = common::canonical_validator_set_hash(&previous);
+    proposal.validator_set_hash = common::canonical_validator_set_hash(&next);
+    proposal.validators = next;
+    let message = common::validator_set_transition_message(&proposal);
+    proposal.transition_signatures = previous
+        .validators
+        .iter()
+        .zip(&keys)
+        .take(3)
+        .map(|(validator, key)| common::ValidatorSetTransitionSignature {
+            validator_id: validator.id.clone(),
+            validator_pubkey: validator.pubkey.clone(),
+            signature: hex::encode(key.sign(message.as_bytes()).to_bytes()),
+            pq_signature: None,
+        })
+        .collect();
+    proposal
+        .validate_against(&previous, None)
+        .map_err(anyhow::Error::msg)?;
+
+    let app = router(
+        state.clone(),
+        new_event_bus(),
+        RateLimiter::new(RateLimitConfig::default()),
+        AttestationStore::new(),
+        crate::config::CorsConfig::default(),
+        tx_sender,
+        p2p_handle,
+    );
+    let response = crate::validator_set_history::with_checkpoint_env_override(
+        None,
+        app.oneshot(
+            Request::post("/v1/validator/set-transitions")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&proposal)?))?,
+        ),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(crate::validator_set_history::load_checked(tempdir.path())?.is_empty());
+    assert_eq!(state.read().await.validator_set.validators.len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
 async fn transition_post_has_a_one_mibibyte_route_cap() -> anyhow::Result<()> {
     let (state, _tempdir, p2p_handle, tx_sender, _tx_receiver) = make_test_state(0).await?;
     let app = router(

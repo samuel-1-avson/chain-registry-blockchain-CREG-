@@ -347,6 +347,7 @@ async fn tick_with_quiet_period(
         effective_from_height,
         &tip_hash,
         &next_set_hash,
+        None,
     )
     .await?
     {
@@ -1706,14 +1707,14 @@ pub(super) mod tests {
         let (approved, other) = ("ab".repeat(32), "cd".repeat(32));
         let store = AttestationStore::for_chain_in_dir(None, Some(dir.path().to_path_buf()));
         assert_eq!(
-            fence_before_transition_approval(&f.state, &store, 2, &f.tip_hash, &approved)
+            fence_before_transition_approval(&f.state, &store, 2, &f.tip_hash, &approved, None)
                 .await
                 .unwrap(),
             TransitionSigning::Fenced
         );
         // Only the anchor tip can sign for the next height.
         assert!(matches!(
-            fence_before_transition_approval(&f.state, &store, 3, &f.tip_hash, &approved)
+            fence_before_transition_approval(&f.state, &store, 3, &f.tip_hash, &approved, None)
                 .await
                 .unwrap(),
             TransitionSigning::Wait(_)
@@ -1733,7 +1734,7 @@ pub(super) mod tests {
             Some(approved.as_str())
         );
         assert!(matches!(
-            fence_before_transition_approval(&f.state, &reloaded, 2, &f.tip_hash, &other)
+            fence_before_transition_approval(&f.state, &reloaded, 2, &f.tip_hash, &other, None)
                 .await
                 .unwrap(),
             TransitionSigning::Wait(_)

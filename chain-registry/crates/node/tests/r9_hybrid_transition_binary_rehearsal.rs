@@ -488,11 +488,38 @@ impl Fleet {
         let write = |name: &str, text: String| {
             std::fs::write(self.path(name), text).expect("write a rehearsal file");
         };
+        let mut readiness_roster = Vec::new();
         for index in 0..self.nodes.len() {
             let (ed, pq) = seeds(index);
             write(&format!("{}.ed", node_id(index)), hex::encode(ed));
             write(&format!("{}.pq", node_id(index)), hex::encode(pq));
+
+            let identity = libp2p::identity::Keypair::generate_ed25519();
+            let directory = self.data_dir(index).join("p2p");
+            std::fs::create_dir_all(&directory).expect("create the rehearsal P2P directory");
+            write_private_fixture(
+                &directory.join("identity.key"),
+                &identity
+                    .to_protobuf_encoding()
+                    .expect("encode the rehearsal P2P identity"),
+            );
+            let token_file = self.path(&format!("{}-readiness.token", node_id(index)));
+            write_private_fixture(
+                &token_file,
+                hex::encode(rand::random::<[u8; 32]>()).as_bytes(),
+            );
+            readiness_roster.push(json!({
+                "node_id": node_id(index),
+                "peer_id": identity.public().to_peer_id().to_string(),
+                "origin": self.url(index),
+                "token_file": token_file,
+            }));
         }
+        write(
+            "transition-readiness.json",
+            serde_json::to_string(&readiness_roster)
+                .expect("serialize the rehearsal readiness roster"),
+        );
         write("publisher.key", hex::encode(PUBLISHER_SEED));
         write("chain-spec.json", self.stub.spec.clone());
         write(
@@ -554,6 +581,10 @@ impl Fleet {
             .env("CREG_P2P_MAX_PEERS_PER_SUBNET", "16")
             .env("CREG_PEERS", peers.join(","))
             .env(
+                "CREG_TRANSITION_READINESS_FILE",
+                self.path("transition-readiness.json"),
+            )
+            .env(
                 "CREG_CHAIN_SPEC_URL",
                 format!("{}/chain-spec.json", self.stub_url),
             )
@@ -578,10 +609,16 @@ impl Fleet {
             .env("CREG_SCANNER_PROFILE_DIGEST", &self.scanner_digest);
         // A joining validator never sets CREG_IS_VALIDATOR: its certified
         // admission turns voting on.
+        let readiness_token = self.path(&format!("{}-readiness.token", node_id(index)));
         if index == CANDIDATE {
-            command.env("CREG_ADMISSION_AUTO_ACTIVATE", "true");
+            command.env("CREG_ADMISSION_AUTO_ACTIVATE", "true").env(
+                "CREG_TRANSITION_READINESS_TOKEN",
+                std::fs::read_to_string(readiness_token).expect("read candidate readiness fixture"),
+            );
         } else {
-            command.env("CREG_IS_VALIDATOR", "true");
+            command
+                .env("CREG_IS_VALIDATOR", "true")
+                .env("CREG_TRANSITION_READINESS_TOKEN_FILE", readiness_token);
         }
         if let Some(checkpoint) = &self.nodes[index].checkpoint {
             command.env("CREG_WEAK_SUBJECTIVITY_CHECKPOINT", checkpoint);
@@ -1068,6 +1105,43 @@ impl Fleet {
         verify.extend(["--certificate", path_str(&certificate)]);
         verify.extend(prior);
         self.creg_ok(&verify).await;
+        if name == "admit" {
+            let before = self.transitions(0).await.len();
+            let try_submit = |client: reqwest::Client, url: String, bytes: Vec<u8>| async move {
+                client
+                    .post(format!("{url}/v1/validator/set-transitions"))
+                    .header("content-type", "application/json")
+                    .body(bytes)
+                    .send()
+                    .await
+                    .expect("submit readiness fixture")
+            };
+            let bytes = std::fs::read(&certificate).expect("read readiness candidate");
+            let response = try_submit(self.client.clone(), node_url.clone(), bytes.clone()).await;
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "a delayed candidate must hold the quorum increase"
+            );
+            assert_eq!(self.transitions(0).await.len(), before);
+            self.start(CANDIDATE);
+            self.wait_for_tip(effective - 1).await;
+            self.wait_until_connected().await;
+
+            self.kill(LEAVER);
+            let response = try_submit(self.client.clone(), node_url.clone(), bytes).await;
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "an unavailable incumbent must hold the quorum increase"
+            );
+            assert_eq!(self.transitions(0).await.len(), before);
+            self.start(LEAVER);
+            self.wait_for_tip(effective - 1).await;
+            self.wait_until_voting(LEAVER).await;
+            self.wait_until_connected().await;
+            println!("  readiness refused the delayed candidate and unavailable incumbent");
+        }
         self.creg_ok(&[
             "validator",
             "transition",
@@ -1101,6 +1175,20 @@ impl Fleet {
         let text = serde_json::to_vec_pretty(&history).expect("write the pruned history");
         std::fs::write(&path, text).expect("write the pruned history");
     }
+}
+
+fn write_private_fixture(path: &Path, data: &[u8]) {
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .expect("create a private rehearsal fixture");
+    std::io::Write::write_all(&mut file, data).expect("write a private rehearsal fixture");
 }
 
 fn text_of(output: &Output) -> String {
@@ -1227,8 +1315,8 @@ async fn compiled_binaries_admit_restart_and_rebuild_a_hybrid_validator() {
     println!("[1] a node without the pinned scanner profile refuses to start");
     let mut fleet = new_fleet(cli).await;
 
-    println!("[2] four genesis validators finalize; the candidate only observes");
-    for index in 0..fleet.nodes.len() {
+    println!("[2] four genesis validators finalize while the candidate is delayed");
+    for index in 0..GENESIS_VALIDATORS {
         fleet.start(index);
     }
     fleet.wait_for_tip(0).await;

@@ -46,6 +46,7 @@ pub mod rpc_failover;
 pub mod signing_gate;
 pub mod state;
 pub mod threshold_shares;
+mod transition_readiness;
 pub mod validator_pipeline;
 pub mod validator_registry_gossip;
 pub mod validator_set_history;
