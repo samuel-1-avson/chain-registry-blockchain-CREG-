@@ -148,7 +148,15 @@ fn operator_settings_cannot_supply_signer_or_override_observer() {
     ];
     let env = required.map(|name| format!("{name}=fixture")).join("\n");
     check_env(&env).unwrap();
+    let read_only_settings = format!("{env}\nCREG_TRANSITION_READINESS_TOKEN={}", "x".repeat(32));
+    check_env(&read_only_settings).unwrap();
+    assert!(check_env(&format!(
+        "{read_only_settings}\nCREG_TRANSITION_READINESS_TOKEN=duplicate"
+    ))
+    .is_err());
     for name in [
+        "CREG_TRANSITION_READINESS_FILE",
+        "CREG_TRANSITION_READINESS_TOKEN_FILE",
         "CREG_IS_VALIDATOR",
         "CREG_VALIDATOR_KEY",
         "CREG_VALIDATOR_PQ_KEY_FILE",

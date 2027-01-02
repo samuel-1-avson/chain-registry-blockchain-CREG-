@@ -698,6 +698,76 @@ pub(crate) fn validator_transition_record_status(
     }
 }
 
+type TransitionApiError = (StatusCode, String);
+
+fn prior_transition_authority(
+    state: &crate::NodeState,
+    height: u64,
+    checkpoint: Option<&common::AuthenticatedValidatorSetSnapshot>,
+) -> Result<common::ValidatorSet, TransitionApiError> {
+    crate::validator_set_history::verification_set_at_with_checkpoint(
+        &state.config.data_dir,
+        height,
+        &state.validator_set_bootstrap,
+        checkpoint,
+    )
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))
+}
+
+async fn check_transition_readiness(
+    state: &SharedState,
+    proposal: &common::AuthenticatedValidatorSetSnapshot,
+    prior_height: u64,
+    checkpoint: Option<&common::AuthenticatedValidatorSetSnapshot>,
+) -> Result<Option<crate::transition_readiness::Evidence>, TransitionApiError> {
+    let previous = {
+        let s = state.read().await;
+        let previous = prior_transition_authority(&s, prior_height, checkpoint)?;
+        if !crate::transition_readiness::raises_quorum(&s, &previous, &proposal.validators) {
+            return Ok(None);
+        }
+        // Authenticate the witness before starting any remote probes.
+        proposal
+            .validate_against(&previous, s.config.vote_v4_activation_height)
+            .map_err(|error| (StatusCode::UNAUTHORIZED, error.into()))?;
+        let recorded = if let Some(root) = checkpoint {
+            crate::validator_set_history::authenticated_at_from_checkpoint_checked(
+                &s.config.data_dir,
+                proposal.effective_from_height,
+                root,
+            )
+        } else {
+            crate::validator_set_history::authenticated_at_checked(
+                &s.config.data_dir,
+                proposal.effective_from_height,
+                &s.validator_set_bootstrap,
+            )
+        }
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("validator-set history unavailable: {error}"),
+            )
+        })?;
+        if recorded.is_some_and(|current| {
+            common::validator_snapshot_certificate_hash(&current)
+                == common::validator_snapshot_certificate_hash(proposal)
+        }) {
+            // An idempotent retry can recover a previously installed authority.
+            return Ok(None);
+        }
+        previous
+    };
+    crate::transition_readiness::check(state, &previous, proposal)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("transition readiness: {error:#}"),
+            )
+        })
+}
+
 /// POST /v1/validator/set-transitions
 ///
 /// Stores a validator-set transition only after an Ed25519 quorum from the
@@ -785,6 +855,21 @@ pub(crate) async fn submit_validator_set_transition(
         )
             .into_response();
     }
+    let readiness = if is_configured_checkpoint {
+        None
+    } else {
+        match check_transition_readiness(
+            &state,
+            &snapshot,
+            tip_height,
+            configured_checkpoint.as_ref(),
+        )
+        .await
+        {
+            Ok(readiness) => readiness,
+            Err((status, error)) => return (status, Json(ErrorResponse { error })).into_response(),
+        }
+    };
     let effective_from_height = snapshot.effective_from_height;
     let validator_set_hash = snapshot.validator_set_hash.clone();
     let gossip_snapshot = configured_checkpoint
@@ -818,6 +903,15 @@ pub(crate) async fn submit_validator_set_transition(
                 &locked_tip_hash,
             )
             .map_err(|error| (StatusCode::CONFLICT, error.to_string()))?;
+            if readiness
+                .as_ref()
+                .is_some_and(|readiness| !readiness.confirms(&snapshot))
+            {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "transition readiness expired".into(),
+                ));
+            }
             if let Some(reason) = s.transition_conflict(&snapshot, false).map_err(|error| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -839,45 +933,11 @@ pub(crate) async fn submit_validator_set_transition(
                 )
             } else {
                 let previous_height = snapshot.effective_from_height.saturating_sub(1);
-                let previous = match configured_checkpoint.as_ref() {
-                    Some(checkpoint) => {
-                        crate::validator_set_history::authenticated_at_from_checkpoint_checked(
-                            &s.config.data_dir,
-                            previous_height,
-                            checkpoint,
-                        )
-                        .map_err(|error| {
-                            (
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                format!("validator-set history unavailable: {error}"),
-                            )
-                        })?
-                        .map(|certificate| certificate.validators)
-                        .ok_or_else(|| {
-                            (
-                                StatusCode::CONFLICT,
-                                "validator-set transition has no configured-checkpoint-descended prior authority"
-                                    .into(),
-                            )
-                        })?
-                    }
-                    None => crate::validator_set_history::authenticated_at_checked(
-                        &s.config.data_dir,
-                        previous_height,
-                        &s.validator_set_bootstrap,
-                    )
-                    .map_err(|error| {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("validator-set history unavailable: {error}"),
-                        )
-                    })?
-                    .map(|certificate| certificate.validators)
-                    // No authenticated certificate means this is the first
-                    // transition, so the provisioned bootstrap set remains
-                    // the only admissible signing authority.
-                    .unwrap_or_else(|| s.validator_set_bootstrap.clone()),
-                };
+                let previous = prior_transition_authority(
+                    &s,
+                    previous_height,
+                    configured_checkpoint.as_ref(),
+                )?;
                 crate::validator_set_history::record_authenticated(
                     &s.config.data_dir,
                     snapshot,

@@ -602,7 +602,8 @@ pub struct PbftEngine {
     early_votes: VecDeque<EarlyVote>,
 }
 
-fn quorum_threshold(validator_count: usize, allow_small_cluster_quorum: bool) -> usize {
+/// Number of distinct validator votes required to finalize a PBFT block.
+pub fn quorum_threshold(validator_count: usize, allow_small_cluster_quorum: bool) -> usize {
     match validator_count {
         0 => 0,
         3 if allow_small_cluster_quorum => 2,

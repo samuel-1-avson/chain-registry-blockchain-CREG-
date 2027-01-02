@@ -907,9 +907,19 @@ pub struct P2PHandle {
 }
 
 pub enum P2PCommand {
-    Broadcast { topic: String, data: Vec<u8> },
-    Dial { addr: Multiaddr },
-    IdentifyStorage { cid: String },
+    Broadcast {
+        topic: String,
+        data: Vec<u8>,
+    },
+    Dial {
+        addr: Multiaddr,
+    },
+    IdentifyStorage {
+        cid: String,
+    },
+    ReadinessPeers {
+        reply: tokio::sync::oneshot::Sender<(PeerId, Vec<PeerId>)>,
+    },
 }
 
 impl P2PNode {
@@ -2587,6 +2597,10 @@ impl P2PNode {
                                 if let Err(e) = self.swarm.dial(addr) {
                                     tracing::error!("P2P dial failed: {}", e);
                                 }
+                            }
+                            P2PCommand::ReadinessPeers { reply } => {
+                                let peers = self.swarm.connected_peers().copied().collect();
+                                let _ = reply.send((self.peer_id, peers));
                             }
                             P2PCommand::IdentifyStorage { cid } => {
                                 let is_responsible = self.is_responsible_for(&cid);

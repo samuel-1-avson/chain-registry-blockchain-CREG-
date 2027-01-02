@@ -55,6 +55,7 @@ mod signing_gate;
 mod state;
 mod sync;
 mod threshold_shares;
+mod transition_readiness;
 mod validator_pipeline;
 mod validator_registry_gossip;
 mod validator_set_history;
