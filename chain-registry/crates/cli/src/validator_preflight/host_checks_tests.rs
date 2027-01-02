@@ -198,6 +198,11 @@ fn sandbox_has_no_network_key_mounts_or_restart() {
     assert!(args.contains(&"--read-only".to_owned()));
     assert!(args.contains(&"--restart=no".to_owned()));
     assert!(args.contains(&"--sandbox-self-test".to_owned()));
+    assert!(args.windows(2).any(|pair| pair
+        == [
+            "--tmpfs",
+            "/var/lib/creg-sandbox-scratch:rw,nosuid,nodev,size=1g,uid=10002,gid=10002,mode=0700",
+        ]));
     for arg in &args {
         assert!(!matches!(
             arg.as_str(),

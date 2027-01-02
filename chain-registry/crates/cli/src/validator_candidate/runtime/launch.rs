@@ -108,7 +108,7 @@ pub(crate) fn runtime_container_args() -> Vec<String> {
         "--tmpfs",
         "/run:rw,nosuid,nodev,size=64m",
         "--tmpfs",
-        "/var/lib/creg-sandbox-scratch:rw,nosuid,nodev,size=1g",
+        "/var/lib/creg-sandbox-scratch:rw,nosuid,nodev,size=1g,uid=10002,gid=10002,mode=0700",
     ]
     .into_iter()
     .map(String::from)
