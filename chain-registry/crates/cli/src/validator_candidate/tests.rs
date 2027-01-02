@@ -128,3 +128,29 @@ fn private_inputs_reject_links_and_group_readable_files() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
     assert!(read_input(&file).is_err());
 }
+
+#[test]
+fn host_inputs_never_unlock_the_candidate_or_read_key_material() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("profiles");
+    let dir = root.join("candidate");
+    private_dir(&root).unwrap();
+    private_dir(&dir).unwrap();
+    private_write(&dir.join(PROFILE), "this envelope cannot be decrypted").unwrap();
+    let image = format!("example/observer@sha256:{}", "a".repeat(64));
+    let config = serde_json::json!({"image":image,"p2p_port":9001});
+    private_write(&dir.join("runtime.json"), &config.to_string()).unwrap();
+    private_write(
+        &dir.join("node.env"),
+        "CREG_ETH_RPC=https://rpc.example\nCREG_PEERS=https://peer.example\n\
+         CREG_P2P_SEEDS=/dns4/seed.example/tcp/9001\nCREG_IPFS_URL=http://kubo.example\n\
+         CREG_OPERATOR_API_KEY=redacted-fixture\nCREG_SCANNER_PROFILE_DIGEST=fixture\n",
+    )
+    .unwrap();
+    let (data, pinned, env) = host_inputs("candidate", Some(&root)).unwrap();
+    assert_eq!(data, dir.join("data"));
+    assert_eq!(pinned, image);
+    assert!(env.contains("CREG_IPFS_URL="));
+    assert!(!dir.join(IDENTITY).exists());
+    assert!(host_inputs("../candidate", Some(&root)).is_err());
+}

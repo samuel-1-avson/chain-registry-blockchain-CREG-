@@ -84,6 +84,50 @@ Confirm prerequisites and approval with the operators before proceeding below.
 R7 wallet enrollment is legacy only and requires explicit opt-in and selection
 of an R7 endpoint.
 
+### Optional checks on the signing host
+
+The default `creg validator preflight` checks the signed R9.1 spec, public API
+and basic workstation information. To assess a configured candidate host,
+run the following as the dedicated UID 10002 user on Linux x86_64.
+
+```sh
+creg validator preflight --host-checks --profile operator-one
+creg validator preflight --host-checks --profile operator-one --json
+```
+
+The detailed checks read the selected profile's `runtime.json` and `node.env`.
+They do not decrypt the profile, open the wallet or load signing keys. Use
+`--profiles-dir` to select a nondefault root. The RPC, Kubo and P2P probes
+run from the host, so the configured endpoints must be reachable from there.
+Run the checks on the intended signing host. Results from a Windows console
+separate from that host are `unknown`.
+
+| Check | What passes |
+| --- | --- |
+| Disk | The intended `data/` mount is private, owned by UID 10002, writable and on ext4, XFS, Btrfs, ZFS or F2FS. A temporary write is synced and removed. At least 10 GiB must be available. Capacity below 50 GB is an advisory. Confirm the disk survives the host's lifecycle. |
+| Clock | `chronyc tracking` reports an external synchronized source with at most one second of system offset. Chrony's local reference mode fails. |
+| Sepolia | The primary RPC reports Sepolia, serves the signed validator epoch block, and provides the signed staking contract's bytecode and bounded log queries near the epoch and the latest safe height. The queries sample history and cannot prove every event is present. |
+| IPFS | Kubo returns the bounded fixture below and the bytes match the pinned SHA-256 digest. |
+| P2P | At least one configured TCP seed completes the authenticated libp2p handshake. A `/p2p/<peer-id>` suffix must match the peer. Use the verified peer IDs where available. This does not establish mesh or quorum readiness. |
+| Sandbox | The pinned image already on the local Docker engine passes `creg-node --sandbox-self-test`. The probe uses the launcher security restrictions in a disposable container with networking disabled. It mounts neither candidate data nor credentials, pulls no image and removes the disposable container by its ID. Build the pinned image with this command before running the check. |
+
+Make this inert fixture available to the configured Kubo. An operator can add
+it once on the private IPFS deployment and check that the resulting CID
+matches the pinned value. Preflight only fetches it.
+
+```sh
+printf 'creg-r91-host-check-v1\n' | ipfs add --cid-version=1 --raw-leaves --pin=true -Q
+```
+
+Expected CID `bafkreifs2exwbpl3gukaisczp63wdwt3aixrltuf4awioojzlqljiyfbom`.
+
+Exit 0 means the signed network and all six host checks passed. Exit 1 means
+at least one requirement failed or could not be established. Invocation and
+configuration errors exit 2. Output contains fixed messages and check
+statuses. RPC responses, configured endpoints and subprocess output stay
+out of the report. Host readiness does not establish voting eligibility or
+readiness for a quorum increase.
+
 ## Host and key prerequisites
 
 | Requirement | Guidance |

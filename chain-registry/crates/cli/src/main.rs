@@ -695,7 +695,20 @@ enum ValidatorCommands {
         no_browser: bool,
     },
     /// Check the pinned R9.1 public network and workstation without opening a wallet.
-    Preflight,
+    Preflight {
+        /// Opt in to disk, clock, L1, Kubo, P2P and isolated sandbox probes.
+        #[arg(long, requires = "profile")]
+        host_checks: bool,
+        /// Candidate profile name. Host checks never unlock its signing material.
+        #[arg(long, requires = "host_checks")]
+        profile: Option<String>,
+        /// Override the default candidate profile root.
+        #[arg(long, requires = "host_checks")]
+        profiles_dir: Option<std::path::PathBuf>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show live validator admission progress, approvals, Sepolia tx, activation height, and first vote.
     Status {
         /// Public or validator node HTTP URL (defaults to https://explorer.testnet.cregnet.dev or --node-url).
@@ -1168,12 +1181,26 @@ fn main() -> Result<()> {
 }
 
 async fn async_main() -> Result<()> {
+    let cli = Cli::parse();
+    let filter = if matches!(
+        &cli.command,
+        Commands::Validator {
+            command: ValidatorCommands::Preflight {
+                host_checks: true,
+                ..
+            }
+        }
+    ) {
+        // Transport diagnostics can include operator endpoints. Emit only the
+        // fixed host-check report even if RUST_LOG requests a trace.
+        EnvFilter::new("off")
+    } else {
+        EnvFilter::from_default_env()
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(filter)
         .with_target(false)
         .init();
-
-    let cli = Cli::parse();
 
     if let Err(e) = Box::pin(run(cli)).await {
         error_help::print_error_with_help(&format!("{e:#}"));
@@ -1589,8 +1616,28 @@ async fn run(cli: Cli) -> Result<()> {
                         validator_preflight::run(cli.node_url.as_deref(), global_json).await?;
                     }
                 }
-                ValidatorCommands::Preflight => {
-                    validator_preflight::run(cli.node_url.as_deref(), global_json).await?;
+                ValidatorCommands::Preflight {
+                    host_checks,
+                    profile,
+                    profiles_dir,
+                    json,
+                } => {
+                    let json = json || global_json;
+                    if host_checks {
+                        let profile = profile.as_deref().context("missing candidate profile")?;
+                        let code = validator_preflight::host_checks::run(
+                            cli.node_url.as_deref(),
+                            profile,
+                            profiles_dir.as_deref(),
+                            json,
+                        )
+                        .await?;
+                        if code != 0 {
+                            std::process::exit(code);
+                        }
+                    } else {
+                        validator_preflight::run(cli.node_url.as_deref(), json).await?;
+                    }
                 }
                 ValidatorCommands::Status {
                     node_url,

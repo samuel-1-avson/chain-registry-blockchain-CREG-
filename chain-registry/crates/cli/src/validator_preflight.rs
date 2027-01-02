@@ -1,4 +1,5 @@
-//! Read-only network and workstation checks for the coordinated R9.1 join.
+//! Network and workstation checks for the coordinated R9.1 join.
+pub(crate) mod host_checks;
 use anyhow::{ensure, Context, Result};
 use common::ChainSpec;
 use serde::{Deserialize, Serialize};
@@ -165,8 +166,26 @@ async fn get(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
 }
 
 pub(crate) async fn check(node_url: Option<&str>) -> Result<Report> {
+    let (_, stats) = check_network(node_url).await?;
+    Ok(Report {
+        chain_id: CHAIN_ID,
+        public_api: API,
+        public_api_stats_evidence: "self_reported_https",
+        tip_height: stats.tip_height,
+        finalized_height: stats.finalized_height,
+        host_check: check_host().await,
+        prerequisites_not_checked: PREREQUISITES,
+        runbook: RUNBOOK,
+    })
+}
+
+fn valid_node_url(node_url: Option<&str>) -> bool {
+    node_url.is_none_or(|url| url == API || url.strip_suffix('/') == Some(API))
+}
+
+async fn check_network(node_url: Option<&str>) -> Result<(ChainSpec, NetworkStats)> {
     ensure!(
-        node_url.is_none_or(|url| url == API || url.strip_suffix('/') == Some(API)),
+        valid_node_url(node_url),
         "R9.1 onboarding uses the pinned R9.1 public API ({API}); unset CREG_NODE_URL or remove the custom --node-url"
     );
     let client = reqwest::Client::builder()
@@ -191,22 +210,11 @@ pub(crate) async fn check(node_url: Option<&str>) -> Result<Report> {
                 .context("R9.1 public API unavailable")
         },
     )?;
-    verify_spec(
-        &serde_json::from_slice(&spec)?,
-        std::str::from_utf8(&signature)?,
-    )?;
+    let spec = serde_json::from_slice(&spec)?;
+    verify_spec(&spec, std::str::from_utf8(&signature)?)?;
     let stats = serde_json::from_slice(&stats).context("Invalid R9.1 chain stats")?;
     check_api_stats(&stats)?;
-    Ok(Report {
-        chain_id: CHAIN_ID,
-        public_api: API,
-        public_api_stats_evidence: "self_reported_https",
-        tip_height: stats.tip_height,
-        finalized_height: stats.finalized_height,
-        host_check: check_host().await,
-        prerequisites_not_checked: PREREQUISITES,
-        runbook: RUNBOOK,
-    })
+    Ok((spec, stats))
 }
 
 pub(crate) async fn run(node_url: Option<&str>, json: bool) -> Result<()> {

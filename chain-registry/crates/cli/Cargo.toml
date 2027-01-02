@@ -46,6 +46,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reqwest    = { workspace = true, features = ["stream", "multipart", "json"] }
 axum       = { workspace = true }
 futures    = { workspace = true }
+libp2p     = { version = "0.56", features = ["tokio", "tcp", "dns", "noise", "yamux"] }
 chrono     = { workspace = true }
 ed25519-dalek = { workspace = true }
 dirs       = "5"
